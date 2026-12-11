@@ -2,7 +2,7 @@
 
 [company]
 name = "Bakery CS"
-short_name = "CS Portal"
+short_name = "GrainCS Hub"
 # Optional private logo path (gitignored, served dynamically via /api/brand/logo)
 logo_path = ""
 timezone = "Asia/Hong_Kong"

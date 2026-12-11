@@ -2,38 +2,18 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
-from backend.config import ROOT, get_settings
+from backend.config import get_settings
 from backend.db import get_conn, log_audit, upsert_sku
 from backend.services.google_sync import google_service_account_ready
 from backend.services.shopify_client import ShopifyClient
 
 router = APIRouter(prefix="/api", tags=["settings"])
-
-
-def _resolve_logo_file() -> Path | None:
-    raw = get_settings().logo_path
-    if not raw:
-        return None
-    p = Path(raw).expanduser()
-    if not p.is_absolute():
-        p = ROOT / p
-    return p if p.is_file() else None
-
-
-@router.get("/brand/logo")
-def get_brand_logo():
-    path = _resolve_logo_file()
-    if not path:
-        raise HTTPException(status_code=404, detail="No custom logo configured")
-    return FileResponse(str(path), headers={"Cache-Control": "private, max-age=3600"})
 
 
 @router.get("/me")
@@ -51,7 +31,6 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
         "company": {
             "name": settings.company_name,
             "short_name": settings.short_name,
-            "has_logo": _resolve_logo_file() is not None,
             "timezone": settings.timezone,
             "shopify_store_domain": settings.shopify_store_domain,
         },

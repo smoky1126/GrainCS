@@ -71,17 +71,46 @@ function Shell() {
 
   const isKitchenOnly = me.user.role === 'production' || me.user.role === 'shop'
 
-  const navItems = isKitchenOnly
-    ? [{ to: '/orders', label: 'Shopify 訂單', icon: Package, badge: dash?.counts.today }]
-    : [
-        { to: '/', label: '營運總覽', icon: LayoutDashboard },
-        { to: '/orders', label: 'Shopify 訂單', icon: Package, badge: dash?.counts.today },
-        { to: '/m18', label: 'M18 每日匯出', icon: FileSpreadsheet, tag: 'P2' },
-        { to: '/forecast', label: '生產預測工作室', icon: BarChart3, tag: 'P2' },
-        { to: '/production-qty', label: '分店熟包落貨表', icon: SlidersHorizontal, tag: 'P2' },
-        { to: '/inbox', label: 'AI 統一收件箱', icon: Inbox, tag: 'P3' },
-        { to: '/settings', label: 'SKU 與設定', icon: Settings },
+  type NavItem = {
+    to: string
+    label: string
+    icon: typeof LayoutDashboard
+    badge?: number
+    tag?: string
+  }
+  type NavSection = { title: string; items: NavItem[] }
+
+  const navSections: NavSection[] = isKitchenOnly
+    ? [
+        {
+          title: '日常',
+          items: [{ to: '/orders', label: 'Shopify 訂單', icon: Package, badge: dash?.counts.today }],
+        },
       ]
+    : [
+        {
+          title: '日常',
+          items: [
+            { to: '/', label: '營運總覽', icon: LayoutDashboard },
+            { to: '/orders', label: 'Shopify 訂單', icon: Package, badge: dash?.counts.today },
+            { to: '/inbox', label: 'AI 統一收件箱', icon: Inbox, tag: 'P3' },
+          ],
+        },
+        {
+          title: '出貨與生產',
+          items: [
+            { to: '/m18', label: 'M18 每日匯出', icon: FileSpreadsheet, tag: 'P2' },
+            { to: '/forecast', label: '生產預測工作室', icon: BarChart3, tag: 'P2' },
+            { to: '/production-qty', label: '分店熟包落貨表', icon: SlidersHorizontal, tag: 'P2' },
+          ],
+        },
+        {
+          title: '系統',
+          items: [{ to: '/settings', label: 'SKU 與設定', icon: Settings }],
+        },
+      ]
+
+  const allNavItems = navSections.flatMap((s) => s.items)
 
   const handleSelectOrder = (order: OrderRecord) => {
     setSelectedOrderId(order.shopify_order_id)
@@ -95,22 +124,32 @@ function Shell() {
 
   return (
     <div className="min-h-screen flex bg-[#FAF8F5] text-stone-900">
-      {/* Desktop Left Sidebar */}
+      {/* Desktop Left Sidebar — Matched to GrainHR Brand Family */}
       <aside className="hidden md:flex md:w-64 md:flex-col border-r border-[#E7E1D8] bg-white sticky top-0 h-screen">
-        <div className="px-5 py-5 border-b border-stone-100">
-          <div className="flex items-center gap-3">
-            <img
-              src={me.company.has_logo ? '/api/brand/logo' : '/icon-192.svg'}
-              alt={me.company.short_name}
-              className="h-10 w-10 rounded-xl object-cover border border-[#E7E1D8] bg-white shadow-xs shrink-0"
-            />
-            <div className="min-w-0">
-              <div className="font-bold text-sm text-stone-900 truncate tracking-tight">
+        <div className="px-5 pt-5 pb-4">
+          {me.company.has_logo ? (
+            <div className="space-y-1.5">
+              <img
+                src="/api/brand/logo"
+                alt={me.company.short_name}
+                className="h-11 w-auto max-w-full object-contain object-left select-none"
+              />
+              <div className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase pl-0.5">
                 {me.company.short_name}
               </div>
-              <div className="text-[11px] text-stone-400">CS & Operations Hub</div>
             </div>
-          </div>
+          ) : (
+            <div className="flex items-center gap-2.5">
+              <img
+                src="/icon-192.svg"
+                alt={me.company.short_name}
+                className="h-9 w-9 rounded-xl shadow-xs shrink-0"
+              />
+              <div className="font-bold text-base text-stone-900 tracking-tight">
+                {me.company.short_name}
+              </div>
+            </div>
+          )}
 
           <button
             type="button"
@@ -127,40 +166,49 @@ function Shell() {
           </button>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-          {navItems.map((item) => {
-            const Icon = item.icon
-            const active =
-              item.to === '/'
-                ? location.pathname === '/'
-                : location.pathname.startsWith(item.to)
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                className={`flex items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition-colors ${
-                  active
-                    ? 'bg-amber-50 text-amber-900 font-semibold'
-                    : 'text-stone-600 hover:bg-stone-50 hover:text-stone-900'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2.5">
-                  <Icon className={`h-4 w-4 ${active ? 'text-amber-700' : 'text-stone-400'}`} />
-                  <span>{item.label}</span>
-                </span>
-                {item.badge !== undefined && (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900 tabular-nums">
-                    {item.badge}
-                  </span>
-                )}
-                {item.tag && (
-                  <span className="rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] font-bold text-stone-400">
-                    {item.tag}
-                  </span>
-                )}
-              </Link>
-            )
-          })}
+        <nav className="flex-1 overflow-y-auto px-3 py-2 space-y-5">
+          {navSections.map((section) => (
+            <div key={section.title}>
+              <div className="px-3 mb-1.5 text-xs font-semibold text-stone-400">
+                {section.title}
+              </div>
+              <div className="space-y-0.5">
+                {section.items.map((item) => {
+                  const Icon = item.icon
+                  const active =
+                    item.to === '/'
+                      ? location.pathname === '/'
+                      : location.pathname.startsWith(item.to)
+                  return (
+                    <Link
+                      key={item.to}
+                      to={item.to}
+                      className={`flex items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition-colors ${
+                        active
+                          ? 'bg-[#F3ECE1] text-stone-900 font-semibold'
+                          : 'text-stone-600 hover:bg-[#FAF8F5] hover:text-stone-900'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2.5">
+                        <Icon className={`h-4 w-4 ${active ? 'text-stone-900' : 'text-stone-400'}`} />
+                        <span>{item.label}</span>
+                      </span>
+                      {item.badge !== undefined && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900 tabular-nums">
+                          {item.badge}
+                        </span>
+                      )}
+                      {item.tag && (
+                        <span className="rounded-md bg-stone-100 px-1.5 py-0.5 text-[10px] font-bold text-stone-400">
+                          {item.tag}
+                        </span>
+                      )}
+                    </Link>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
         </nav>
 
         {/* User Footer + Local Dev Role Switcher */}
@@ -197,13 +245,21 @@ function Shell() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Mobile Top Bar */}
         <header className="md:hidden sticky top-0 z-20 flex items-center justify-between border-b border-stone-200 bg-white/95 backdrop-blur-md px-4 py-3">
-          <div className="flex items-center gap-2">
-            <img
-              src={me.company.has_logo ? '/api/brand/logo' : '/icon-192.svg'}
-              alt={me.company.short_name}
-              className="h-8 w-8 rounded-lg object-cover border border-[#E7E1D8] bg-white shrink-0"
-            />
-            <span className="font-bold text-sm text-stone-900">{me.company.short_name}</span>
+          <div className="flex items-center gap-2.5 min-w-0">
+            {me.company.has_logo ? (
+              <img
+                src="/api/brand/logo"
+                alt={me.company.short_name}
+                className="h-8 w-auto object-contain object-left shrink-0"
+              />
+            ) : (
+              <img
+                src="/icon-192.svg"
+                alt={me.company.short_name}
+                className="h-7 w-7 rounded-lg shrink-0"
+              />
+            )}
+            <span className="font-semibold text-xs text-stone-500 truncate">{me.company.short_name}</span>
           </div>
           <div className="flex items-center gap-1.5">
             <button
@@ -228,7 +284,7 @@ function Shell() {
         {/* Mobile Drawer Menu */}
         {mobileMenuOpen && (
           <div className="md:hidden border-b border-stone-200 bg-white px-4 py-3 space-y-1">
-            {navItems.map((item) => {
+            {allNavItems.map((item) => {
               const Icon = item.icon
               return (
                 <Link
