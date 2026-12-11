@@ -38,9 +38,10 @@ function Shell() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [devRole, setDevRole] = useState<UserRole | ''>(getDevRoleOverride())
 
-  const { data: me, isLoading } = useQuery({
+  const { data: me, isLoading, isError, error } = useQuery({
     queryKey: ['me', devRole],
     queryFn: api.getMe,
+    retry: false,
   })
 
   const { data: dash } = useQuery({
@@ -60,6 +61,25 @@ function Shell() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+
+  if (isError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F4EF] px-4">
+        <div className="max-w-sm w-full rounded-3xl border border-[#E7E1D8] bg-white p-8 text-center shadow-sm">
+          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-50 text-rose-600 font-bold text-lg">
+            !
+          </div>
+          <h1 className="text-lg font-bold text-stone-900">沒有權限</h1>
+          <p className="mt-2 text-xs text-stone-500 leading-relaxed">
+            你的公司帳號目前未獲授權使用 GrainCS Hub。請聯絡管理員將你的電郵加入權限名單。
+          </p>
+          {error instanceof Error && (
+            <p className="mt-3 text-[11px] font-mono text-stone-400 break-all">{error.message}</p>
+          )}
+        </div>
+      </div>
+    )
+  }
 
   if (isLoading || !me) {
     return (
