@@ -1,0 +1,540 @@
+"""Local SQLite WAL + FTS5 database engine for GrainCS."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from backend.config import get_settings
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS skus (
+    sku TEXT PRIMARY KEY,
+    name_en TEXT NOT NULL DEFAULT '',
+    name_zh TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    shopify_order_id TEXT PRIMARY KEY,
+    order_name TEXT NOT NULL,
+    order_number_int INTEGER NOT NULL DEFAULT 0,
+    pickup_date TEXT NOT NULL DEFAULT '',
+    time_slot TEXT NOT NULL DEFAULT '',
+    fulfillment_method TEXT NOT NULL DEFAULT 'pickup',
+    shop_code TEXT NOT NULL DEFAULT 'UNASSIGNED',
+    shop_label TEXT NOT NULL DEFAULT '',
+    raw_shop TEXT NOT NULL DEFAULT '',
+    sku_csv TEXT NOT NULL DEFAULT '',
+    item_csv TEXT NOT NULL DEFAULT '',
+    qty_csv TEXT NOT NULL DEFAULT '',
+    item_count INTEGER NOT NULL DEFAULT 0,
+    total_units INTEGER NOT NULL DEFAULT 0,
+    display_items TEXT NOT NULL DEFAULT '',
+    birthday_plate TEXT NOT NULL DEFAULT '',
+    customer_note TEXT NOT NULL DEFAULT '',
+    internal_note TEXT NOT NULL DEFAULT '',
+    dispatch_shop TEXT NOT NULL DEFAULT '',
+    payment_status TEXT NOT NULL DEFAULT 'PENDING',
+    fulfillment_status TEXT NOT NULL DEFAULT 'unfulfilled',
+    kitchen_checked INTEGER NOT NULL DEFAULT 0,
+    kitchen_checked_by TEXT NOT NULL DEFAULT '',
+    kitchen_checked_at TEXT NOT NULL DEFAULT '',
+    is_large_order INTEGER NOT NULL DEFAULT 0,
+    has_mooncake INTEGER NOT NULL DEFAULT 0,
+    has_mooncake_and_cake INTEGER NOT NULL DEFAULT 0,
+    customer_name TEXT NOT NULL DEFAULT '',
+    customer_phone TEXT NOT NULL DEFAULT '',
+    customer_email TEXT NOT NULL DEFAULT '',
+    delivery_address TEXT NOT NULL DEFAULT '',
+    zapiet_raw_tag TEXT NOT NULL DEFAULT '',
+    gcal_event_id TEXT NOT NULL DEFAULT '',
+    manual_overrides_json TEXT NOT NULL DEFAULT '{}',
+    shopify_conflict_json TEXT NOT NULL DEFAULT '{}',
+    post_prep_change_alert INTEGER NOT NULL DEFAULT 0,
+    needs_check_reasons TEXT NOT NULL DEFAULT '',
+    sheet_synced_at TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'shopify',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orders_pickup_date ON orders(pickup_date);
+CREATE INDEX IF NOT EXISTS idx_orders_shop_date ON orders(shop_label, pickup_date);
+CREATE INDEX IF NOT EXISTS idx_orders_payment ON orders(payment_status, pickup_date);
+CREATE INDEX IF NOT EXISTS idx_orders_num ON orders(order_number_int DESC);
+
+CREATE TABLE IF NOT EXISTS order_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shopify_order_id TEXT NOT NULL REFERENCES orders(shopify_order_id) ON DELETE CASCADE,
+    sku TEXT NOT NULL DEFAULT '',
+    title_en TEXT NOT NULL DEFAULT '',
+    title_zh TEXT NOT NULL DEFAULT '',
+    quantity INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(shopify_order_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_sku ON order_items(sku);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS orders_fts USING fts5(
+    shopify_order_id UNINDEXED,
+    order_name,
+    shop_label,
+    sku_csv,
+    display_items,
+    birthday_plate,
+    customer_note,
+    internal_note,
+    customer_name,
+    customer_phone
+);
+
+CREATE TABLE IF NOT EXISTS sync_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    records_processed INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_email TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    before_json TEXT NOT NULL DEFAULT '{}',
+    after_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def connect(db_path: Path | None = None) -> sqlite3.Connection:
+    path = db_path or get_settings().db_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA cache_size = -16000;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db(db_path: Path | None = None) -> None:
+    conn = connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        # Safe additive migrations for existing local SQLite databases
+        existing_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()
+        }
+        for col_name, ddl in (
+            ("manual_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("shopify_conflict_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("post_prep_change_alert", "INTEGER NOT NULL DEFAULT 0"),
+            ("needs_check_reasons", "TEXT NOT NULL DEFAULT ''"),
+            ("sheet_synced_at", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE orders ADD COLUMN {col_name} {ddl}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@contextmanager
+def get_conn(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    conn = connect(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_sku_map(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
+    rows = conn.execute("SELECT sku, name_en, name_zh, category FROM skus").fetchall()
+    return {
+        row["sku"].upper(): {
+            "sku": row["sku"],
+            "name_en": row["name_en"],
+            "name_zh": row["name_zh"],
+            "category": row["category"],
+        }
+        for row in rows
+    }
+
+
+def upsert_sku(conn: sqlite3.Connection, sku: str, name_en: str, name_zh: str, category: str = "") -> None:
+    clean_sku = sku.strip().upper()
+    if not clean_sku:
+        return
+    conn.execute(
+        """
+        INSERT INTO skus (sku, name_en, name_zh, category, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(sku) DO UPDATE SET
+            name_en = excluded.name_en,
+            name_zh = excluded.name_zh,
+            category = CASE WHEN excluded.category != '' THEN excluded.category ELSE skus.category END,
+            updated_at = excluded.updated_at
+        """,
+        (clean_sku, name_en.strip(), name_zh.strip(), category.strip(), utc_now_iso()),
+    )
+
+
+def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[dict[str, Any]]) -> None:
+    now = utc_now_iso()
+    order_id = str(order["shopify_order_id"])
+
+    existing = conn.execute(
+        """
+        SELECT pickup_date, time_slot, fulfillment_method, shop_code, shop_label, raw_shop,
+               sku_csv, qty_csv, birthday_plate, customer_note, payment_status, fulfillment_status,
+               internal_note, dispatch_shop, kitchen_checked, kitchen_checked_by,
+               kitchen_checked_at, gcal_event_id, manual_overrides_json,
+               shopify_conflict_json, post_prep_change_alert, sheet_synced_at, created_at
+        FROM orders WHERE shopify_order_id = ?
+        """,
+        (order_id,),
+    ).fetchone()
+
+    # Preserve CS manual overrides AND detect conflicts when Shopify sends a different value!
+    overrides: dict[str, Any] = {}
+    if existing and existing["manual_overrides_json"]:
+        try:
+            overrides = json.loads(existing["manual_overrides_json"]) or {}
+        except json.JSONDecodeError:
+            overrides = {}
+
+    conflicts: dict[str, Any] = {}
+    if existing and existing["shopify_conflict_json"]:
+        try:
+            conflicts = json.loads(existing["shopify_conflict_json"]) or {}
+        except json.JSONDecodeError:
+            conflicts = {}
+
+    merged = dict(order)
+    is_live_shopify = str(order.get("source") or "").startswith("shopify")
+    for field_name in (
+        "pickup_date",
+        "time_slot",
+        "fulfillment_method",
+        "shop_code",
+        "shop_label",
+        "raw_shop",
+        "birthday_plate",
+        "customer_note",
+        "payment_status",
+        "fulfillment_status",
+    ):
+        if field_name in overrides and existing is not None:
+            cs_val = str(existing[field_name] or "").strip()
+            incoming_val = str(order.get(field_name) or "").strip()
+            # Ignore generic Zapiet "Delivery" (1.SPK送貨) when CS already assigned a delivery branch (e.g. 3.WC送貨)
+            is_generic_delivery_shop = (
+                field_name in {"shop_label", "shop_code"}
+                and str(order.get("fulfillment_method") or "").lower() == "delivery"
+                and str(existing["fulfillment_method"] or "").lower() == "delivery"
+                and str(order.get("shop_code") or "").upper() == "DELIVERY"
+            )
+            # Trigger #4: Detect non-empty incoming Shopify diff on a CS-locked field
+            if (
+                is_live_shopify
+                and incoming_val
+                and incoming_val != cs_val
+                and field_name != "raw_shop"
+                and not is_generic_delivery_shop
+            ):
+                conflicts[field_name] = {"cs": cs_val, "shopify": incoming_val}
+            merged[field_name] = existing[field_name]
+
+    internal_note = merged.get("internal_note") if merged.get("internal_note") is not None else (existing["internal_note"] if existing else "")
+    dispatch_shop = merged.get("dispatch_shop") if merged.get("dispatch_shop") is not None else (existing["dispatch_shop"] if existing else "")
+    kitchen_checked = int(merged["kitchen_checked"]) if "kitchen_checked" in merged else (int(existing["kitchen_checked"]) if existing else 0)
+    kitchen_checked_by = merged.get("kitchen_checked_by", existing["kitchen_checked_by"] if existing else "")
+    kitchen_checked_at = merged.get("kitchen_checked_at", existing["kitchen_checked_at"] if existing else "")
+    post_prep_alert = int(existing["post_prep_change_alert"]) if existing else 0
+
+    # Trigger #5: If order was already kitchen-checked and Shopify changed items/qty/pickup_date -> alert & uncheck!
+    if existing is not None and int(existing["kitchen_checked"]) == 1 and is_live_shopify:
+        items_changed = (
+            str(existing["sku_csv"] or "") != str(merged.get("sku_csv") or "")
+            or str(existing["qty_csv"] or "") != str(merged.get("qty_csv") or "")
+            or str(existing["pickup_date"] or "") != str(merged.get("pickup_date") or "")
+        )
+        if items_changed:
+            kitchen_checked = 0
+            kitchen_checked_by = ""
+            kitchen_checked_at = ""
+            post_prep_alert = 1
+
+    gcal_event_id = merged.get("gcal_event_id") or (existing["gcal_event_id"] if existing else "")
+    sheet_synced_at = merged.get("sheet_synced_at") or (existing["sheet_synced_at"] if existing else "")
+    created_at = merged.get("created_at") or (existing["created_at"] if existing else now)
+
+    merged["dispatch_shop"] = dispatch_shop
+    merged["manual_overrides_json"] = json.dumps(overrides, ensure_ascii=False)
+    merged["shopify_conflict_json"] = json.dumps(conflicts, ensure_ascii=False)
+    merged["post_prep_change_alert"] = post_prep_alert
+    reasons = compute_needs_check_reasons_db(merged, items)
+    overrides_json = merged["manual_overrides_json"]
+    conflicts_json = merged["shopify_conflict_json"]
+
+    conn.execute(
+        """
+        INSERT INTO orders (
+            shopify_order_id, order_name, order_number_int, pickup_date, time_slot,
+            fulfillment_method, shop_code, shop_label, raw_shop,
+            sku_csv, item_csv, qty_csv, item_count, total_units, display_items,
+            birthday_plate, customer_note, internal_note, dispatch_shop,
+            payment_status, fulfillment_status,
+            kitchen_checked, kitchen_checked_by, kitchen_checked_at,
+            is_large_order, has_mooncake, has_mooncake_and_cake,
+            customer_name, customer_phone, customer_email, delivery_address,
+            zapiet_raw_tag, gcal_event_id, manual_overrides_json, shopify_conflict_json,
+            post_prep_change_alert, needs_check_reasons, sheet_synced_at,
+            source, created_at, updated_at
+        ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?
+        )
+        ON CONFLICT(shopify_order_id) DO UPDATE SET
+            order_name = excluded.order_name,
+            order_number_int = excluded.order_number_int,
+            pickup_date = excluded.pickup_date,
+            time_slot = excluded.time_slot,
+            fulfillment_method = excluded.fulfillment_method,
+            shop_code = excluded.shop_code,
+            shop_label = excluded.shop_label,
+            raw_shop = excluded.raw_shop,
+            sku_csv = excluded.sku_csv,
+            item_csv = excluded.item_csv,
+            qty_csv = excluded.qty_csv,
+            item_count = excluded.item_count,
+            total_units = excluded.total_units,
+            display_items = excluded.display_items,
+            birthday_plate = excluded.birthday_plate,
+            customer_note = excluded.customer_note,
+            internal_note = excluded.internal_note,
+            dispatch_shop = excluded.dispatch_shop,
+            payment_status = excluded.payment_status,
+            fulfillment_status = excluded.fulfillment_status,
+            kitchen_checked = excluded.kitchen_checked,
+            kitchen_checked_by = excluded.kitchen_checked_by,
+            kitchen_checked_at = excluded.kitchen_checked_at,
+            is_large_order = excluded.is_large_order,
+            has_mooncake = excluded.has_mooncake,
+            has_mooncake_and_cake = excluded.has_mooncake_and_cake,
+            customer_name = excluded.customer_name,
+            customer_phone = excluded.customer_phone,
+            customer_email = excluded.customer_email,
+            delivery_address = excluded.delivery_address,
+            zapiet_raw_tag = excluded.zapiet_raw_tag,
+            gcal_event_id = excluded.gcal_event_id,
+            manual_overrides_json = excluded.manual_overrides_json,
+            shopify_conflict_json = excluded.shopify_conflict_json,
+            post_prep_change_alert = excluded.post_prep_change_alert,
+            needs_check_reasons = excluded.needs_check_reasons,
+            sheet_synced_at = excluded.sheet_synced_at,
+            source = excluded.source,
+            updated_at = excluded.updated_at
+        """,
+        (
+            order_id,
+            merged["order_name"],
+            int(merged.get("order_number_int") or 0),
+            merged.get("pickup_date") or "",
+            merged.get("time_slot") or "",
+            merged.get("fulfillment_method") or "pickup",
+            merged.get("shop_code") or "UNASSIGNED",
+            merged.get("shop_label") or "",
+            merged.get("raw_shop") or "",
+            merged.get("sku_csv") or "",
+            merged.get("item_csv") or "",
+            merged.get("qty_csv") or "",
+            int(merged.get("item_count") or 0),
+            int(merged.get("total_units") or 0),
+            merged.get("display_items") or "",
+            merged.get("birthday_plate") or "",
+            merged.get("customer_note") or "",
+            internal_note,
+            dispatch_shop,
+            merged.get("payment_status") or "PENDING",
+            merged.get("fulfillment_status") or "unfulfilled",
+            kitchen_checked,
+            kitchen_checked_by,
+            kitchen_checked_at,
+            int(bool(merged.get("is_large_order"))),
+            int(bool(merged.get("has_mooncake"))),
+            int(bool(merged.get("has_mooncake_and_cake"))),
+            merged.get("customer_name") or "",
+            merged.get("customer_phone") or "",
+            merged.get("customer_email") or "",
+            merged.get("delivery_address") or "",
+            merged.get("zapiet_raw_tag") or "",
+            gcal_event_id,
+            overrides_json,
+            conflicts_json,
+            post_prep_alert,
+            reasons,
+            sheet_synced_at,
+            merged.get("source") or "shopify",
+            created_at,
+            now,
+        ),
+    )
+
+    conn.execute("DELETE FROM order_items WHERE shopify_order_id = ?", (order_id,))
+    for it in items:
+        conn.execute(
+            """
+            INSERT INTO order_items (shopify_order_id, sku, title_en, title_zh, quantity)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                order_id,
+                str(it.get("sku") or "").strip().upper(),
+                str(it.get("title_en") or "").strip(),
+                str(it.get("title_zh") or "").strip(),
+                int(it.get("quantity") or 0),
+            ),
+        )
+
+    conn.execute("DELETE FROM orders_fts WHERE shopify_order_id = ?", (order_id,))
+    conn.execute(
+        """
+        INSERT INTO orders_fts (
+            shopify_order_id, order_name, shop_label, sku_csv, display_items,
+            birthday_plate, customer_note, internal_note, customer_name, customer_phone
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            order_id,
+            merged["order_name"],
+            merged.get("shop_label") or "",
+            merged.get("sku_csv") or "",
+            merged.get("display_items") or "",
+            merged.get("birthday_plate") or "",
+            merged.get("customer_note") or "",
+            internal_note,
+            merged.get("customer_name") or "",
+            merged.get("customer_phone") or "",
+        ),
+    )
+
+
+def compute_needs_check_reasons_db(order: dict[str, Any], items: list[dict[str, Any]]) -> str:
+    """Detect all 6 CS verification triggers:
+    1. Missing pickup_date
+    2. Unrecognized shop
+    3. Birthday plate SKU (P013) present with blank text
+    4. Shopify conflict on a CS-locked field
+    5. Shopify changed order items/date AFTER kitchen already checked it
+    6. Unfulfilled paid delivery order without CS-confirmed dispatch branch
+    """
+    if int(order.get("item_count") or len(items)) <= 0:
+        return ""
+    reasons: list[str] = []
+
+    if not str(order.get("pickup_date") or "").strip():
+        reasons.append("缺少取貨日期")
+    if str(order.get("shop_code") or "").upper() in {"", "UNASSIGNED"}:
+        reasons.append("未識別分店")
+
+    has_plate_item = any(
+        str(it.get("sku") or "").upper() == "P013"
+        or "greeting plate" in str(it.get("title_en") or "").lower()
+        for it in items
+    )
+    if has_plate_item and not str(order.get("birthday_plate") or "").strip():
+        reasons.append("已訂生日牌但漏填字句")
+
+    # Trigger #4: Shopify conflict on locked field
+    try:
+        conflicts = json.loads(order.get("shopify_conflict_json") or "{}") or {}
+    except (TypeError, json.JSONDecodeError):
+        conflicts = {}
+    if conflicts:
+        reasons.append("Shopify 有新修改（與 CS 鎖定不同）")
+
+    # Trigger #5: Post-prep item/date change
+    if int(order.get("post_prep_change_alert") or 0) == 1:
+        reasons.append("Shopify 已修改項目（請重新確認備貨）")
+
+    # Trigger #6: Unassigned active delivery order awaiting Lalamove branch selection
+    try:
+        overrides = json.loads(order.get("manual_overrides_json") or "{}") or {}
+    except (TypeError, json.JSONDecodeError):
+        overrides = {}
+    is_active_delivery = (
+        str(order.get("fulfillment_method") or "").lower() == "delivery"
+        and str(order.get("payment_status") or "").upper() == "PAID"
+        and str(order.get("fulfillment_status") or "").lower() != "fulfilled"
+    )
+    if is_active_delivery and not str(order.get("dispatch_shop") or "").strip() and "shop_label" not in overrides:
+        reasons.append("送貨單未分配出車分店")
+
+    return " · ".join(reasons)
+
+
+def log_audit(
+    conn: sqlite3.Connection,
+    *,
+    actor_email: str,
+    action: str,
+    target_type: str,
+    target_id: str,
+    before: dict[str, Any] | None = None,
+    after: dict[str, Any] | None = None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO audit_log (actor_email, action, target_type, target_id, before_json, after_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            actor_email,
+            action,
+            target_type,
+            target_id,
+            json.dumps(before or {}, ensure_ascii=False),
+            json.dumps(after or {}, ensure_ascii=False),
+            utc_now_iso(),
+        ),
+    )
+
+
+def log_sync(conn: sqlite3.Connection, job_name: str, status: str, records: int, detail: str = "") -> None:
+    conn.execute(
+        """
+        INSERT INTO sync_log (job_name, status, records_processed, detail, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (job_name, status, records, detail, utc_now_iso()),
+    )

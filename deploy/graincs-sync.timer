@@ -1,0 +1,11 @@
+[Unit]
+Description=Run GrainCS Background Sync Every 5 Minutes
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=5min
+AccuracySec=15s
+Unit=graincs-sync.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,94 @@
+# Copy this file to company.toml (gitignored) and fill in your private settings.
+
+[company]
+name = "Bakery CS"
+short_name = "CS Portal"
+# Optional private logo path (gitignored, served dynamically via /api/brand/logo)
+logo_path = ""
+timezone = "Asia/Hong_Kong"
+shopify_store_domain = "example.myshopify.com"
+# Words listed here are blocked from entering Git by tools/check_private.py
+privacy_words = [
+    "Example Bakery",
+    "example.com",
+]
+
+[server]
+windows_root = 'G:\Shared drives\System Related'
+linux_root = "/srv/graincs"
+db_path_windows = ""
+db_path_linux = "~/.local/share/graincs/graincs.db"
+dev_user_email = "admin@example.com"
+
+[access]
+team = "your-team.cloudflareaccess.com"
+aud = "REPLACE_WITH_CLOUDFLARE_ACCESS_AUD"
+
+[orders]
+large_order_total_qty = 30
+large_order_single_sku_qty = 15
+mooncake_keywords = ["Mooncake"]
+cake_and_bakery_keywords = [
+    "Tart", "2-3lbs", "1lb", "Milk", "Cookie", "Paris", "Opera",
+    "Fig", "Rum", "Walnut", "Canelé", "Scone", "Cookies",
+    "10 pieces", "Sourdough", "Wheat", "20", "Cheesecake",
+]
+
+# Map Zapiet location IDs or shop names to ordered display labels & badge colors
+[shops.DELIVERY]
+label = "1.SPK送貨"
+color = "rose"
+gcal_color_id = "11"
+aliases = ["Delivery", "SPK", "FT"]
+
+[shops.JD]
+label = "2.JD自取"
+color = "blue"
+gcal_color_id = "9"
+aliases = ["Jordan", "JD"]
+
+[shops.WC]
+label = "3.WC自取"
+color = "amber"
+gcal_color_id = "5"
+aliases = ["Wan Chai", "WC"]
+
+[shops.TW]
+label = "4.TW自取"
+color = "emerald"
+gcal_color_id = "10"
+aliases = ["Tsuen Wan", "TW"]
+
+[shops.HKU]
+label = "5.HKU自取"
+color = "violet"
+gcal_color_id = "3"
+aliases = ["HKU", "Sai Wan", "西環"]
+
+[shops.TKS]
+label = "6.TKS自取"
+color = "teal"
+gcal_color_id = "7"
+aliases = ["Taikoo", "TKS", "太古"]
+
+[google]
+service_account_json = ""
+order_summary_sheet_id = ""
+order_summary_tab = "Zapiet Sync"
+production_qty_sheet_id = ""
+shipping_root_folder_id = ""
+prediction_output_folder_id = ""
+calendar_id = ""
+
+# Roles: admin | cs | production | shop
+[users."admin@example.com"]
+name = "Admin"
+role = "admin"
+
+[users."cs@example.com"]
+name = "CS Staff"
+role = "cs"
+
+[users."kitchen@example.com"]
+name = "Kitchen"
+role = "production"

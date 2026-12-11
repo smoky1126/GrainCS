@@ -1,0 +1,164 @@
+"""Settings, user profile, SKU dictionary, and audit log endpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from backend.auth import AuthenticatedUser, get_current_user, require_roles
+from backend.config import ROOT, get_settings
+from backend.db import get_conn, log_audit, upsert_sku
+from backend.services.google_sync import google_service_account_ready
+from backend.services.shopify_client import ShopifyClient
+
+router = APIRouter(prefix="/api", tags=["settings"])
+
+
+def _resolve_logo_file() -> Path | None:
+    raw = get_settings().logo_path
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = ROOT / p
+    return p if p.is_file() else None
+
+
+@router.get("/brand/logo")
+def get_brand_logo():
+    path = _resolve_logo_file()
+    if not path:
+        raise HTTPException(status_code=404, detail="No custom logo configured")
+    return FileResponse(str(path), headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.get("/me")
+def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+    settings = get_settings()
+    shopify = ShopifyClient(settings)
+    google_ready = google_service_account_ready(settings)
+    return {
+        "user": {
+            "email": user.email,
+            "name": user.name,
+            "role": user.role,
+            "is_dev_mode": user.is_dev_mode,
+        },
+        "company": {
+            "name": settings.company_name,
+            "short_name": settings.short_name,
+            "has_logo": _resolve_logo_file() is not None,
+            "timezone": settings.timezone,
+            "shopify_store_domain": settings.shopify_store_domain,
+        },
+        "shops": [
+            {
+                "code": s.code,
+                "label": s.label,
+                "color": s.color,
+            }
+            for s in settings.shops.values()
+        ],
+        "integrations": {
+            "shopify_admin": shopify.is_configured,
+            "shopify_webhook": bool(settings.shopify_webhook_secret),
+            "appsheet_sheet_mirror": bool(google_ready and settings.order_summary_sheet_id),
+            "google_calendar": bool(google_ready and settings.calendar_id),
+            "zapiet_api": bool(settings.zapiet_api_key),
+        },
+    }
+
+
+@router.get("/settings/skus")
+def list_skus(_user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT sku, name_en, name_zh, category, updated_at FROM skus ORDER BY sku ASC"
+        ).fetchall()
+    return {"skus": [dict(r) for r in rows]}
+
+
+class SkuUpsertPayload(BaseModel):
+    sku: str
+    name_en: str = ""
+    name_zh: str = ""
+    category: str = ""
+
+
+@router.put("/settings/skus")
+def save_sku(
+    body: SkuUpsertPayload,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    sku = body.sku.strip().upper()
+    if not sku:
+        raise HTTPException(status_code=400, detail="SKU 不能為空")
+    with get_conn() as conn:
+        old = conn.execute("SELECT sku, name_en, name_zh, category FROM skus WHERE sku = ?", (sku,)).fetchone()
+        upsert_sku(conn, sku, body.name_en, body.name_zh, body.category)
+        log_audit(
+            conn,
+            actor_email=user.email,
+            action="sku_upsert",
+            target_type="sku",
+            target_id=sku,
+            before=dict(old) if old else {},
+            after=body.model_dump(),
+        )
+        saved = conn.execute(
+            "SELECT sku, name_en, name_zh, category, updated_at FROM skus WHERE sku = ?", (sku,)
+        ).fetchone()
+    return {"sku": dict(saved)}
+
+
+@router.delete("/settings/skus/{sku}")
+def delete_sku(
+    sku: str,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    clean = sku.strip().upper()
+    with get_conn() as conn:
+        old = conn.execute("SELECT sku, name_en, name_zh, category FROM skus WHERE sku = ?", (clean,)).fetchone()
+        if not old:
+            raise HTTPException(status_code=404, detail="找不到此 SKU")
+        conn.execute("DELETE FROM skus WHERE sku = ?", (clean,))
+        log_audit(
+            conn,
+            actor_email=user.email,
+            action="sku_delete",
+            target_type="sku",
+            target_id=clean,
+            before=dict(old),
+            after={},
+        )
+    return {"deleted": clean}
+
+
+@router.get("/settings/audit")
+def list_audit_logs(
+    limit: int = 50,
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, actor_email, action, target_type, target_id, before_json, after_json, created_at FROM audit_log ORDER BY id DESC LIMIT ?",
+            (min(limit, 200),),
+        ).fetchall()
+    return {"logs": [dict(r) for r in rows]}
+
+
+@router.get("/settings/sync-logs")
+def list_sync_logs(
+    limit: int = 30,
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, job_name, status, records_processed, detail, created_at FROM sync_log ORDER BY id DESC LIMIT ?",
+            (min(limit, 100),),
+        ).fetchall()
+    return {"logs": [dict(r) for r in rows]}

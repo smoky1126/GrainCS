@@ -1,0 +1,759 @@
+"""Orders API — AppSheet-matched slices, CS correction + override lock, FTS5 search & PDF export."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel
+
+from backend.auth import AuthenticatedUser, get_current_user, require_roles
+from backend.config import get_settings
+from backend.db import compute_needs_check_reasons_db, get_conn, get_sku_map, log_audit, log_sync, upsert_order, utc_now_iso
+from backend.services.google_sync import (
+    build_gcal_event_payload,
+    build_zapiet_sync_row,
+    upsert_order_to_appsheet_google_sheet,
+    upsert_order_to_gcal,
+)
+from backend.services.pdf_export import build_daily_kitchen_pdf
+from backend.services.shopify_client import ShopifyClient
+from backend.services.zapiet_parser import compute_order_group, parse_shopify_webhook_order
+
+HK_TZ = timezone(timedelta(hours=8))
+router = APIRouter(prefix="/api", tags=["orders"])
+
+
+def _hk_today() -> date:
+    return datetime.now(HK_TZ).date()
+
+
+def _serialize_order(row: Any, today: date) -> dict[str, Any]:
+    d = dict(row)
+    d["is_large_order"] = bool(d["is_large_order"])
+    d["has_mooncake"] = bool(d["has_mooncake"])
+    d["has_mooncake_and_cake"] = bool(d["has_mooncake_and_cake"])
+    d["kitchen_checked"] = bool(d["kitchen_checked"])
+    d["order_group"] = compute_order_group(d["pickup_date"], d["item_count"], today)
+    try:
+        overrides = json.loads(d.get("manual_overrides_json") or "{}") or {}
+    except json.JSONDecodeError:
+        overrides = {}
+    d["manual_overrides"] = sorted(overrides.keys())
+    d["has_manual_override"] = bool(overrides)
+    try:
+        conflicts = json.loads(d.get("shopify_conflict_json") or "{}") or {}
+    except json.JSONDecodeError:
+        conflicts = {}
+    d["shopify_conflicts"] = conflicts
+    d["post_prep_change_alert"] = bool(d.get("post_prep_change_alert"))
+    d["needs_check_reasons"] = str(d.get("needs_check_reasons") or "")
+    d["sheet_synced_at"] = str(d.get("sheet_synced_at") or "")
+    return d
+
+
+def _build_slice_where(slice_name: str, today: date) -> tuple[str, list[Any], str]:
+    today_s = today.isoformat()
+    tomorrow_s = (today + timedelta(days=1)).isoformat()
+
+    if slice_name == "today":
+        return (
+            "o.item_count > 0 AND o.pickup_date = ? AND UPPER(o.payment_status) = 'PAID' AND LOWER(o.fulfillment_status) != 'on hold'",
+            [today_s],
+            "o.shop_label ASC, o.order_number_int ASC",
+        )
+    if slice_name == "tomorrow":
+        return (
+            "o.item_count > 0 AND o.pickup_date = ? AND UPPER(o.payment_status) = 'PAID' AND LOWER(o.fulfillment_status) != 'on hold'",
+            [tomorrow_s],
+            "o.shop_label ASC, o.order_number_int ASC",
+        )
+    if slice_name == "upcoming":
+        return (
+            "o.item_count > 0 AND o.pickup_date >= ? AND UPPER(o.payment_status) = 'PAID' AND LOWER(o.fulfillment_status) != 'on hold'",
+            [today_s],
+            "o.shop_label ASC, o.pickup_date ASC, o.order_number_int ASC",
+        )
+    if slice_name == "unpaid":
+        return (
+            "o.item_count > 0 AND UPPER(o.payment_status) = 'PENDING'",
+            [],
+            "o.shop_label ASC, o.pickup_date ASC, o.order_number_int ASC",
+        )
+    return (
+        "o.item_count > 0",
+        [],
+        "o.order_number_int DESC",
+    )
+
+
+def _fts_query(raw: str) -> str:
+    tokens = [t.strip().replace('"', "") for t in raw.split() if t.strip()]
+    if not tokens:
+        return ""
+    return " AND ".join(f'"{t}"*' for t in tokens)
+
+
+@router.get("/dashboard/summary")
+def dashboard_summary(
+    ref_date: str | None = Query(default=None, description="Optional YYYY-MM-DD reference date"),
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    today = date.fromisoformat(ref_date) if ref_date else _hk_today()
+    today_s = today.isoformat()
+    tomorrow_s = (today + timedelta(days=1)).isoformat()
+    week_end_s = (today + timedelta(days=6)).isoformat()
+
+    with get_conn() as conn:
+        def _count(where_sql: str, params: list[Any]) -> int:
+            return int(conn.execute(f"SELECT COUNT(*) FROM orders o WHERE {where_sql}", params).fetchone()[0])
+
+        today_where, today_p, _ = _build_slice_where("today", today)
+        tom_where, tom_p, _ = _build_slice_where("tomorrow", today)
+        up_where, up_p, _ = _build_slice_where("upcoming", today)
+        unpaid_where, unpaid_p, _ = _build_slice_where("unpaid", today)
+
+        counts = {
+            "today": _count(today_where, today_p),
+            "tomorrow": _count(tom_where, tom_p),
+            "upcoming": _count(up_where, up_p),
+            "unpaid": _count(unpaid_where, unpaid_p),
+            "all": _count("o.item_count > 0", []),
+            "today_checked": _count(f"{today_where} AND o.kitchen_checked = 1", today_p),
+            "upcoming_large": _count(f"{up_where} AND o.is_large_order = 1", up_p),
+            "upcoming_mooncake_cake": _count(f"{up_where} AND o.has_mooncake_and_cake = 1", up_p),
+            "needs_check": _count(
+                "o.item_count > 0 AND o.needs_check_reasons != '' AND (o.pickup_date = '' OR o.pickup_date >= ?)",
+                [today_s],
+            ),
+            "needs_check_all": _count("o.item_count > 0 AND o.needs_check_reasons != ''", []),
+        }
+
+        vol_rows = conn.execute(
+            """
+            SELECT pickup_date, COUNT(*) AS order_count, SUM(total_units) AS unit_count
+            FROM orders
+            WHERE item_count > 0 AND pickup_date BETWEEN ? AND ? AND UPPER(payment_status) = 'PAID'
+            GROUP BY pickup_date
+            ORDER BY pickup_date ASC
+            """,
+            (today_s, week_end_s),
+        ).fetchall()
+        vol_map = {r["pickup_date"]: {"orders": r["order_count"], "units": r["unit_count"] or 0} for r in vol_rows}
+        next_7_days = []
+        for i in range(7):
+            d_str = (today + timedelta(days=i)).isoformat()
+            entry = vol_map.get(d_str, {"orders": 0, "units": 0})
+            next_7_days.append({"date": d_str, "orders": entry["orders"], "units": entry["units"]})
+
+        shop_rows = conn.execute(
+            f"""
+            SELECT o.shop_code, o.shop_label, COUNT(*) AS order_count
+            FROM orders o
+            WHERE {up_where}
+            GROUP BY o.shop_code, o.shop_label
+            ORDER BY o.shop_label ASC
+            """,
+            up_p,
+        ).fetchall()
+
+        sync_rows = conn.execute(
+            "SELECT job_name, status, records_processed, detail, created_at FROM sync_log ORDER BY id DESC LIMIT 5"
+        ).fetchall()
+
+        max_date_row = conn.execute("SELECT MAX(pickup_date) AS max_d FROM orders WHERE pickup_date != ''").fetchone()
+
+    return {
+        "reference_date": today_s,
+        "tomorrow_date": tomorrow_s,
+        "latest_order_date": max_date_row["max_d"] if max_date_row else "",
+        "counts": counts,
+        "next_7_days": next_7_days,
+        "upcoming_by_shop": [dict(r) for r in shop_rows],
+        "recent_syncs": [dict(r) for r in sync_rows],
+    }
+
+
+@router.get("/orders")
+def list_orders(
+    slice: str = Query(default="today", pattern="^(today|tomorrow|upcoming|unpaid|all)$"),
+    shop: str = Query(default=""),
+    q: str = Query(default=""),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+    large_only: bool = Query(default=False),
+    mooncake_only: bool = Query(default=False),
+    needs_check_only: bool = Query(default=False),
+    ref_date: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    today = date.fromisoformat(ref_date) if ref_date else _hk_today()
+    where_clause, params, order_by = _build_slice_where(slice, today)
+    clauses = [where_clause]
+
+    if shop:
+        clauses.append("(o.shop_code = ? OR o.shop_label = ?)")
+        params.extend([shop, shop])
+    if date_from:
+        clauses.append("o.pickup_date >= ?")
+        params.append(date_from[:10])
+    if date_to:
+        clauses.append("o.pickup_date <= ?")
+        params.append(date_to[:10])
+    if large_only:
+        clauses.append("o.is_large_order = 1")
+    if mooncake_only:
+        clauses.append("o.has_mooncake = 1")
+    if needs_check_only:
+        clauses.append("o.needs_check_reasons != ''")
+
+    join_sql = ""
+    if q.strip():
+        fts = _fts_query(q.strip())
+        if fts:
+            join_sql = "JOIN orders_fts f ON f.shopify_order_id = o.shopify_order_id"
+            clauses.append("orders_fts MATCH ?")
+            params.append(fts)
+
+    full_where = " AND ".join(clauses)
+
+    with get_conn() as conn:
+        total = int(
+            conn.execute(f"SELECT COUNT(*) FROM orders o {join_sql} WHERE {full_where}", params).fetchone()[0]
+        )
+        rows = conn.execute(
+            f"""
+            SELECT o.*
+            FROM orders o
+            {join_sql}
+            WHERE {full_where}
+            ORDER BY {order_by}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+
+        sku_rows = conn.execute(
+            f"""
+            SELECT oi.sku, MAX(oi.title_en) AS title_en, MAX(oi.title_zh) AS title_zh, SUM(oi.quantity) AS total_qty, COUNT(DISTINCT oi.shopify_order_id) AS order_count
+            FROM order_items oi
+            JOIN orders o ON o.shopify_order_id = oi.shopify_order_id
+            {join_sql}
+            WHERE {full_where}
+            GROUP BY oi.sku, oi.title_zh
+            ORDER BY total_qty DESC, oi.sku ASC
+            LIMIT 60
+            """,
+            params,
+        ).fetchall()
+
+    orders = [_serialize_order(r, today) for r in rows]
+    return {
+        "slice": slice,
+        "reference_date": today.isoformat(),
+        "total": total,
+        "orders": orders,
+        "sku_totals": [dict(r) for r in sku_rows],
+    }
+
+
+@router.get("/orders/export/kitchen-pdf")
+def export_kitchen_pdf(
+    target_date: str = Query(default="today"),
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    today = _hk_today()
+    if target_date == "today":
+        day_str = today.isoformat()
+    elif target_date == "tomorrow":
+        day_str = (today + timedelta(days=1)).isoformat()
+    else:
+        day_str = date.fromisoformat(target_date).isoformat()
+
+    settings = get_settings()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM orders
+            WHERE item_count > 0 AND pickup_date = ? AND UPPER(payment_status) = 'PAID' AND LOWER(fulfillment_status) != 'on hold'
+            ORDER BY shop_label ASC, order_number_int ASC
+            """,
+            (day_str,),
+        ).fetchall()
+        sku_rows = conn.execute(
+            """
+            SELECT oi.sku, MAX(oi.title_en) AS title_en, MAX(oi.title_zh) AS title_zh, SUM(oi.quantity) AS total_qty
+            FROM order_items oi
+            JOIN orders o ON o.shopify_order_id = oi.shopify_order_id
+            WHERE o.item_count > 0 AND o.pickup_date = ? AND UPPER(o.payment_status) = 'PAID' AND LOWER(o.fulfillment_status) != 'on hold'
+            GROUP BY oi.sku, oi.title_zh
+            ORDER BY total_qty DESC, oi.sku ASC
+            """,
+            (day_str,),
+        ).fetchall()
+
+    pdf_bytes = build_daily_kitchen_pdf(
+        company_name=settings.company_name,
+        target_date=day_str,
+        orders=[_serialize_order(r, today) for r in rows],
+        sku_totals=[dict(r) for r in sku_rows],
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="kitchen-orders-{day_str}.pdf"'},
+    )
+
+
+@router.get("/orders/{order_id}")
+def get_order_detail(
+    order_id: str,
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    today = _hk_today()
+    settings = get_settings()
+    shopify = ShopifyClient(settings)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (order_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        item_rows = conn.execute(
+            "SELECT id, sku, title_en, title_zh, quantity FROM order_items WHERE shopify_order_id = ? ORDER BY id ASC",
+            (order_id,),
+        ).fetchall()
+    order = _serialize_order(row, today)
+    return {
+        "order": order,
+        "items": [dict(r) for r in item_rows],
+        "shopify_admin_url": shopify.admin_order_url(order_id),
+        "gcal_preview": build_gcal_event_payload(order, settings),
+        "zapiet_sync_row_preview": build_zapiet_sync_row(order),
+    }
+
+
+class OrderUpdatePayload(BaseModel):
+    # Kitchen check-off
+    kitchen_checked: bool | None = None
+    # CS internal tracking
+    internal_note: str | None = None
+    dispatch_shop: str | None = None
+    # CS direct correction fields (locked via manual_overrides_json & synced to AppSheet Google Sheet)
+    pickup_date: str | None = None
+    time_slot: str | None = None
+    shop_code: str | None = None
+    shop_label: str | None = None
+    fulfillment_method: str | None = None
+    birthday_plate: str | None = None
+    customer_note: str | None = None
+    payment_status: str | None = None
+    fulfillment_status: str | None = None
+    clear_overrides: bool = False
+    sync_to_sheet: bool = False
+
+
+_CS_ONLY_FIELDS = (
+    "internal_note",
+    "dispatch_shop",
+    "pickup_date",
+    "time_slot",
+    "shop_code",
+    "shop_label",
+    "fulfillment_method",
+    "birthday_plate",
+    "customer_note",
+    "payment_status",
+    "fulfillment_status",
+)
+
+_LOCKABLE_FIELDS = (
+    "pickup_date",
+    "time_slot",
+    "fulfillment_method",
+    "shop_code",
+    "shop_label",
+    "birthday_plate",
+    "customer_note",
+    "payment_status",
+    "fulfillment_status",
+)
+
+
+@router.patch("/orders/{order_id}")
+async def update_order_local(
+    order_id: str,
+    body: OrderUpdatePayload,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    today = _hk_today()
+    settings = get_settings()
+
+    if user.role in {"production", "shop"}:
+        if body.clear_overrides or body.sync_to_sheet or any(
+            getattr(body, f) is not None for f in _CS_ONLY_FIELDS
+        ):
+            raise HTTPException(status_code=403, detail="廚房/分店權限只可更新備貨狀態")
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (order_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        item_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT sku, title_en, title_zh, quantity FROM order_items WHERE shopify_order_id = ?",
+                (order_id,),
+            ).fetchall()
+        ]
+
+        current = dict(row)
+        try:
+            overrides: dict[str, Any] = json.loads(current.get("manual_overrides_json") or "{}") or {}
+        except json.JSONDecodeError:
+            overrides = {}
+
+        if body.clear_overrides:
+            overrides = {}
+
+        before: dict[str, Any] = {}
+        after: dict[str, Any] = {}
+        updated_vals = dict(current)
+
+        # Resolve shop_code -> shop_label cleanly when CS changes shop without explicit custom label
+        if body.shop_code is not None and body.shop_label is None:
+            resolved = settings.resolve_shop(body.shop_code)
+            updated_vals["shop_code"] = resolved.code
+            updated_vals["shop_label"] = resolved.label
+            updated_vals["raw_shop"] = resolved.label
+            overrides["shop_code"] = True
+            overrides["shop_label"] = True
+            overrides["raw_shop"] = True
+
+        for f in _LOCKABLE_FIELDS:
+            val = getattr(body, f)
+            if val is not None:
+                clean_val = val.strip() if isinstance(val, str) else val
+                if f == "payment_status":
+                    clean_val = clean_val.upper()
+                if str(current.get(f) or "") != str(clean_val):
+                    before[f] = current.get(f)
+                    after[f] = clean_val
+                    updated_vals[f] = clean_val
+                    overrides[f] = True
+                    if f == "shop_label":
+                        updated_vals["raw_shop"] = clean_val
+                        overrides["raw_shop"] = True
+
+        for f in ("internal_note", "dispatch_shop"):
+            val = getattr(body, f)
+            if val is not None and str(current.get(f) or "") != str(val):
+                before[f] = current.get(f)
+                after[f] = val
+                updated_vals[f] = val
+
+        if body.kitchen_checked is not None:
+            new_checked = int(body.kitchen_checked)
+            if new_checked != int(current["kitchen_checked"]):
+                before["kitchen_checked"] = bool(current["kitchen_checked"])
+                after["kitchen_checked"] = bool(new_checked)
+                updated_vals["kitchen_checked"] = new_checked
+                updated_vals["kitchen_checked_by"] = user.name if body.kitchen_checked else ""
+                updated_vals["kitchen_checked_at"] = utc_now_iso() if body.kitchen_checked else ""
+            if body.kitchen_checked:
+                updated_vals["post_prep_change_alert"] = 0
+
+        # If CS explicitly confirmed the current shop_label during a save, lock it to clear unassigned-delivery warning
+        if body.shop_label is not None and body.shop_label.strip():
+            overrides["shop_label"] = True
+
+        updated_vals["manual_overrides_json"] = json.dumps(overrides, ensure_ascii=False)
+        reasons = compute_needs_check_reasons_db(updated_vals, item_rows)
+        now = utc_now_iso()
+
+        conn.execute(
+            """
+            UPDATE orders
+            SET pickup_date = ?, time_slot = ?, fulfillment_method = ?,
+                shop_code = ?, shop_label = ?, raw_shop = ?,
+                birthday_plate = ?, customer_note = ?,
+                payment_status = ?, fulfillment_status = ?,
+                internal_note = ?, dispatch_shop = ?,
+                kitchen_checked = ?, kitchen_checked_by = ?, kitchen_checked_at = ?,
+                manual_overrides_json = ?, post_prep_change_alert = ?, needs_check_reasons = ?, updated_at = ?
+            WHERE shopify_order_id = ?
+            """,
+            (
+                updated_vals["pickup_date"],
+                updated_vals["time_slot"],
+                updated_vals["fulfillment_method"],
+                updated_vals["shop_code"],
+                updated_vals["shop_label"],
+                updated_vals["raw_shop"],
+                updated_vals["birthday_plate"],
+                updated_vals["customer_note"],
+                updated_vals["payment_status"],
+                updated_vals["fulfillment_status"],
+                updated_vals["internal_note"],
+                updated_vals["dispatch_shop"],
+                int(updated_vals["kitchen_checked"]),
+                updated_vals["kitchen_checked_by"],
+                updated_vals["kitchen_checked_at"],
+                updated_vals["manual_overrides_json"],
+                int(updated_vals.get("post_prep_change_alert") or 0),
+                reasons,
+                now,
+                order_id,
+            ),
+        )
+
+        # Keep FTS5 index completely up to date
+        conn.execute("DELETE FROM orders_fts WHERE shopify_order_id = ?", (order_id,))
+        conn.execute(
+            """
+            INSERT INTO orders_fts (
+                shopify_order_id, order_name, shop_label, sku_csv, display_items,
+                birthday_plate, customer_note, internal_note, customer_name, customer_phone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order_id,
+                updated_vals["order_name"],
+                updated_vals["shop_label"],
+                updated_vals["sku_csv"],
+                updated_vals["display_items"],
+                updated_vals["birthday_plate"],
+                updated_vals["customer_note"],
+                updated_vals["internal_note"],
+                updated_vals["customer_name"],
+                updated_vals["customer_phone"],
+            ),
+        )
+
+        if before or after or body.clear_overrides:
+            log_audit(
+                conn,
+                actor_email=user.email,
+                action="order_cs_correction" if (set(after.keys()) & set(_LOCKABLE_FIELDS)) else "order_update",
+                target_type="order",
+                target_id=order_id,
+                before=before,
+                after=after,
+            )
+
+        updated_row = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (order_id,)).fetchone()
+        serialized = _serialize_order(updated_row, today)
+
+    sheet_sync: dict[str, Any] | None = None
+    if body.sync_to_sheet:
+        sheet_sync = await upsert_order_to_appsheet_google_sheet(serialized, settings)
+        if sheet_sync.get("synced"):
+            synced_at = utc_now_iso()
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE orders SET sheet_synced_at = ? WHERE shopify_order_id = ?",
+                    (synced_at, order_id),
+                )
+                log_sync(conn, "appsheet_sheet_sync", "ok", 1, f"order={serialized['order_name']} ({sheet_sync['status']})")
+            serialized["sheet_synced_at"] = synced_at
+
+    return {"order": serialized, "sheet_sync": sheet_sync}
+
+
+@router.post("/orders/{order_id}/sync-sheet")
+async def force_sync_order_to_sheet(
+    order_id: str,
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    today = _hk_today()
+    settings = get_settings()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (order_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        serialized = _serialize_order(row, today)
+
+    result = await upsert_order_to_appsheet_google_sheet(serialized, settings)
+    if result.get("synced"):
+        synced_at = utc_now_iso()
+        with get_conn() as conn:
+            conn.execute("UPDATE orders SET sheet_synced_at = ? WHERE shopify_order_id = ?", (synced_at, order_id))
+            log_sync(conn, "appsheet_sheet_sync", "ok", 1, f"manual push {serialized['order_name']}")
+        result["sheet_synced_at"] = synced_at
+    return result
+
+
+class ResolveConflictPayload(BaseModel):
+    decision: str  # "accept_shopify" | "keep_cs"
+    sync_to_sheet: bool = True
+
+
+@router.post("/orders/{order_id}/resolve-conflict")
+async def resolve_shopify_conflict(
+    order_id: str,
+    body: ResolveConflictPayload,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    if body.decision not in {"accept_shopify", "keep_cs"}:
+        raise HTTPException(status_code=400, detail="decision must be accept_shopify or keep_cs")
+
+    today = _hk_today()
+    settings = get_settings()
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (order_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        item_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT sku, title_en, title_zh, quantity FROM order_items WHERE shopify_order_id = ?",
+                (order_id,),
+            ).fetchall()
+        ]
+        current = dict(row)
+        conflicts = json.loads(current.get("shopify_conflict_json") or "{}") or {}
+        overrides = json.loads(current.get("manual_overrides_json") or "{}") or {}
+
+        updated_vals = dict(current)
+        before: dict[str, Any] = {}
+        after: dict[str, Any] = {}
+
+        if body.decision == "accept_shopify":
+            for field_name, pair in conflicts.items():
+                if field_name in _LOCKABLE_FIELDS:
+                    before[field_name] = current.get(field_name)
+                    updated_vals[field_name] = pair.get("shopify", "")
+                    after[field_name] = updated_vals[field_name]
+                    overrides.pop(field_name, None)
+                    if field_name == "shop_label":
+                        updated_vals["raw_shop"] = updated_vals[field_name]
+                        overrides.pop("raw_shop", None)
+
+        updated_vals["manual_overrides_json"] = json.dumps(overrides, ensure_ascii=False)
+        updated_vals["shopify_conflict_json"] = "{}"
+        reasons = compute_needs_check_reasons_db(updated_vals, item_rows)
+        now = utc_now_iso()
+
+        conn.execute(
+            """
+            UPDATE orders
+            SET pickup_date = ?, time_slot = ?, fulfillment_method = ?,
+                shop_code = ?, shop_label = ?, raw_shop = ?,
+                birthday_plate = ?, customer_note = ?,
+                payment_status = ?, fulfillment_status = ?,
+                manual_overrides_json = ?, shopify_conflict_json = '{}',
+                needs_check_reasons = ?, updated_at = ?
+            WHERE shopify_order_id = ?
+            """,
+            (
+                updated_vals["pickup_date"],
+                updated_vals["time_slot"],
+                updated_vals["fulfillment_method"],
+                updated_vals["shop_code"],
+                updated_vals["shop_label"],
+                updated_vals["raw_shop"],
+                updated_vals["birthday_plate"],
+                updated_vals["customer_note"],
+                updated_vals["payment_status"],
+                updated_vals["fulfillment_status"],
+                updated_vals["manual_overrides_json"],
+                reasons,
+                now,
+                order_id,
+            ),
+        )
+        conn.execute("DELETE FROM orders_fts WHERE shopify_order_id = ?", (order_id,))
+        conn.execute(
+            """
+            INSERT INTO orders_fts (
+                shopify_order_id, order_name, shop_label, sku_csv, display_items,
+                birthday_plate, customer_note, internal_note, customer_name, customer_phone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order_id,
+                updated_vals["order_name"],
+                updated_vals["shop_label"],
+                updated_vals["sku_csv"],
+                updated_vals["display_items"],
+                updated_vals["birthday_plate"],
+                updated_vals["customer_note"],
+                updated_vals["internal_note"],
+                updated_vals["customer_name"],
+                updated_vals["customer_phone"],
+            ),
+        )
+        log_audit(
+            conn,
+            actor_email=user.email,
+            action=f"conflict_{body.decision}",
+            target_type="order",
+            target_id=order_id,
+            before=before or conflicts,
+            after=after or {"kept_cs": True},
+        )
+        updated_row = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (order_id,)).fetchone()
+        serialized = _serialize_order(updated_row, today)
+
+    sheet_sync = None
+    if body.sync_to_sheet:
+        sheet_sync = await upsert_order_to_appsheet_google_sheet(serialized, settings)
+    return {"order": serialized, "sheet_sync": sheet_sync}
+
+
+@router.post("/orders/sync-shopify")
+async def trigger_shopify_sync(
+    minutes_back: int = Query(default=1440, ge=5, le=43200),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Pull recent orders directly from Shopify Admin API into SQLite."""
+    settings = get_settings()
+    client = ShopifyClient(settings)
+    if not client.is_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="尚未設定 SHOPIFY_ADMIN_TOKEN（請先完成 Shopify Custom App 設定）",
+        )
+    raw_orders = await client.fetch_recent_orders(minutes_back=minutes_back, limit=250)
+    synced_names: list[str] = []
+    with get_conn() as conn:
+        sku_map = get_sku_map(conn)
+        for raw in raw_orders:
+            order_rec, items = parse_shopify_webhook_order(raw, settings, sku_map)
+            upsert_order(conn, order_rec, items)
+            synced_names.append(order_rec["order_name"])
+        log_sync(
+            conn,
+            "shopify_manual_pull",
+            "ok",
+            len(synced_names),
+            f"minutes_back={minutes_back}",
+        )
+    return {"ok": True, "synced_count": len(synced_names), "sample_orders": synced_names[:10]}
+
+
+@router.post("/orders/{order_id}/sync-gcal")
+async def force_sync_order_to_gcal(
+    order_id: str,
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    today = _hk_today()
+    settings = get_settings()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (order_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        serialized = _serialize_order(row, today)
+
+    result = await upsert_order_to_gcal(serialized, settings)
+    if result.get("synced") and result.get("event_id"):
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE orders SET gcal_event_id = ? WHERE shopify_order_id = ?",
+                (result["event_id"], order_id),
+            )
+            log_sync(conn, "gcal_sync", "ok", 1, f"order={serialized['order_name']} ({result['status']})")
+    return result
