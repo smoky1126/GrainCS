@@ -35,6 +35,7 @@ def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("META_VERIFY_TOKEN", "verify_tok_123")
     monkeypatch.setenv("META_APP_SECRET", "meta_secret_xyz")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_FILE", "")
     clear_settings_cache()
     init_db(db_file)
     yield db_file

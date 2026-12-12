@@ -22,6 +22,7 @@ import openpyxl
 
 from backend.config import AppSettings
 from backend.db import get_conn, log_audit, utc_now_iso
+from backend.services.gemini_client import gemini_backend_status, generate_content
 from backend.services.google_sync import (
     batch_read_sheet_values,
     batch_update_sheet_values,
@@ -995,7 +996,7 @@ async def parse_mom_instruction(
     if not text:
         return {"engine": "none", "edits": [], "dough_impacts": [], "warnings": ["請輸入修改指示"]}
 
-    if not settings.gemini_api_key:
+    if not gemini_backend_status(settings)["ready"]:
         return parse_mom_instruction_deterministic(workbook, text, default_shop=default_shop)
 
     # Build compact product catalog from WC (union all shops) for grounded Gemini parsing
@@ -1019,18 +1020,14 @@ async def parse_mom_instruction(
         f"指示內容:\n{text}"
     )
 
-    model_id = settings.gemini_model or "gemini-4-hydrogen"
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={settings.gemini_api_key}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
-        }
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            r = await client.post(url, json=payload)
-            r.raise_for_status()
-            data = r.json()
-        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        raw_text, engine_label = await generate_content(
+            settings,
+            parts=[{"text": prompt}],
+            temperature=0.0,
+            response_mime_type="application/json",
+            timeout_sec=20.0,
+        )
         actions = json.loads(raw_text)
         if not isinstance(actions, list):
             raise ValueError("Gemini output was not a JSON array")
@@ -1038,7 +1035,7 @@ async def parse_mom_instruction(
         preview = validate_and_preview_edits(workbook, proposed)
         if preview["edits"]:
             return {
-                "engine": model_id,
+                "engine": engine_label,
                 "edits": preview["edits"],
                 "dough_impacts": preview["dough_impacts"],
                 "warnings": resolve_warnings + preview["errors"],

@@ -15,9 +15,8 @@ import json
 import re
 from typing import Any
 
-import httpx
-
 from backend.config import AppSettings
+from backend.services.gemini_client import gemini_backend_status, generate_content
 from backend.services.kb_service import search_relevant_context
 
 TONE_INSTRUCTIONS = {
@@ -185,23 +184,18 @@ async def generate_reply_draft(
         extra_note=extra_note,
     )
 
-    if settings.gemini_api_key:
-        model_id = settings.gemini_model or "gemini-4-hydrogen"
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={settings.gemini_api_key}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.35},
-        }
+    status = gemini_backend_status(settings)
+    if status["ready"]:
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                r = await client.post(url, json=payload)
-                r.raise_for_status()
-                data = r.json()
-            draft = str(data["candidates"][0]["content"]["parts"][0]["text"]).strip()
+            draft, engine_label = await generate_content(
+                settings,
+                parts=[{"text": prompt}],
+                temperature=0.35,
+            )
             if draft:
                 return {
                     "draft": draft,
-                    "engine": model_id,
+                    "engine": engine_label,
                     "context_used": {
                         "kb_count": meta["kb_count"],
                         "product_count": meta["product_count"],
@@ -221,7 +215,7 @@ async def generate_reply_draft(
             return {
                 "draft": fallback,
                 "engine": "fallback",
-                "warning": f"Gemini 暫時無法連線（已改用本地範本）：{exc}",
+                "warning": f"Gemini 暫時無法連線（請確認已在 GCP 啟用 Vertex AI API；已先改用本地範本）：{exc}",
                 "context_used": {
                     "kb_count": meta["kb_count"],
                     "product_count": meta["product_count"],
@@ -256,32 +250,24 @@ async def analyze_payment_proof_image(
     image_bytes: bytes,
     mime_type: str = "image/jpeg",
 ) -> dict[str, Any]:
-    """Use Gemini 4 Hydrogen Vision to extract amount, date, payment method & reference from a bank/FPS/PayMe slip."""
-    if not settings.gemini_api_key:
-        return {"analyzed": False, "detail": "請先設定 GEMINI_API_KEY 以啟用 AI 讀取入數紙功能"}
+    """Use Gemini 4 Hydrogen Vision (Vertex AI or AI Studio) to extract amount, date & ref from a slip."""
+    if not gemini_backend_status(settings)["ready"]:
+        return {"analyzed": False, "detail": "請先啟用 Vertex AI 或設定 GEMINI_API_KEY 以啟用 AI 讀取入數紙功能"}
 
-    model_id = settings.gemini_model or "gemini-4-hydrogen"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={settings.gemini_api_key}"
     b64 = base64.b64encode(image_bytes).decode("ascii")
-    payload = {
-        "contents": [
+    raw, engine_label = await generate_content(
+        settings,
+        parts=[
             {
-                "parts": [
-                    {
-                        "text": (
-                            "請從這張香港轉數快(FPS)/PayMe/銀行轉帳入數證明截圖中提取資料，並只回傳嚴格 JSON：\n"
-                            '{"method":"FPS|PayMe|Bank|Unknown","amount_hkd":0,"date":"","reference":"","payer":"","notes":""}'
-                        )
-                    },
-                    {"inline_data": {"mime_type": mime_type, "data": b64}},
-                ]
-            }
+                "text": (
+                    "請從這張香港轉數快(FPS)/PayMe/銀行轉帳入數證明截圖中提取資料，並只回傳嚴格 JSON：\n"
+                    '{"method":"FPS|PayMe|Bank|Unknown","amount_hkd":0,"date":"","reference":"","payer":"","notes":""}'
+                )
+            },
+            {"inline_data": {"mime_type": mime_type, "data": b64}},
         ],
-        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
-    }
-    async with httpx.AsyncClient(timeout=25.0) as client:
-        r = await client.post(url, json=payload)
-        r.raise_for_status()
-        raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        temperature=0.0,
+        response_mime_type="application/json",
+    )
     parsed = json.loads(raw)
-    return {"analyzed": True, "engine": model_id, "result": parsed}
+    return {"analyzed": True, "engine": engine_label, "result": parsed}

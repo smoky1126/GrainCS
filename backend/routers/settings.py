@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
 from backend.config import get_settings
 from backend.db import get_conn, log_audit, upsert_sku
+from backend.services.gemini_client import gemini_backend_status
 from backend.services.gmail_service import gmail_connected
 from backend.services.google_sync import google_service_account_ready
 from backend.services.shopify_client import ShopifyClient
@@ -52,7 +53,7 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
             "zapiet_api": bool(settings.zapiet_api_key),
             "shipping_drive": bool(google_ready and settings.shipping_root_folder_id),
             "production_qty_sheet": bool(google_ready and settings.production_qty_sheet_id),
-            "gemini_ai": bool(settings.gemini_api_key),
+            "gemini_ai": gemini_backend_status(settings)["ready"],
             "gmail_inbox": gmail_connected(settings),
             "meta_inbox": bool(settings.meta_page_access_token),
             "whatsapp_inbox": bool(settings.whatsapp_phone_number_id and settings.whatsapp_access_token),
