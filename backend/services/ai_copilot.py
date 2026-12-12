@@ -68,24 +68,26 @@ def _build_grounded_prompt(
     ) or "（未有匹配訂單）"
 
     style_block = "\n".join(
-        f"範本 {i + 1}: {s['staff_reply'][:260]}"
-        for i, s in enumerate(ctx["style_samples"][:4])
-    ) or "（沿用標準友善香港手工麵包店客服語氣）"
+        f"真實過往回覆 {i + 1}（{s['staff_name'] or 'CS'} / 相關主題：{s['customer_snippet'] or '一般查詢'}）：\n{s['staff_reply'][:380]}"
+        for i, s in enumerate(ctx["style_samples"][:6])
+    ) or "（尚未匯入過往已寄出郵件範本，請使用親切自然的香港手工麵包店客服語氣）"
 
     prompt = (
         f"你是 {settings.company_name}（香港手工麵包及西餅店）的專屬資深客戶服務同事。\n"
         f"請為以下來自 {channel.upper()} 的客人查詢撰寫一則可直接發送的回覆草稿。\n\n"
         "【核心規則】\n"
         f"1. {tone_rule}\n"
-        "2. 嚴格根據以下【實時訂單】、【產品目錄】與【知識庫/快捷回覆】作答，切勿虛構未提供的價錢、分店地址或承諾。\n"
-        "3. 如涉及退款、嚴重投訴或需要人手確認的特殊要求，請用禮貌語氣先致歉並說明同事正即時跟進。\n"
-        "4. 只輸出回覆正文，不要加上『草稿：』、『回覆如下：』等前綴。\n\n"
+        "2. 語氣與措辭請**最優先模仿【本店真實過往客服回覆】**（這是最能代表本店風格的黃金範本）。\n"
+        "3. 【快捷回覆試算表】僅作為次要事實/結構參考，切勿生硬照抄或引用過時/季節性優惠。\n"
+        "4. 嚴格根據【實時訂單】與【產品目錄】作答，切勿虛構未提供的價錢、分店地址或承諾。\n"
+        "5. 如涉及退款、嚴重投訴或需要人手確認的特殊要求，請用禮貌語氣先致歉並說明同事正即時跟進。\n"
+        "6. 只輸出回覆正文，不要加上『草稿：』、『回覆如下：』等前綴。\n\n"
         f"【客人名稱】{customer_name or '客人'}\n"
         f"【對話內容】\n{customer_text}\n\n"
         f"【客戶相關 Shopify 實時訂單】\n{order_block}\n\n"
-        f"【相關產品資料】\n{prod_block}\n\n"
-        f"【店舖知識庫與常用快捷回覆】\n{kb_block}\n\n"
-        f"【本店過往客服語氣參考】\n{style_block}\n"
+        f"【最優先參考：本店真實過往客服回覆（語氣與做法黃金範本）】\n{style_block}\n\n"
+        f"【相關 Shopify 產品資料】\n{prod_block}\n\n"
+        f"【次要參考：快捷回覆與 FAQ（僅作輔助，請靈活改寫）】\n{kb_block}\n"
     )
     if extra_note.strip():
         prompt += f"\n【客服同事額外指示】\n{extra_note.strip()}\n"

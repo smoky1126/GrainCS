@@ -159,9 +159,17 @@ async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:
         first_joined = " ".join(first_row).lower()
         has_header = any(
             kw in first_joined
-            for kw in ("題", "topic", "title", "category", "類別", "分類", "中文", "英文", "reply", "回覆", "內容", "快捷")
+            for kw in ("faq", "題", "topic", "title", "category", "類別", "分類", "中文", "英文", "reply", "回覆", "內容", "快捷", "zh", "en")
         )
         start_idx = 1 if has_header else 0
+
+        # Auto-disable archived/past-year seasonal or scratch tabs (e.g. 月餅2025, Sheet5) so AI doesn't quote old promos
+        tab_enabled = 1
+        m_yr = re.search(r"(20\d{2})", tab_title)
+        if m_yr and int(m_yr.group(1)) < int(now[:4]):
+            tab_enabled = 0
+        if re.match(r"^sheet\d+$", tab_title.strip(), re.I):
+            tab_enabled = 0
 
         def _col_idx(keywords: tuple[str, ...]) -> int | None:
             if not has_header:
@@ -173,11 +181,12 @@ async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:
             return None
 
         idx_cat = _col_idx(("類別", "分類", "category", "type"))
-        idx_title = _col_idx(("標題", "問題", "情境", "項目", "topic", "title", "question", "name"))
+        idx_title = _col_idx(("faq", "標題", "問題", "情境", "項目", "topic", "title", "question", "name"))
         idx_zh = _col_idx(("中文", "廣東話", "繁體", "reply", "回覆", "內容", "content", "template", "zh"))
         idx_en = _col_idx(("英文", "english", "en"))
         idx_sc = _col_idx(("快捷", "shortcut", "code"))
 
+        last_title = ""
         for row in values[start_idx:]:
             clean = [str(c or "").strip() for c in row]
             if not any(clean):
@@ -192,9 +201,8 @@ async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:
                 zh = _get(idx_zh)
                 en = _get(idx_en)
                 sc = _get(idx_sc)
-                # Fallback if columns weren't explicitly named
-                if not title and clean:
-                    title = clean[0]
+                if not title and last_title:
+                    title = last_title
                 if not zh and len(clean) > 1:
                     zh = clean[1]
             else:
@@ -207,17 +215,20 @@ async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:
 
             if not title and not zh and not en:
                 continue
-            if not title:
+            if title:
+                last_title = title.splitlines()[0].strip()
+            else:
                 title = (zh or en)[:28]
 
             imported_rows.append(
                 {
                     "category": cat[:40],
-                    "title": title[:120],
+                    "title": title.replace("\n", " / ")[:120],
                     "shortcut": sc[:30],
                     "content_zh": zh,
                     "content_en": en,
                     "tags": tab_title,
+                    "enabled": tab_enabled,
                 }
             )
 
@@ -228,7 +239,7 @@ async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:
                 """
                 INSERT INTO kb_entries (
                     category, title, shortcut, content_zh, content_en, tags, source, enabled, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'google_sheet', 1, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 'google_sheet', ?, ?)
                 """,
                 (
                     r["category"],
@@ -237,12 +248,20 @@ async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:
                     r["content_zh"],
                     r["content_en"],
                     r["tags"],
+                    int(r["enabled"]),
                     now,
                 ),
             )
         log_sync(conn, "cs_quick_reply_sync", "ok", len(imported_rows), f"Synced {len(imported_rows)} quick replies")
 
-    return {"synced": len(imported_rows), "status": "ok", "sheet_title": meta["title"]}
+    active_count = sum(1 for r in imported_rows if r["enabled"] == 1)
+    return {
+        "synced": len(imported_rows),
+        "active": active_count,
+        "archived": len(imported_rows) - active_count,
+        "status": "ok",
+        "sheet_title": meta["title"],
+    }
 
 
 def list_kb_entries(q: str = "", category: str = "", enabled_only: bool = False) -> list[dict[str, Any]]:
