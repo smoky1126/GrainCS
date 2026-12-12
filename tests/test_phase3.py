@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.config import clear_settings_cache
+from backend.config import clear_settings_cache, get_settings
 from backend.db import get_conn, init_db, upsert_order
 from backend.main import app
 from backend.services.gmail_service import is_likely_junk_or_automated
@@ -26,6 +26,7 @@ from backend.services.inbox_service import (
     parse_shopify_contact_form,
     upsert_inbound_message,
 )
+from backend.services.kb_service import import_style_samples_from_mbox, list_style_samples
 
 
 @pytest.fixture()
@@ -267,3 +268,39 @@ def test_gmail_junk_and_marketing_filter(isolated_db):
         cs_mailboxes=("cs@bakery.example.com", "hello@bakery.example.com"),
     )
     assert junk4 is False
+
+
+def test_google_groups_mbox_baseline_importer(isolated_db):
+    # Use domain matching company.toml / company.example.toml users
+    s = get_settings()
+    staff_email = next(iter(s.users.keys()), "cs@example.com")
+    dom = staff_email.split("@")[1]
+    sample_mbox = (
+        f"From customer@gmail.com Sat Dec 12 10:00:00 2026\n"
+        f"From: Customer <customer@gmail.com>\n"
+        f"To: cs@{dom}\n"
+        f"Subject: Cake Inquiry\n\n"
+        f"Hi, can I order a pistachio cake for Sunday?\n\n"
+        f"From {staff_email} Sat Dec 12 10:05:00 2026\n"
+        f"From: CS Staff <{staff_email}>\n"
+        f"To: Customer <customer@gmail.com>\n"
+        f"Cc: cs@{dom}\n"
+        f"Subject: Re: Cake Inquiry\n"
+        f"Content-Type: text/plain; charset=utf-8\n\n"
+        f"您好！多謝查詢，開心果蛋糕可提前兩日於網站預訂，並可選擇五間分店自取。\n\n"
+        f"> On Sat, Dec 12, 2026 Customer wrote:\n"
+        f"> Hi, can I order a pistachio cake?\n\n"
+        f"From {staff_email} Sat Dec 12 11:00:00 2026\n"
+        f"From: CS Staff <{staff_email}>\n"
+        f"To: manager@{dom}\n"
+        f"Subject: Internal chat\n\n"
+        f"This internal staff-to-staff message should be skipped completely.\n"
+    ).encode("utf-8")
+
+    res = import_style_samples_from_mbox(sample_mbox, s, max_samples=10)
+    assert res["scanned"] == 3
+    assert res["imported"] == 1
+    samples = list_style_samples()
+    assert len(samples) == 1
+    assert "開心果蛋糕可提前兩日" in samples[0]["staff_reply"]
+    assert "Customer wrote" not in samples[0]["staff_reply"]

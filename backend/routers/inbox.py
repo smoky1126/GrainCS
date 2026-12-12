@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -37,6 +37,7 @@ from backend.services.kb_service import (
     add_style_sample,
     delete_kb_entry,
     delete_style_sample,
+    import_style_samples_from_mbox,
     list_kb_entries,
     list_shopify_products,
     list_style_samples,
@@ -524,6 +525,18 @@ def delete_style_sample_endpoint(
 ) -> dict[str, Any]:
     delete_style_sample(sample_id)
     return {"deleted": sample_id}
+
+
+@router.post("/style-samples/import-mbox")
+async def import_style_samples_mbox_endpoint(
+    file: UploadFile = File(...),
+    max_samples: int = Query(default=35, ge=5, le=80),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上載檔案為空")
+    return import_style_samples_from_mbox(content, get_settings(), max_samples=max_samples)
 
 
 class ManualThreadPayload(BaseModel):

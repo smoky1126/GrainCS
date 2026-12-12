@@ -326,6 +326,16 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
     },
   })
 
+  const importMboxMut = useMutation({
+    mutationFn: api.importStyleMbox,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-styles'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      notify(`已從 Google Groups 匯出檔（掃描 ${res.scanned} 封）學習 ${res.imported} 條真實客服回覆！`)
+    },
+    onError: (err) => notify(`匯入 .mbox 失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
   const handleConnectGmail = async () => {
     try {
       const { auth_url } = await api.getGmailAuthUrl()
@@ -1293,20 +1303,36 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
 
             {kbTab === 'style' && (
               <div className="space-y-4">
-                <div className="flex items-center justify-between rounded-2xl border border-amber-200 bg-amber-50/50 p-3.5 text-xs">
-                  <span className="text-amber-950 font-medium">
-                    讓 AI 參考真實過往客服（如 Milly / 客服同事）的回覆語氣與習慣
-                  </span>
-                  {meta?.channels.gmail_connected && (
-                    <button
-                      type="button"
-                      disabled={learnStyleMut.isPending}
-                      onClick={() => learnStyleMut.mutate()}
-                      className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 shrink-0"
-                    >
-                      從 Gmail 已寄出學習
-                    </button>
-                  )}
+                <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-3.5 text-xs space-y-2.5">
+                  <div className="text-amber-950 font-medium">
+                    讓 AI 優先模仿過往真實客服（如 Milly / Carmen）的語氣與做法：可先匯入 Google Groups 歷史紀錄作基準，日後同事登入再補學最新回覆！
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800 cursor-pointer">
+                      <span>{importMboxMut.isPending ? '解析中…' : '匯入 Google Groups (.mbox)'}</span>
+                      <input
+                        type="file"
+                        accept=".mbox,.eml,.txt"
+                        className="hidden"
+                        disabled={importMboxMut.isPending}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0]
+                          if (f) importMboxMut.mutate(f)
+                          e.target.value = ''
+                        }}
+                      />
+                    </label>
+                    {meta?.channels.gmail_connected && (
+                      <button
+                        type="button"
+                        disabled={learnStyleMut.isPending}
+                        onClick={() => learnStyleMut.mutate()}
+                        className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 shrink-0"
+                      >
+                        從 Gmail 已寄出學習 (近 3 年)
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5] p-4 space-y-2">

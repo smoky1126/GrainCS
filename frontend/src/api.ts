@@ -426,6 +426,22 @@ export const api = {
 
   deleteStyleSample: (id: number) =>
     apiFetch<{ deleted: number }>(`/api/inbox/style-samples/${id}`, { method: 'DELETE' }),
+
+  importStyleMbox: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const headers = new Headers()
+    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
+    const res = await fetch('/api/inbox/style-samples/import-mbox', {
+      method: 'POST',
+      headers,
+      body: fd,
+    })
+    if (!res.ok) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`)
+    }
+    return res.json() as Promise<{ imported: number; scanned: number; status: string }>
+  },
 }
 
 export function shopBadgeClasses(color: string): string {

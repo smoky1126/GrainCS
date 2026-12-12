@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import email
+import email.header
+import email.utils
 import html
 import json
+import mailbox
 import re
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from backend.config import AppSettings
@@ -412,6 +418,159 @@ def add_style_sample(
 def delete_style_sample(sample_id: int) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM inbox_style_samples WHERE id=?", (sample_id,))
+
+
+def _decode_mime_header(raw: str) -> str:
+    if not raw:
+        return ""
+    parts = email.header.decode_header(raw)
+    out: list[str] = []
+    for chunk, charset in parts:
+        if isinstance(chunk, bytes):
+            out.append(chunk.decode(charset or "utf-8", errors="replace"))
+        else:
+            out.append(str(chunk))
+    return "".join(out).strip()
+
+
+def _extract_plain_from_email_msg(msg: email.message.Message) -> str:
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_disposition() == "attachment":
+                continue
+            ctype = (part.get_content_type() or "").lower()
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            text = payload.decode(charset, errors="replace")
+            if ctype == "text/plain":
+                plain_parts.append(text)
+            elif ctype == "text/html":
+                html_parts.append(text)
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            text = payload.decode(charset, errors="replace")
+            if (msg.get_content_type() or "").lower() == "text/html":
+                html_parts.append(text)
+            else:
+                plain_parts.append(text)
+    raw = "\n".join(plain_parts).strip() if plain_parts else _strip_html("\n".join(html_parts))
+    # Strip quoted previous messages ('>', 'On ... wrote:', '--- Original Message ---')
+    clean_lines: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if (
+            s.startswith(">")
+            or re.match(r"^On .+ wrote:$", s)
+            or re.match(r"^在 .+ 寫道：$", s)
+            or "Original Message" in s
+            or s.startswith("From:") and clean_lines
+        ):
+            break
+        clean_lines.append(line)
+    return "\n".join(clean_lines).strip()
+
+
+def import_style_samples_from_mbox(
+    mbox_bytes: bytes,
+    settings: AppSettings,
+    max_samples: int = 35,
+) -> dict[str, Any]:
+    """Parse a Google Groups / Takeout .mbox archive and extract real staff replies to external customers
+    as baseline tone samples for Gemini 4 Hydrogen.
+    """
+    own_domains: set[str] = set()
+    for mb in settings.gmail_cs_mailboxes:
+        if "@" in mb:
+            own_domains.add(mb.split("@", 1)[1].strip().lower())
+    for email_key in settings.users.keys():
+        if "@" in email_key:
+            own_domains.add(email_key.split("@", 1)[1].strip().lower())
+
+    tmp_path = None
+    extracted: list[dict[str, str]] = []
+    seen_snippets: set[str] = set()
+    total_scanned = 0
+
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mbox", delete=False) as tf:
+            tf.write(mbox_bytes)
+            tmp_path = Path(tf.name)
+
+        box = mailbox.mbox(str(tmp_path))
+        try:
+            messages = list(box)
+        finally:
+            box.close()
+
+        # Process newest messages first (reverse chronological order in mbox)
+        for msg in reversed(messages):
+            total_scanned += 1
+            if len(extracted) >= max_samples:
+                break
+            from_raw = _decode_mime_header(str(msg.get("From") or ""))
+            to_raw = _decode_mime_header(str(msg.get("To") or ""))
+            cc_raw = _decode_mime_header(str(msg.get("Cc") or ""))
+            subject = _decode_mime_header(str(msg.get("Subject") or ""))
+
+            staff_name, from_addr = email.utils.parseaddr(from_raw)
+            from_low = from_addr.strip().lower()
+            if not from_low:
+                continue
+
+            # Must be sent by our staff (own domain)
+            if own_domains and not any(from_low.endswith(f"@{d}") for d in own_domains):
+                continue
+
+            # Must have at least one external customer recipient (skip internal staff-only chatter)
+            all_recips = [addr.strip().lower() for _, addr in email.utils.getaddresses([to_raw, cc_raw]) if addr]
+            has_external = any(
+                own_domains and not any(r.endswith(f"@{d}") for d in own_domains)
+                for r in all_recips
+            )
+            if own_domains and all_recips and not has_external:
+                continue
+
+            reply_text = _extract_plain_from_email_msg(msg)
+            if len(reply_text) < 25:
+                continue
+            dedup_key = re.sub(r"\s+", "", reply_text[:80])
+            if dedup_key in seen_snippets:
+                continue
+            seen_snippets.add(dedup_key)
+
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", reply_text))
+            extracted.append(
+                {
+                    "customer_snippet": subject[:200],
+                    "staff_reply": reply_text[:800],
+                    "staff_name": staff_name or from_low.split("@")[0],
+                    "language": "zh" if has_cjk else "en",
+                }
+            )
+    finally:
+        if tmp_path and tmp_path.is_file():
+            tmp_path.unlink(missing_ok=True)
+
+    for item in extracted:
+        add_style_sample(
+            channel="google_groups_mbox",
+            customer_snippet=item["customer_snippet"],
+            staff_reply=item["staff_reply"],
+            staff_name=item["staff_name"],
+            language=item["language"],
+        )
+
+    return {
+        "imported": len(extracted),
+        "scanned": total_scanned,
+        "status": "ok",
+    }
 
 
 def search_relevant_context(query_text: str, kb_limit: int = 8, prod_limit: int = 6) -> dict[str, Any]:
