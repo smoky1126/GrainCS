@@ -53,6 +53,7 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
 
   // Reply composer
   const [replyText, setReplyText] = useState('')
+  const [aiExtraNote, setAiExtraNote] = useState('')
   const [aiUsed, setAiUsed] = useState(false)
   const [resolveAfterSend, setResolveAfterSend] = useState(false)
   const [aiBanner, setAiBanner] = useState('')
@@ -70,6 +71,7 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
   const [spText, setSpText] = useState('')
   const [spPhone, setSpPhone] = useState('')
   const [spTone, setSpTone] = useState('standard')
+  const [spExtraNote, setSpExtraNote] = useState('')
   const [spDraft, setSpDraft] = useState('')
   const [spOrders, setSpOrders] = useState<
     { order_name: string; pickup_date: string; shop_label: string; payment_status: string }[]
@@ -170,7 +172,8 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
   })
 
   const aiDraftMut = useMutation({
-    mutationFn: (tone: string) => api.generateThreadAiDraft(activeThreadId!, { tone }),
+    mutationFn: (tone: string) =>
+      api.generateThreadAiDraft(activeThreadId!, { tone, extra_note: aiExtraNote }),
     onSuccess: (res) => {
       setReplyText(res.draft)
       setAiUsed(true)
@@ -209,6 +212,7 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
         customer_phone: spPhone,
         tone: spTone,
         channel: 'whatsapp',
+        extra_note: spExtraNote,
       }),
     onSuccess: (res) => {
       setSpDraft(res.draft)
@@ -767,6 +771,13 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
                   )}
                 </div>
 
+                <input
+                  value={aiExtraNote}
+                  onChange={(e) => setAiExtraNote(e.target.value)}
+                  placeholder="給 AI 的補充指示（選填，例：提醒客人最少訂 10 個、用禮貌書面語、叫佢提供電話）"
+                  className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5]/60 px-3 py-1.5 text-[11px] text-stone-800 placeholder:text-stone-400 focus:bg-white focus:border-amber-500 focus:outline-none"
+                />
+
                 {aiBanner && (
                   <div className="rounded-xl bg-amber-50/70 border border-amber-200/70 px-3 py-1.5 text-[11px] text-amber-950">
                     {aiBanner}
@@ -952,6 +963,13 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
               onChange={(e) => setSpText(e.target.value)}
               placeholder="貼上客人的 WhatsApp / IG 訊息（例如：你好，請問 #15820 可唔可以改星期日太古拎？同埋想問開心果蛋糕有無果仁？）"
               className="w-full rounded-2xl border border-[#E7E1D8] p-3 text-xs focus:border-amber-500 focus:outline-none"
+            />
+
+            <input
+              value={spExtraNote}
+              onChange={(e) => setSpExtraNote(e.target.value)}
+              placeholder="給 AI 的補充指示（選填，例：講明最少訂10個、須提早兩日落單、改用書面語）"
+              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5]/60 px-3 py-2 text-xs text-stone-800 focus:bg-white focus:border-amber-500 focus:outline-none"
             />
 
             <div className="flex justify-end">
