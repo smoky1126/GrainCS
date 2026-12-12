@@ -348,7 +348,10 @@ export const api = {
       { method: 'POST' },
     ),
 
-  syncGmailInbox: () => apiFetch<{ synced: number; status: string }>('/api/inbox/gmail/sync', { method: 'POST' }),
+  syncGmailInbox: () =>
+    apiFetch<{ synced: number; skipped_junk?: number; status: string }>('/api/inbox/gmail/sync', {
+      method: 'POST',
+    }),
 
   learnGmailStyle: () =>
     apiFetch<{ learned: number; status: string }>('/api/inbox/gmail/learn-style', { method: 'POST' }),

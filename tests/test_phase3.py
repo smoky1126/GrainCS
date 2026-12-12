@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from backend.config import clear_settings_cache
 from backend.db import get_conn, init_db, upsert_order
 from backend.main import app
+from backend.services.gmail_service import is_likely_junk_or_automated
 from backend.services.inbox_service import (
     detect_payment_proof,
     parse_shopify_contact_form,
@@ -225,3 +226,38 @@ def test_kb_and_style_samples_crud_and_rbac(isolated_db):
 
     r_del = client.delete(f"/api/inbox/kb/{eid}", headers={"X-Dev-Role": "cs"})
     assert r_del.status_code == 200
+
+
+def test_gmail_junk_and_marketing_filter(isolated_db):
+    _seed_unpaid_order()
+
+    # 1. Newsletter with List-Unsubscribe -> filtered out
+    junk, reason = is_likely_junk_or_automated(
+        {"list-unsubscribe": "<mailto:unsub@promo.com>"},
+        "deals@promo.com",
+        "Weekly Bakery Supply Newsletter",
+        "Check out our discounts",
+    )
+    assert junk is True and reason == "list-unsubscribe"
+
+    # 2. Automated noreply marketing -> filtered out
+    junk2, _ = is_likely_junk_or_automated({}, "noreply@saas.io", "Security alert", "New login")
+    assert junk2 is True
+
+    # 3. Real Shopify Contact Form (even from mailer@shopify.com with bulk header) -> ALWAYS KEPT!
+    junk3, _ = is_likely_junk_or_automated(
+        {"precedence": "bulk"},
+        "mailer@shopify.com",
+        "New customer message",
+        "Name: Amy\nEmail: amy@test.com\nBody: Can I order a birthday cake?",
+    )
+    assert junk3 is False
+
+    # 4. Real customer asking about cake -> ALWAYS KEPT!
+    junk4, _ = is_likely_junk_or_automated(
+        {},
+        "customer@gmail.com",
+        "查詢生日蛋糕預訂",
+        "你好，想問下星期六可唔可以訂一個開心果蛋糕？",
+    )
+    assert junk4 is False

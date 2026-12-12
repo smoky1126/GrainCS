@@ -24,8 +24,108 @@ import httpx
 
 from backend.config import ROOT, AppSettings
 from backend.db import get_conn, log_sync
-from backend.services.inbox_service import upsert_inbound_message
+from backend.services.inbox_service import (
+    detect_payment_proof,
+    find_matching_orders,
+    parse_shopify_contact_form,
+    upsert_inbound_message,
+)
 from backend.services.kb_service import add_style_sample
+
+NOISE_SENDER_PREFIXES = (
+    "noreply@",
+    "no-reply@",
+    "no_reply@",
+    "donotreply@",
+    "do-not-reply@",
+    "newsletter@",
+    "news@",
+    "marketing@",
+    "promo@",
+    "promotions@",
+    "notifications@",
+    "notification@",
+    "mailer-daemon@",
+    "postmaster@",
+    "bounce@",
+    "updates@",
+    "digest@",
+    "automated@",
+)
+
+JUNK_SUBJECT_KEYWORDS = (
+    "unsubscribe",
+    "newsletter",
+    "limited time offer",
+    "special offer",
+    "black friday",
+    "cyber monday",
+    "seo service",
+    "backlink",
+    "guest post",
+    "web design proposal",
+    "increase your traffic",
+    "security alert",
+    "new sign-in",
+    "verify your email",
+    "verification code",
+    "one-time password",
+    "otp code",
+    "subscription renewed",
+    "退訂",
+    "電子報",
+    "廣告合作",
+    "推廣優惠",
+    "安全快訊",
+    "驗證碼",
+)
+
+
+def is_likely_junk_or_automated(
+    headers_map: dict[str, str],
+    sender_addr: str,
+    subject: str,
+    body_text: str,
+    attachments: list[dict[str, Any]] | None = None,
+) -> tuple[bool, str]:
+    """Filter out marketing blasts, newsletters, cold spam, and automated system alerts,
+    while NEVER dropping Shopify contact forms, payment proofs, or known Shopify customers.
+    """
+    addr_low = (sender_addr or "").strip().lower()
+    subj_low = (subject or "").strip().lower()
+
+    # Whitelist 1: Shopify store contact form emails to hello@
+    form = parse_shopify_contact_form(subject, body_text, addr_low)
+    if form["is_contact_form"]:
+        return False, ""
+
+    # Whitelist 2: Payment proof emails (FPS / PayMe / bank transfer)
+    if detect_payment_proof(subject, body_text, attachments):
+        return False, ""
+
+    # Whitelist 3: Sender matches a real customer in local Shopify orders DB
+    if addr_low and find_matching_orders(customer_email=addr_low, limit=1):
+        return False, ""
+
+    # Filter 1: Bulk / mailing-list / automated headers
+    if headers_map.get("list-unsubscribe") or headers_map.get("list-id"):
+        return True, "list-unsubscribe"
+    prec = headers_map.get("precedence", "").lower()
+    if any(p in prec for p in ("bulk", "list", "junk")):
+        return True, f"precedence:{prec}"
+    auto_sub = headers_map.get("auto-submitted", "").lower()
+    if auto_sub and auto_sub != "no":
+        return True, f"auto-submitted:{auto_sub}"
+
+    # Filter 2: Automated / marketing sender prefixes
+    if any(addr_low.startswith(pref) for pref in NOISE_SENDER_PREFIXES):
+        return True, "noise-sender"
+
+    # Filter 3: Obvious marketing / spam / system alert subjects
+    if any(kw in subj_low for kw in JUNK_SUBJECT_KEYWORDS):
+        return True, "junk-subject"
+
+    return False, ""
 
 GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -215,11 +315,12 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict
 
     if settings.gmail_cs_mailboxes:
         or_q = " OR ".join(f"to:{addr}" for addr in settings.gmail_cs_mailboxes)
-        query = f"({or_q}) -in:spam -in:trash"
+        query = f"({or_q}) -category:promotions -category:social -category:forums -in:spam -in:trash"
     else:
-        query = "in:inbox -in:spam -in:trash"
+        query = "in:inbox -category:promotions -category:social -category:forums -in:spam -in:trash"
 
     ingested = 0
+    skipped_junk = 0
     async with httpx.AsyncClient(timeout=25.0) as client:
         r = await client.get(
             "https://gmail.googleapis.com/gmail/v1/users/me/messages",
@@ -242,6 +343,9 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict
             label_ids = set(msg.get("labelIds") or [])
             if "SENT" in label_ids and "INBOX" not in label_ids:
                 continue
+            if "CATEGORY_PROMOTIONS" in label_ids or "CATEGORY_SOCIAL" in label_ids:
+                skipped_junk += 1
+                continue
 
             payload = msg.get("payload") or {}
             hmap = _header_map(payload)
@@ -260,6 +364,11 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict
             if not body_text:
                 body_text = str(msg.get("snippet") or "")
 
+            is_junk, _reason = is_likely_junk_or_automated(hmap, sender_addr, subject, body_text, attachments)
+            if is_junk:
+                skipped_junk += 1
+                continue
+
             res = upsert_inbound_message(
                 channel="gmail",
                 external_thread_id=str(msg.get("threadId") or mid),
@@ -276,9 +385,15 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict
                 ingested += 1
 
     with get_conn() as conn:
-        log_sync(conn, "gmail_inbox_sync", "ok", ingested, f"Ingested {ingested} new emails")
+        log_sync(
+            conn,
+            "gmail_inbox_sync",
+            "ok",
+            ingested,
+            f"Ingested {ingested} customer emails (filtered {skipped_junk} junk/marketing)",
+        )
 
-    return {"synced": ingested, "checked": len(msg_refs), "status": "ok"}
+    return {"synced": ingested, "skipped_junk": skipped_junk, "checked": len(msg_refs), "status": "ok"}
 
 
 async def fetch_gmail_attachment_bytes(

@@ -146,7 +146,11 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['inbox-threads'] })
       qc.invalidateQueries({ queryKey: ['inbox-meta'] })
-      notify(res.status === 'ok' ? `Gmail 同步完成：新增 ${res.synced} 封查詢郵件` : '尚未連線 Gmail 帳號')
+      notify(
+        res.status === 'ok'
+          ? `Gmail 同步完成：新增 ${res.synced} 封客人查詢（已自動過濾 ${res.skipped_junk ?? 0} 封廣告/系統郵件）`
+          : '尚未連線 Gmail 帳號',
+      )
     },
   })
 
