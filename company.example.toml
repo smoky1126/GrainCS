@@ -91,6 +91,10 @@ gmail_token_file = "local_data/gmail_token.json"
 portal_url = ""
 
 [ai]
+provider = "auto"
+vertex_enabled = false
+vertex_project_id = ""
+vertex_location = "global"
 gemini_model = "gemini-4-hydrogen"
 
 # Roles: admin | cs | production | shop

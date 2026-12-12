@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
 from backend.config import get_settings
-from backend.services.gemini_client import gemini_backend_status
+from backend.services.gemini_client import gemini_display_label, gemini_is_configured
 from backend.services.production_qty_service import (
     apply_production_edits,
     list_qty_audit_batches,
@@ -34,8 +34,8 @@ async def get_production_sheet(
         raise HTTPException(status_code=502, detail=f"讀取分店熟包落貨表失敗：{exc}") from exc
     return {
         **wb,
-        "gemini_ready": gemini_backend_status(settings)["ready"],
-        "gemini_model": settings.gemini_model,
+        "gemini_ready": gemini_is_configured(settings),
+        "gemini_model": gemini_display_label(settings) or settings.gemini_model,
     }
 
 

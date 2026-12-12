@@ -16,7 +16,7 @@ import re
 from typing import Any
 
 from backend.config import AppSettings
-from backend.services.gemini_client import gemini_backend_status, generate_content
+from backend.services.gemini_client import gemini_is_configured, generate_gemini_content
 from backend.services.kb_service import search_relevant_context
 
 TONE_INSTRUCTIONS = {
@@ -184,18 +184,18 @@ async def generate_reply_draft(
         extra_note=extra_note,
     )
 
-    status = gemini_backend_status(settings)
-    if status["ready"]:
+    if gemini_is_configured(settings):
         try:
-            draft, engine_label = await generate_content(
+            draft, engine = await generate_gemini_content(
                 settings,
                 parts=[{"text": prompt}],
                 temperature=0.35,
+                timeout=30.0,
             )
             if draft:
                 return {
                     "draft": draft,
-                    "engine": engine_label,
+                    "engine": engine,
                     "context_used": {
                         "kb_count": meta["kb_count"],
                         "product_count": meta["product_count"],
@@ -215,7 +215,7 @@ async def generate_reply_draft(
             return {
                 "draft": fallback,
                 "engine": "fallback",
-                "warning": f"Gemini 暫時無法連線（請確認已在 GCP 啟用 Vertex AI API；已先改用本地範本）：{exc}",
+                "warning": f"Gemini 暫時無法連線（已改用本地範本）：{exc}",
                 "context_used": {
                     "kb_count": meta["kb_count"],
                     "product_count": meta["product_count"],
@@ -235,7 +235,7 @@ async def generate_reply_draft(
     return {
         "draft": fallback,
         "engine": "template_fallback",
-        "warning": "尚未設定 GEMINI_API_KEY（已使用本地快捷回覆與訂單資料生成草稿）",
+        "warning": "尚未啟用 Vertex AI 或 GEMINI_API_KEY（已使用本地快捷回覆與訂單資料生成草稿）",
         "context_used": {
             "kb_count": meta["kb_count"],
             "product_count": meta["product_count"],
@@ -250,12 +250,12 @@ async def analyze_payment_proof_image(
     image_bytes: bytes,
     mime_type: str = "image/jpeg",
 ) -> dict[str, Any]:
-    """Use Gemini 4 Hydrogen Vision (Vertex AI or AI Studio) to extract amount, date & ref from a slip."""
-    if not gemini_backend_status(settings)["ready"]:
+    """Use Gemini 4 Hydrogen Vision to extract amount, date, payment method & reference from a bank/FPS/PayMe slip."""
+    if not gemini_is_configured(settings):
         return {"analyzed": False, "detail": "請先啟用 Vertex AI 或設定 GEMINI_API_KEY 以啟用 AI 讀取入數紙功能"}
 
     b64 = base64.b64encode(image_bytes).decode("ascii")
-    raw, engine_label = await generate_content(
+    raw, engine = await generate_gemini_content(
         settings,
         parts=[
             {
@@ -264,10 +264,11 @@ async def analyze_payment_proof_image(
                     '{"method":"FPS|PayMe|Bank|Unknown","amount_hkd":0,"date":"","reference":"","payer":"","notes":""}'
                 )
             },
-            {"inline_data": {"mime_type": mime_type, "data": b64}},
+            {"inlineData": {"mimeType": mime_type, "data": b64}},
         ],
-        temperature=0.0,
         response_mime_type="application/json",
+        temperature=0.0,
+        timeout=30.0,
     )
     parsed = json.loads(raw)
-    return {"analyzed": True, "engine": engine_label, "result": parsed}
+    return {"analyzed": True, "engine": engine, "result": parsed}

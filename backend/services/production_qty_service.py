@@ -22,7 +22,7 @@ import openpyxl
 
 from backend.config import AppSettings
 from backend.db import get_conn, log_audit, utc_now_iso
-from backend.services.gemini_client import gemini_backend_status, generate_content
+from backend.services.gemini_client import gemini_is_configured, generate_gemini_content
 from backend.services.google_sync import (
     batch_read_sheet_values,
     batch_update_sheet_values,
@@ -996,7 +996,7 @@ async def parse_mom_instruction(
     if not text:
         return {"engine": "none", "edits": [], "dough_impacts": [], "warnings": ["請輸入修改指示"]}
 
-    if not gemini_backend_status(settings)["ready"]:
+    if not gemini_is_configured(settings):
         return parse_mom_instruction_deterministic(workbook, text, default_shop=default_shop)
 
     # Build compact product catalog from WC (union all shops) for grounded Gemini parsing
@@ -1021,12 +1021,12 @@ async def parse_mom_instruction(
     )
 
     try:
-        raw_text, engine_label = await generate_content(
+        raw_text, engine = await generate_gemini_content(
             settings,
             parts=[{"text": prompt}],
-            temperature=0.0,
             response_mime_type="application/json",
-            timeout_sec=20.0,
+            temperature=0.0,
+            timeout=25.0,
         )
         actions = json.loads(raw_text)
         if not isinstance(actions, list):
@@ -1035,7 +1035,7 @@ async def parse_mom_instruction(
         preview = validate_and_preview_edits(workbook, proposed)
         if preview["edits"]:
             return {
-                "engine": engine_label,
+                "engine": engine,
                 "edits": preview["edits"],
                 "dough_impacts": preview["dough_impacts"],
                 "warnings": resolve_warnings + preview["errors"],

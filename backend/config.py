@@ -65,6 +65,10 @@ class AppSettings:
     prediction_output_folder_id: str = ""
     calendar_id: str = ""
     m18_portal_url: str = ""
+    ai_provider: str = "auto"
+    vertex_enabled: bool = False
+    vertex_project_id: str = ""
+    vertex_location: str = "global"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
     cs_quick_reply_sheet_id: str = ""
@@ -209,6 +213,22 @@ def get_settings() -> AppSettings:
         prediction_output_folder_id=str(google.get("prediction_output_folder_id") or "").strip(),
         calendar_id=str(google.get("calendar_id") or "").strip(),
         m18_portal_url=str((data.get("m18") or {}).get("portal_url") or "").strip(),
+        ai_provider=(
+            os.environ.get("AI_PROVIDER", "").strip()
+            or str((data.get("ai") or {}).get("provider") or "auto").strip()
+        ),
+        vertex_enabled=(
+            os.environ.get("VERTEX_AI_ENABLED", "").strip() == "1"
+            or bool((data.get("ai") or {}).get("vertex_enabled", False))
+        ),
+        vertex_project_id=(
+            os.environ.get("VERTEX_PROJECT_ID", "").strip()
+            or str((data.get("ai") or {}).get("vertex_project_id") or "").strip()
+        ),
+        vertex_location=(
+            os.environ.get("VERTEX_LOCATION", "").strip()
+            or str((data.get("ai") or {}).get("vertex_location") or "global").strip()
+        ),
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
         gemini_model=(
             os.environ.get("GEMINI_MODEL", "").strip()

@@ -12,7 +12,7 @@ from backend.auth import AuthenticatedUser, get_current_user, require_roles
 from backend.config import get_settings
 from backend.db import get_conn, log_audit, utc_now_iso
 from backend.services.ai_copilot import analyze_payment_proof_image, generate_reply_draft
-from backend.services.gemini_client import gemini_backend_status
+from backend.services.gemini_client import gemini_display_label, gemini_is_configured
 from backend.services.gmail_service import (
     build_gmail_auth_url,
     exchange_gmail_code,
@@ -64,9 +64,8 @@ def get_inbox_meta(_user: AuthenticatedUser = Depends(get_current_user)) -> dict
             "whatsapp_connected": bool(settings.whatsapp_phone_number_id and settings.whatsapp_access_token),
         },
         "ai": {
-            "gemini_ready": gemini_backend_status(settings)["ready"],
-            "gemini_provider": gemini_backend_status(settings)["provider"],
-            "gemini_model": settings.gemini_model,
+            "gemini_ready": gemini_is_configured(settings),
+            "gemini_model": gemini_display_label(settings) or settings.gemini_model,
         },
         "counts": {
             "kb_entries": kb_count,
