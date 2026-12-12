@@ -30,6 +30,7 @@ from backend.services.m18_service import (
     match_month_folder,
     match_shop_code_from_folder,
     parse_shipping_tab_rows,
+    sanitize_m18_export_bytes,
 )
 from backend.services.production_qty_service import (
     apply_production_edits,
@@ -158,21 +159,40 @@ def test_m18_matchers_and_validator(isolated_db):
     assert match_category_from_sheet_name("「JD甜品 出貨表」-11月") == "PASTRY"
     assert match_category_from_sheet_name("「WC雜貨 出貨表」-11月") == "GROCERY"
 
-    # Pre-flight validation detects stock anomaly & unknown SKU & price mismatch
+    # Pre-flight validation detects header typo ('產品編號4'), stock anomaly, unknown SKU & price mismatch
     rows = [
         ["Title"],
         [],
-        ["產品編號", "項目", "昨天剩貨", "入貨", "生產", "銷售", "壞貨", "鎖貨", "試食", "單價", "銷售金額"],
+        ["產品編號4", "項目", "昨天剩貨", "入貨", "生產", "銷售", "壞貨", "鎖貨", "試食", "單價", "銷售金額"],
         ["A001", "經典牛角", 0, 0, 10, 12, 0, 0, 0, 20, 240],  # sold 12 > total_avail 10
         ["Z999", "神秘產品", 0, 0, 5, 5, 0, 0, 0, 10, 300],    # unknown SKU + price mismatch (300 vs 50)
     ]
     parsed = parse_shipping_tab_rows(rows, sku_map={"A001": {"sku": "A001", "name_en": "Croissant", "name_zh": "經典牛角", "category": ""}})
     codes = {w["code"] for w in parsed["warnings"]}
+    assert "header_typo" in codes
     assert "stock_anomaly" in codes
     assert "unknown_sku" in codes
     assert "amount_mismatch" in codes
     assert parsed["row_count"] == 2
     assert parsed["total_sold"] == 17.0
+
+    # Export sanitizer fixes '產品編號4' -> '產品編號' in both CSV (preserving BOM) and XLSX
+    raw_csv = b"\xef\xbb\xbf" + "日期：,,,\r\n標題,,,\r\n產品編號4,項目,銷售\r\nA001,牛角,10\r\n".encode("utf-8")
+    fixed_csv = sanitize_m18_export_bytes(raw_csv, "csv")
+    assert fixed_csv.startswith(b"\xef\xbb\xbf")
+    assert "產品編號,項目,銷售" in fixed_csv.decode("utf-8-sig")
+    assert "產品編號4" not in fixed_csv.decode("utf-8-sig")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A3"] = "產品編號4"
+    ws["B3"] = "項目"
+    buf = io.BytesIO()
+    wb.save(buf)
+    fixed_xlsx = sanitize_m18_export_bytes(buf.getvalue(), "xlsx")
+    wb2 = openpyxl.load_workbook(io.BytesIO(fixed_xlsx))
+    assert wb2.active["A3"].value == "產品編號"
+    wb2.close()
 
 
 def test_m18_status_api_and_rbac(isolated_db):

@@ -9,6 +9,7 @@ and exports verbatim single-day CSV files (or a full 15-file ZIP) ready for M18 
 from __future__ import annotations
 
 import asyncio
+import csv
 import io
 import json
 import re
@@ -16,6 +17,8 @@ import time
 import zipfile
 from datetime import date
 from typing import Any
+
+import openpyxl
 
 from backend.config import AppSettings
 from backend.db import get_conn, get_sku_map, log_audit, utc_now_iso
@@ -131,6 +134,17 @@ def parse_shipping_tab_rows(
 
     # Map optional columns dynamically by header name (BREAD/PASTRY include an extra '預訂' col before '鎖貨')
     hdr_cells = [str(c or "").strip() for c in rows[header_idx]]
+
+    # Pre-flight M18 header check (e.g. catches accidental typos like '產品編號4' in A3)
+    first_hdr = hdr_cells[0] if hdr_cells else ""
+    if first_hdr and first_hdr != "產品編號":
+        warnings.append(
+            {
+                "severity": "warning",
+                "code": "header_typo",
+                "message": f"標題列 A{header_idx + 1} 異常：「{first_hdr}」（匯出時將自動修正為「產品編號」）",
+            }
+        )
 
     def _find_col(keywords: tuple[str, ...], fallback: int) -> int:
         for i, h in enumerate(hdr_cells):
@@ -586,6 +600,39 @@ def set_m18_status(
     }
 
 
+def sanitize_m18_export_bytes(content: bytes, fmt: str) -> bytes:
+    """Fix stray typos in the A3 '產品編號' header (e.g. '產品編號4') on export without altering valid files."""
+    if fmt == "csv":
+        has_bom = content.startswith(b"\xef\xbb\xbf")
+        text = content.decode("utf-8-sig", errors="replace")
+        # Only touch if a header cell has '產品編號' followed by accidental chars (e.g. 產品編號4)
+        fixed = re.sub(r"(?m)^(產品編號)[^\r\n,]+(,)", r"\1\2", text, count=1)
+        if fixed == text:
+            return content
+        return (b"\xef\xbb\xbf" if has_bom else b"") + fixed.encode("utf-8")
+
+    # For XLSX: only re-save via openpyxl if cell A3 actually contains a stray typo like '產品編號4'
+    wb = openpyxl.load_workbook(io.BytesIO(content))
+    try:
+        ws = wb.active
+        dirty = False
+        for r in range(1, 6):
+            val = ws.cell(r, 1).value
+            if isinstance(val, str):
+                stripped = val.strip()
+                if stripped.startswith("產品編號") and stripped != "產品編號":
+                    ws.cell(r, 1).value = "產品編號"
+                    dirty = True
+                    break
+        if not dirty:
+            return content
+        out = io.BytesIO()
+        wb.save(out)
+        return out.getvalue()
+    finally:
+        wb.close()
+
+
 async def export_single_m18_file(
     settings: AppSettings,
     target_date_str: str,
@@ -597,6 +644,7 @@ async def export_single_m18_file(
     clean_fmt = "xlsx" if fmt.strip().lower() == "xlsx" else "csv"
     sheet_id, gid = await _resolve_sheet_and_gid(settings, target_date_str, shop_code, category)
     content = await export_sheet_tab(settings, sheet_id, gid, fmt=clean_fmt)
+    content = sanitize_m18_export_bytes(content, clean_fmt)
     set_m18_status(target_date_str, shop_code, category, "downloaded", actor_email, only_if_pending=True)
     cat_zh = CATEGORY_LABEL.get(category, category)
     filename = f"{target_date_str}_{shop_code}_{cat_zh}.{clean_fmt}"
