@@ -20,6 +20,7 @@ from typing import Any
 from backend.config import AppSettings
 from backend.db import get_conn, get_sku_map, log_audit, utc_now_iso
 from backend.services.google_sync import (
+    export_sheet_tab,
     export_sheet_tab_csv,
     get_spreadsheet_metadata,
     google_service_account_ready,
@@ -585,6 +586,28 @@ def set_m18_status(
     }
 
 
+async def export_single_m18_file(
+    settings: AppSettings,
+    target_date_str: str,
+    shop_code: str,
+    category: str,
+    actor_email: str,
+    fmt: str = "csv",
+) -> tuple[str, bytes, str]:
+    clean_fmt = "xlsx" if fmt.strip().lower() == "xlsx" else "csv"
+    sheet_id, gid = await _resolve_sheet_and_gid(settings, target_date_str, shop_code, category)
+    content = await export_sheet_tab(settings, sheet_id, gid, fmt=clean_fmt)
+    set_m18_status(target_date_str, shop_code, category, "downloaded", actor_email, only_if_pending=True)
+    cat_zh = CATEGORY_LABEL.get(category, category)
+    filename = f"{target_date_str}_{shop_code}_{cat_zh}.{clean_fmt}"
+    media_type = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if clean_fmt == "xlsx"
+        else "text/csv; charset=utf-8"
+    )
+    return filename, content, media_type
+
+
 async def export_single_m18_csv(
     settings: AppSettings,
     target_date_str: str,
@@ -592,12 +615,10 @@ async def export_single_m18_csv(
     category: str,
     actor_email: str,
 ) -> tuple[str, bytes]:
-    sheet_id, gid = await _resolve_sheet_and_gid(settings, target_date_str, shop_code, category)
-    csv_bytes = await export_sheet_tab_csv(settings, sheet_id, gid)
-    set_m18_status(target_date_str, shop_code, category, "downloaded", actor_email, only_if_pending=True)
-    cat_zh = CATEGORY_LABEL.get(category, category)
-    filename = f"{target_date_str}_{shop_code}_{cat_zh}.csv"
-    return filename, csv_bytes
+    filename, content, _ = await export_single_m18_file(
+        settings, target_date_str, shop_code, category, actor_email, fmt="csv"
+    )
+    return filename, content
 
 
 async def export_batch_m18_zip(
@@ -606,7 +627,9 @@ async def export_batch_m18_zip(
     actor_email: str,
     shops: list[str] | None = None,
     categories: list[str] | None = None,
+    fmt: str = "csv",
 ) -> tuple[str, bytes, int]:
+    clean_fmt = "xlsx" if fmt.strip().lower() == "xlsx" else "csv"
     target_shops = [s.upper() for s in shops] if shops else [s["code"] for s in M18_SHOPS]
     target_cats = [c.upper() for c in categories] if categories else [c["code"] for c in M18_CATEGORIES]
 
@@ -614,7 +637,10 @@ async def export_batch_m18_zip(
 
     async def _fetch(shop_code: str, category: str) -> tuple[str, bytes] | None:
         try:
-            return await export_single_m18_csv(settings, target_date_str, shop_code, category, actor_email)
+            fname, data, _ = await export_single_m18_file(
+                settings, target_date_str, shop_code, category, actor_email, fmt=clean_fmt
+            )
+            return fname, data
         except Exception:
             return None
 
@@ -629,7 +655,7 @@ async def export_batch_m18_zip(
             zf.writestr(fname, content)
             count += 1
 
-    zip_name = f"M18_{target_date_str}_Export.zip"
+    zip_name = f"M18_{target_date_str}_{clean_fmt.upper()}_Export.zip"
     return zip_name, buf.getvalue(), count
 
 

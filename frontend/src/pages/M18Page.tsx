@@ -47,6 +47,7 @@ function healthStyle(health: M18MatrixCell['health']) {
 export function M18Page() {
   const qc = useQueryClient()
   const [targetDate, setTargetDate] = useState<string>(() => formatTodayLocal(-1))
+  const [exportFmt, setExportFmt] = useState<'xlsx' | 'csv'>('csv')
   const [inspectCell, setInspectCell] = useState<M18MatrixCell | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
 
@@ -78,16 +79,19 @@ export function M18Page() {
     })
   }
 
-  const handleDownloadCsv = (cell: M18MatrixCell) => {
+  const handleDownloadCsv = (cell: M18MatrixCell, fmtOverride?: 'xlsx' | 'csv') => {
+    const fmt = fmtOverride || exportFmt
     const url = `/api/m18/export-csv?target_date=${encodeURIComponent(
       cell.target_date,
-    )}&shop=${encodeURIComponent(cell.shop_code)}&category=${encodeURIComponent(cell.category)}`
+    )}&shop=${encodeURIComponent(cell.shop_code)}&category=${encodeURIComponent(
+      cell.category,
+    )}&fmt=${fmt}`
     window.open(url, '_blank')
     setTimeout(() => qc.invalidateQueries({ queryKey: ['m18-matrix'] }), 1200)
   }
 
   const handleDownloadZip = () => {
-    const url = `/api/m18/export-zip?target_date=${encodeURIComponent(targetDate)}`
+    const url = `/api/m18/export-zip?target_date=${encodeURIComponent(targetDate)}&fmt=${exportFmt}`
     window.open(url, '_blank')
     setTimeout(() => qc.invalidateQueries({ queryKey: ['m18-matrix'] }), 1800)
   }
@@ -150,6 +154,31 @@ export function M18Page() {
               重新掃描
             </button>
 
+            <div className="inline-flex rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setExportFmt('csv')}
+                className={`rounded-lg px-2.5 py-1.5 font-semibold transition-colors ${
+                  exportFmt === 'csv'
+                    ? 'bg-white text-stone-900 shadow-2xs'
+                    : 'text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                CSV (UTF-8)
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportFmt('xlsx')}
+                className={`rounded-lg px-2.5 py-1.5 font-semibold transition-colors ${
+                  exportFmt === 'xlsx'
+                    ? 'bg-white text-stone-900 shadow-2xs'
+                    : 'text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                Excel (保留格線)
+              </button>
+            </div>
+
             <button
               type="button"
               disabled={!summary || summary.available === 0}
@@ -157,7 +186,7 @@ export function M18Page() {
               className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-amber-800 disabled:opacity-40 transition-colors"
             >
               <Archive className="h-3.5 w-3.5" />
-              一鍵打包全部 CSV (ZIP)
+              一鍵打包全部 {exportFmt.toUpperCase()} (ZIP)
             </button>
 
             {data?.m18_portal_url && (
@@ -346,7 +375,7 @@ export function M18Page() {
                               className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-stone-900 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-stone-800 disabled:opacity-30 transition-colors"
                             >
                               <Download className="h-3 w-3" />
-                              CSV
+                              {exportFmt.toUpperCase()}
                             </button>
 
                             <button

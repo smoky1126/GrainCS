@@ -266,14 +266,31 @@ async def batch_update_sheet_values(
 
 
 async def export_sheet_tab_csv(settings: AppSettings, sheet_id: str, gid: str) -> bytes:
-    """Export a single Google Sheet tab verbatim as CSV bytes (100% M18-compatible)."""
+    """Export a single Google Sheet tab verbatim as UTF-8 BOM CSV bytes (Excel & M18 safe)."""
+    raw = await export_sheet_tab(settings, sheet_id, gid, fmt="csv")
+    if not raw.startswith(b"\xef\xbb\xbf"):
+        return b"\xef\xbb\xbf" + raw
+    return raw
+
+
+async def export_sheet_tab(
+    settings: AppSettings,
+    sheet_id: str,
+    gid: str,
+    fmt: str = "csv",
+) -> bytes:
+    """Export a single Google Sheet tab verbatim as 'csv' or 'xlsx' (preserving grids & formatting)."""
+    clean_fmt = "xlsx" if fmt.strip().lower() == "xlsx" else "csv"
     token = _get_google_access_token(settings)
     headers = {"Authorization": f"Bearer {token}"}
-    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format={clean_fmt}&gid={gid}"
+    async with httpx.AsyncClient(timeout=35.0, follow_redirects=True) as client:
         r = await client.get(url, headers=headers)
         r.raise_for_status()
-        return r.content
+        content = r.content
+    if clean_fmt == "csv" and not content.startswith(b"\xef\xbb\xbf"):
+        content = b"\xef\xbb\xbf" + content
+    return content
 
 
 async def upload_file_to_drive(

@@ -16,7 +16,7 @@ from backend.config import get_settings
 from backend.services.m18_service import (
     build_m18_matrix,
     export_batch_m18_zip,
-    export_single_m18_csv,
+    export_single_m18_file,
     set_m18_status,
 )
 
@@ -42,25 +42,31 @@ async def get_m18_matrix(
 
 
 @router.get("/export-csv")
-async def download_m18_csv(
+async def download_m18_file(
     target_date: str = Query(...),
     shop: str = Query(...),
     category: str = Query(...),
+    fmt: str = Query(default="csv"),
     user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> Response:
     try:
-        filename, csv_bytes = await export_single_m18_csv(
-            get_settings(), target_date.strip(), shop.strip().upper(), category.strip().upper(), user.email
+        filename, content, media_type = await export_single_m18_file(
+            get_settings(),
+            target_date.strip(),
+            shop.strip().upper(),
+            category.strip().upper(),
+            user.email,
+            fmt=fmt,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"匯出 CSV 失敗：{exc}") from exc
+        raise HTTPException(status_code=502, detail=f"匯出檔案失敗：{exc}") from exc
 
     encoded = quote(filename)
     return Response(
-        content=csv_bytes,
-        media_type="text/csv; charset=utf-8",
+        content=content,
+        media_type=media_type,
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
     )
 
@@ -70,12 +76,18 @@ async def download_m18_zip(
     target_date: str = Query(...),
     shops: str = Query(default=""),
     categories: str = Query(default=""),
+    fmt: str = Query(default="csv"),
     user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> Response:
     shop_list = [s.strip().upper() for s in shops.split(",") if s.strip()] or None
     cat_list = [c.strip().upper() for c in categories.split(",") if c.strip()] or None
     zip_name, zip_bytes, count = await export_batch_m18_zip(
-        get_settings(), target_date.strip(), user.email, shops=shop_list, categories=cat_list
+        get_settings(),
+        target_date.strip(),
+        user.email,
+        shops=shop_list,
+        categories=cat_list,
+        fmt=fmt,
     )
     if count == 0:
         raise HTTPException(status_code=404, detail="找不到可匯出的出貨分頁，請先確認 Google Drive 權限或日期")
