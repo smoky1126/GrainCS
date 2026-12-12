@@ -58,6 +58,7 @@ class AppSettings:
     google_service_account_file: str = ""
     order_summary_sheet_id: str = ""
     order_summary_tab: str = "Zapiet Sync"
+    auto_mirror_sheet: bool = False
     production_qty_sheet_id: str = ""
     calendar_id: str = ""
 
@@ -185,6 +186,7 @@ def get_settings() -> AppSettings:
         ),
         order_summary_sheet_id=str(google.get("order_summary_sheet_id") or "").strip(),
         order_summary_tab=str(google.get("order_summary_tab") or "Zapiet Sync").strip(),
+        auto_mirror_sheet=os.environ.get("AUTO_MIRROR_SHEET", "0").strip() == "1",
         production_qty_sheet_id=str(google.get("production_qty_sheet_id") or "").strip(),
         calendar_id=str(google.get("calendar_id") or "").strip(),
     )

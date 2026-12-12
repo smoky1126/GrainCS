@@ -51,20 +51,21 @@ async def shopify_order_webhook(
         saved = dict(saved_row) if saved_row else order_rec
         log_sync(conn, f"webhook:{x_shopify_topic}", "ok", 1, f"order={saved['order_name']}")
 
-    # Non-blocking downstream mirror to AppSheet (Zapiet Sync) & CS BG Calendar when configured
-    sheet_status = "skipped"
+    # Non-blocking downstream mirror to AppSheet (Zapiet Sync) & CS BG Calendar when enabled
+    sheet_status = "disabled_parallel_zapier"
     gcal_status = "skipped"
-    try:
-        s_res = await upsert_order_to_appsheet_google_sheet(saved, settings)
-        sheet_status = s_res.get("status", "skipped")
-        if s_res.get("synced"):
-            with get_conn() as conn:
-                conn.execute(
-                    "UPDATE orders SET sheet_synced_at = ? WHERE shopify_order_id = ?",
-                    (utc_now_iso(), saved["shopify_order_id"]),
-                )
-    except Exception as exc:
-        sheet_status = f"error:{exc}"
+    if settings.auto_mirror_sheet:
+        try:
+            s_res = await upsert_order_to_appsheet_google_sheet(saved, settings)
+            sheet_status = s_res.get("status", "skipped")
+            if s_res.get("synced"):
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE orders SET sheet_synced_at = ? WHERE shopify_order_id = ?",
+                        (utc_now_iso(), saved["shopify_order_id"]),
+                    )
+        except Exception as exc:
+            sheet_status = f"error:{exc}"
 
     try:
         g_res = await upsert_order_to_gcal(saved, settings)
