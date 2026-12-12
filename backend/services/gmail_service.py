@@ -81,6 +81,32 @@ JUNK_SUBJECT_KEYWORDS = (
 )
 
 
+def match_allowed_cs_mailbox(headers_map: dict[str, str], cs_mailboxes: tuple[str, ...]) -> str:
+    """Strictly verify an email actually belongs to an allowed CS group mailbox (e.g. cs@ / hello@).
+    Returns mailbox tag (e.g. 'cs@' or 'hello@'), or '' if it is a personal/non-CS email (MUST DROP!).
+    """
+    if not cs_mailboxes:
+        return ""
+    envelope = " ".join(
+        [
+            headers_map.get("to", ""),
+            headers_map.get("cc", ""),
+            headers_map.get("delivered-to", ""),
+            headers_map.get("x-original-to", ""),
+            headers_map.get("list-id", ""),
+            headers_map.get("from", ""),
+        ]
+    ).lower()
+    for addr in cs_mailboxes:
+        clean = addr.strip().lower()
+        if not clean or "@" not in clean:
+            continue
+        group_list_id = clean.replace("@", ".")
+        if clean in envelope or group_list_id in envelope:
+            return clean.split("@", 1)[0] + "@"
+    return ""
+
+
 def is_likely_junk_or_automated(
     headers_map: dict[str, str],
     sender_addr: str,
@@ -402,15 +428,14 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict
             payload = msg.get("payload") or {}
             hmap = _header_map(payload)
             from_raw = hmap.get("from", "")
-            to_raw = f"{hmap.get('to', '')} {hmap.get('cc', '')} {hmap.get('delivered-to', '')} {hmap.get('list-id', '')}".lower()
             subject = hmap.get("subject", "(無主旨)")
             sender_name, sender_addr = email.utils.parseaddr(from_raw)
 
-            mailbox_tag = ""
-            for addr in settings.gmail_cs_mailboxes:
-                if addr in to_raw or addr.replace("@", ".") in to_raw:
-                    mailbox_tag = addr.split("@")[0] + "@"
-                    break
+            # HARD PRIVACY GUARD: Strictly drop ANY email not explicitly addressed to cs@ / hello@
+            mailbox_tag = match_allowed_cs_mailbox(hmap, settings.gmail_cs_mailboxes)
+            if not mailbox_tag:
+                skipped_junk += 1
+                continue
 
             body_text, attachments = _extract_body_and_attachments(payload, mid)
             if not body_text:
@@ -562,6 +587,9 @@ async def learn_style_from_sent_gmail(
             msg = mr.json()
             payload = msg.get("payload") or {}
             hmap = _header_map(payload)
+            # HARD PRIVACY GUARD: Only learn from sent replies that belong to cs@ / hello@
+            if not match_allowed_cs_mailbox(hmap, settings.gmail_cs_mailboxes):
+                continue
             from_name, _from_addr = email.utils.parseaddr(hmap.get("from", ""))
             to_raw = hmap.get("to", "").lower()
 

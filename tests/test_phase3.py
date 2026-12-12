@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from backend.config import clear_settings_cache, get_settings
 from backend.db import get_conn, init_db, upsert_order
 from backend.main import app
-from backend.services.gmail_service import is_likely_junk_or_automated
+from backend.services.gmail_service import is_likely_junk_or_automated, match_allowed_cs_mailbox
 from backend.services.inbox_service import (
     detect_payment_proof,
     parse_shopify_contact_form,
@@ -304,3 +304,32 @@ def test_google_groups_mbox_baseline_importer(isolated_db):
     assert len(samples) == 1
     assert "開心果蛋糕可提前兩日" in samples[0]["staff_reply"]
     assert "Customer wrote" not in samples[0]["staff_reply"]
+
+
+def test_gmail_personal_email_privacy_isolation(isolated_db):
+    allowed = ("cs@bakery.example.com", "hello@bakery.example.com")
+
+    # Personal email directly to owner -> MUST return empty string (HARD DROPPED!)
+    assert match_allowed_cs_mailbox(
+        {"from": "vendor@other.com", "to": "owner@bakery.example.com"},
+        allowed,
+    ) == ""
+
+    # Real CS group email -> allowed and tagged
+    assert match_allowed_cs_mailbox(
+        {"from": "customer@gmail.com", "to": "cs@bakery.example.com"},
+        allowed,
+    ) == "cs@"
+    assert match_allowed_cs_mailbox(
+        {"from": "customer@gmail.com", "list-id": "<hello.bakery.example.com>"},
+        allowed,
+    ) == "hello@"
+
+    # Attachment proxy refuses any Gmail message_id not already in synced CS inbox_messages
+    client = TestClient(app)
+    r_att = client.get("/api/inbox/attachments/private_personal_msg_999/att_secret")
+    assert r_att.status_code == 403
+
+    # Non-admin CS staff cannot disconnect or switch the Gmail OAuth account
+    r_disc = client.post("/api/inbox/gmail/disconnect", headers={"X-Dev-Role": "cs"})
+    assert r_disc.status_code == 403

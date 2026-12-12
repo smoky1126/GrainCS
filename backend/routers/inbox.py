@@ -325,6 +325,17 @@ async def confirm_payment_proof_endpoint(
     }
 
 
+def _assert_attachment_belongs_to_synced_cs_inbox(external_message_id: str) -> None:
+    """Hard privacy guard: only allow fetching attachments for CS messages already verified & stored in SQLite."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM inbox_messages WHERE external_message_id = ? LIMIT 1",
+            (external_message_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=403, detail="僅限存取已同步的客服查詢附件")
+
+
 @router.get("/attachments/{external_message_id}/{attachment_id}")
 async def proxy_gmail_attachment(
     external_message_id: str,
@@ -332,6 +343,7 @@ async def proxy_gmail_attachment(
     mime_type: str = Query(default="application/octet-stream"),
     _user: AuthenticatedUser = Depends(get_current_user),
 ) -> Response:
+    _assert_attachment_belongs_to_synced_cs_inbox(external_message_id)
     settings = get_settings()
     try:
         data = await fetch_gmail_attachment_bytes(settings, external_message_id, attachment_id)
@@ -347,6 +359,7 @@ async def analyze_gmail_payment_proof(
     mime_type: str = Query(default="image/jpeg"),
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
+    _assert_attachment_belongs_to_synced_cs_inbox(external_message_id)
     settings = get_settings()
     data = await fetch_gmail_attachment_bytes(settings, external_message_id, attachment_id)
     return await analyze_payment_proof_image(settings, data, mime_type=mime_type)
@@ -356,7 +369,7 @@ async def analyze_gmail_payment_proof(
 @router.get("/gmail/auth-url")
 def get_gmail_oauth_url(
     request: Request,
-    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+    _user: AuthenticatedUser = Depends(require_roles("admin")),
 ) -> dict[str, str]:
     settings = get_settings()
     if not gmail_oauth_client_ready(settings):
@@ -399,7 +412,7 @@ async def trigger_gmail_learn_style(
 @router.post("/gmail/disconnect")
 def trigger_gmail_disconnect(
     clear_threads: bool = Query(default=True),
-    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+    _user: AuthenticatedUser = Depends(require_roles("admin")),
 ) -> dict[str, Any]:
     return disconnect_gmail(get_settings(), clear_threads=clear_threads)
 
