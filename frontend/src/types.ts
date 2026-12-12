@@ -358,6 +358,7 @@ export interface ProductionSheetResponse {
   mentaiko: MentaikoBlock[]
   loaded_at: string
   gemini_ready: boolean
+  gemini_model?: string
 }
 
 export interface ProductionCellEditDiff {

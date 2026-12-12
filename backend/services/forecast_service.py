@@ -467,7 +467,7 @@ async def sync_month_from_drive(
             "sheet_name": info["sheet_name"],
         }
 
-    ranges = [f"'{title}'!A1:K160" for _, title in day_tabs]
+    ranges = [f"'{title}'!A1:L160" for _, title in day_tabs]
     value_ranges = await batch_read_sheet_values(settings, info["sheet_id"], ranges)
 
     days_cached = 0

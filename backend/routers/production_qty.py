@@ -34,6 +34,7 @@ async def get_production_sheet(
     return {
         **wb,
         "gemini_ready": bool(settings.gemini_api_key),
+        "gemini_model": settings.gemini_model,
     }
 
 

@@ -284,7 +284,7 @@ export function ProductionQtyPage() {
             </div>
           </div>
           <span className="rounded-full bg-white border border-amber-200 px-2.5 py-0.5 text-[10px] font-bold text-amber-800">
-            {sheet?.gemini_ready ? 'Gemini 2.5 Flash + 本地驗證' : '智慧廣東話本地解析引擎'}
+            {sheet?.gemini_ready ? `${sheet.gemini_model || 'gemini-4-hydrogen'} + 本地驗證` : '智慧廣東話本地解析引擎'}
           </span>
         </div>
 

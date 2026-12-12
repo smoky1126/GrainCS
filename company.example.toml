@@ -83,6 +83,9 @@ calendar_id = ""
 [m18]
 portal_url = ""
 
+[ai]
+gemini_model = "gemini-4-hydrogen"
+
 # Roles: admin | cs | production | shop
 [users."admin@example.com"]
 name = "Admin"

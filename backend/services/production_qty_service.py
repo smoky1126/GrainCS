@@ -1019,8 +1019,9 @@ async def parse_mom_instruction(
         f"指示內容:\n{text}"
     )
 
+    model_id = settings.gemini_model or "gemini-4-hydrogen"
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={settings.gemini_api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={settings.gemini_api_key}"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
@@ -1037,7 +1038,7 @@ async def parse_mom_instruction(
         preview = validate_and_preview_edits(workbook, proposed)
         if preview["edits"]:
             return {
-                "engine": "gemini-2.5-flash",
+                "engine": model_id,
                 "edits": preview["edits"],
                 "dough_impacts": preview["dough_impacts"],
                 "warnings": resolve_warnings + preview["errors"],

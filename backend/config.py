@@ -65,6 +65,7 @@ class AppSettings:
     calendar_id: str = ""
     m18_portal_url: str = ""
     gemini_api_key: str = ""
+    gemini_model: str = "gemini-4-hydrogen"
 
     def resolve_shop(self, raw_value: str | None) -> ShopConfig:
         text = str(raw_value or "").strip()
@@ -197,6 +198,10 @@ def get_settings() -> AppSettings:
         calendar_id=str(google.get("calendar_id") or "").strip(),
         m18_portal_url=str((data.get("m18") or {}).get("portal_url") or "").strip(),
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
+        gemini_model=(
+            os.environ.get("GEMINI_MODEL", "").strip()
+            or str((data.get("ai") or {}).get("gemini_model") or "gemini-4-hydrogen").strip()
+        ),
     )
 
 

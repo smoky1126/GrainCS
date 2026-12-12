@@ -128,6 +128,21 @@ def parse_shipping_tab_rows(
             header_idx = idx
             break
 
+    # Map optional columns dynamically by header name (BREAD/PASTRY include an extra '預訂' col before '鎖貨')
+    hdr_cells = [str(c or "").strip() for c in rows[header_idx]]
+
+    def _find_col(keywords: tuple[str, ...], fallback: int) -> int:
+        for i, h in enumerate(hdr_cells):
+            if any(k in h for k in keywords):
+                return i
+        return fallback
+
+    idx_damaged = _find_col(("壞貨",), 6)
+    idx_locked = _find_col(("鎖貨",), 7)
+    idx_tasting = _find_col(("試食",), 8)
+    idx_unit_price = _find_col(("單價",), 9)
+    idx_sales_amt = _find_col(("銷售金額",), 10)
+
     data_rows = rows[header_idx + 1 :]
     unknown_skus: list[str] = []
     negative_rows: list[str] = []
@@ -153,15 +168,15 @@ def parse_shipping_tab_rows(
         incoming = col(3)
         produced = col(4)
         sold = col(5)
-        damaged = col(6)
-        locked = col(7)
-        tasting = col(8)
-        unit_price = col(9)
-        sales_amount = col(10)
+        damaged = col(idx_damaged)
+        locked = col(idx_locked)
+        tasting = col(idx_tasting)
+        unit_price = col(idx_unit_price)
+        sales_amount = col(idx_sales_amt)
         total_avail = leftover + incoming + produced
 
         total_sold += sold
-        total_sales_amount += sales_amount if sales_amount > 0 else (sold * unit_price)
+        total_sales_amount += sales_amount if sales_amount != 0 else (sold * unit_price)
 
         if any(v < 0 for v in (leftover, incoming, produced, sold, damaged, tasting)):
             negative_rows.append(f"第{offset}行 {clean_id}")
