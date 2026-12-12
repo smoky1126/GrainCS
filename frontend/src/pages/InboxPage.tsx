@@ -149,8 +149,18 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
       notify(
         res.status === 'ok'
           ? `Gmail 同步完成：新增 ${res.synced} 封客人查詢（已自動過濾 ${res.skipped_junk ?? 0} 封廣告/系統郵件）`
-          : '尚未連線 Gmail 帳號',
+          : res.detail || '尚未連線 Gmail 帳號',
       )
+    },
+  })
+
+  const disconnectGmailMut = useMutation({
+    mutationFn: api.disconnectGmail,
+    onSuccess: (res) => {
+      setSelectedId(null)
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      notify(`已中斷 Gmail 連線並清除 ${res.cleared_threads} 封舊郵件，現在可切換連線正確的 CS 帳號！`)
     },
   })
 
@@ -376,15 +386,29 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
 
         <div className="flex flex-wrap items-center gap-2">
           {meta?.channels.gmail_connected ? (
-            <button
-              type="button"
-              disabled={syncGmailMut.isPending}
-              onClick={() => syncGmailMut.mutate()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5]"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${syncGmailMut.isPending ? 'animate-spin text-amber-600' : ''}`} />
-              同步郵件
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={syncGmailMut.isPending}
+                onClick={() => syncGmailMut.mutate()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5]"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncGmailMut.isPending ? 'animate-spin text-amber-600' : ''}`} />
+                同步郵件
+              </button>
+              <button
+                type="button"
+                disabled={disconnectGmailMut.isPending}
+                onClick={() => {
+                  if (window.confirm('確定切換 Gmail 帳號並清除已同步的舊郵件？')) {
+                    disconnectGmailMut.mutate()
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#E7E1D8] bg-white px-2.5 py-2 text-xs font-semibold text-stone-500 hover:text-rose-700 hover:border-rose-200"
+              >
+                切換帳號
+              </button>
+            </>
           ) : meta?.channels.gmail_oauth_ready ? (
             <button
               type="button"

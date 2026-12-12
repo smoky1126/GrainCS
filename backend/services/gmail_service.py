@@ -334,26 +334,42 @@ def _header_map(payload: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def disconnect_gmail(settings: AppSettings, clear_threads: bool = False) -> dict[str, Any]:
+    """Remove stored Gmail OAuth token (so another CS account can connect) and optionally clear synced Gmail threads."""
+    tok_path = _resolve_path(settings.gmail_token_file)
+    if tok_path.is_file():
+        tok_path.unlink()
+    cleared = 0
+    if clear_threads:
+        with get_conn() as conn:
+            cur = conn.execute("DELETE FROM inbox_threads WHERE channel = 'gmail'")
+            cleared = cur.rowcount
+    return {"disconnected": True, "cleared_threads": cleared}
+
+
 async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict[str, Any]:
     """Pull recent CS emails delivered to configured group mailboxes (e.g. cs@ / hello@) into SQLite."""
     if not gmail_connected(settings):
         return {"synced": 0, "status": "not_connected", "detail": "尚未連線 Gmail"}
+    if not settings.gmail_cs_mailboxes:
+        return {
+            "synced": 0,
+            "status": "missing_mailbox_config",
+            "detail": "尚未在 company.toml [inbox] 設定 gmail_cs_mailboxes（已暫停同步，以免匯入個人信箱）",
+        }
 
     token = await _get_gmail_access_token(settings)
     headers = {"Authorization": f"Bearer {token}"}
 
-    if settings.gmail_cs_mailboxes:
-        clauses: list[str] = []
-        for addr in settings.gmail_cs_mailboxes:
-            clauses.append(f"to:{addr}")
-            clauses.append(f"cc:{addr}")
-            if "@" in addr:
-                local, dom = addr.split("@", 1)
-                clauses.append(f"list:{local}.{dom}")
-        or_q = " OR ".join(clauses)
-        query = f"({or_q}) -category:promotions -category:social -category:forums -in:spam -in:trash"
-    else:
-        query = "in:inbox -category:promotions -category:social -category:forums -in:spam -in:trash"
+    clauses: list[str] = []
+    for addr in settings.gmail_cs_mailboxes:
+        clauses.append(f"to:{addr}")
+        clauses.append(f"cc:{addr}")
+        if "@" in addr:
+            local, dom = addr.split("@", 1)
+            clauses.append(f"list:{local}.{dom}")
+    or_q = " OR ".join(clauses)
+    query = f"({or_q}) -category:promotions -category:social -category:forums -in:spam -in:trash"
 
     ingested = 0
     skipped_junk = 0
@@ -495,23 +511,47 @@ async def send_gmail_reply(
     return {"sent": True, "external_message_id": str(sent.get("id") or "")}
 
 
-async def learn_style_from_sent_gmail(settings: AppSettings, max_samples: int = 12) -> dict[str, Any]:
-    """Sample recent sent CS replies from Gmail to teach Gemini the team's authentic HK tone."""
+async def learn_style_from_sent_gmail(
+    settings: AppSettings,
+    max_samples: int = 20,
+    years_back: int = 3,
+) -> dict[str, Any]:
+    """Sample real CS replies from Gmail Sent over the last 2-3 years (STRICTLY filtered to cs@/hello@ replies,
+    never personal or external-vendor emails) to teach Gemini the team's authentic HK tone.
+    """
     if not gmail_connected(settings):
         return {"learned": 0, "status": "not_connected"}
+    if not settings.gmail_cs_mailboxes:
+        return {"learned": 0, "status": "missing_mailbox_config"}
 
     token = await _get_gmail_access_token(settings)
     headers = {"Authorization": f"Bearer {token}"}
+
+    # Match sent emails sent AS cs@/hello@ OR replying inside cs@/hello@ group threads over the last N years
+    mb_clauses: list[str] = []
+    own_domains: set[str] = set()
+    for addr in settings.gmail_cs_mailboxes:
+        mb_clauses.append(f"from:{addr}")
+        mb_clauses.append(f"to:{addr}")
+        mb_clauses.append(f"cc:{addr}")
+        if "@" in addr:
+            local, dom = addr.split("@", 1)
+            mb_clauses.append(f"list:{local}.{dom}")
+            own_domains.add(dom.lower())
+    query = f"in:sent -in:draft newer_than:{years_back}y ({' OR '.join(mb_clauses)})"
+
     learned = 0
-    async with httpx.AsyncClient(timeout=25.0) as client:
+    async with httpx.AsyncClient(timeout=30.0) as client:
         r = await client.get(
             "https://gmail.googleapis.com/gmail/v1/users/me/messages",
             headers=headers,
-            params={"q": "in:sent -in:draft", "maxResults": min(max_samples, 25)},
+            params={"q": query, "maxResults": min(max_samples * 2, 50)},
         )
         r.raise_for_status()
         refs = r.json().get("messages") or []
         for ref in refs:
+            if learned >= max_samples:
+                break
             mr = await client.get(
                 f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{ref['id']}",
                 headers=headers,
@@ -522,6 +562,14 @@ async def learn_style_from_sent_gmail(settings: AppSettings, max_samples: int = 
             msg = mr.json()
             payload = msg.get("payload") or {}
             hmap = _header_map(payload)
+            from_name, _from_addr = email.utils.parseaddr(hmap.get("from", ""))
+            to_raw = hmap.get("to", "").lower()
+
+            # Skip internal staff-only emails (where recipient is ONLY our own company domain)
+            _, to_addr = email.utils.parseaddr(to_raw)
+            if to_addr and any(to_addr.endswith(f"@{d}") for d in own_domains) and to_addr not in settings.gmail_cs_mailboxes:
+                continue
+
             body, _ = _extract_body_and_attachments(payload, ref["id"])
             # Strip quoted reply lines starting with '>' or 'On ... wrote:'
             clean_lines = []
@@ -530,15 +578,15 @@ async def learn_style_from_sent_gmail(settings: AppSettings, max_samples: int = 
                     break
                 clean_lines.append(line)
             staff_reply = "\n".join(clean_lines).strip()
-            if len(staff_reply) < 20:
+            if len(staff_reply) < 25:
                 continue
             has_cjk = bool(re.search(r"[\u4e00-\u9fff]", staff_reply))
             add_style_sample(
                 channel="gmail",
                 customer_snippet=hmap.get("subject", ""),
                 staff_reply=staff_reply[:800],
-                staff_name="CS Team",
+                staff_name=from_name or "CS Team",
                 language="zh" if has_cjk else "en",
             )
             learned += 1
-    return {"learned": learned, "status": "ok"}
+    return {"learned": learned, "years_back": years_back, "status": "ok"}

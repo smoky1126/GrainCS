@@ -15,6 +15,7 @@ from backend.services.ai_copilot import analyze_payment_proof_image, generate_re
 from backend.services.gemini_client import gemini_display_label, gemini_is_configured
 from backend.services.gmail_service import (
     build_gmail_auth_url,
+    disconnect_gmail,
     exchange_gmail_code,
     fetch_gmail_attachment_bytes,
     gmail_connected,
@@ -388,9 +389,18 @@ async def trigger_gmail_sync(
 
 @router.post("/gmail/learn-style")
 async def trigger_gmail_learn_style(
+    years_back: int = Query(default=3, ge=1, le=5),
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
-    return await learn_style_from_sent_gmail(get_settings())
+    return await learn_style_from_sent_gmail(get_settings(), years_back=years_back)
+
+
+@router.post("/gmail/disconnect")
+def trigger_gmail_disconnect(
+    clear_threads: bool = Query(default=True),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    return disconnect_gmail(get_settings(), clear_threads=clear_threads)
 
 
 # ---------- Knowledge Base, CS Quick Reply Sheet & Shopify Products ----------

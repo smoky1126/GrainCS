@@ -349,7 +349,12 @@ export const api = {
     ),
 
   syncGmailInbox: () =>
-    apiFetch<{ synced: number; skipped_junk?: number; status: string }>('/api/inbox/gmail/sync', {
+    apiFetch<{ synced: number; skipped_junk?: number; status: string; detail?: string }>('/api/inbox/gmail/sync', {
+      method: 'POST',
+    }),
+
+  disconnectGmail: () =>
+    apiFetch<{ disconnected: boolean; cleared_threads: number }>('/api/inbox/gmail/disconnect?clear_threads=true', {
       method: 'POST',
     }),
 
