@@ -87,9 +87,11 @@ def is_likely_junk_or_automated(
     subject: str,
     body_text: str,
     attachments: list[dict[str, Any]] | None = None,
+    cs_mailboxes: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
     """Filter out marketing blasts, newsletters, cold spam, and automated system alerts,
-    while NEVER dropping Shopify contact forms, payment proofs, or known Shopify customers.
+    while NEVER dropping Shopify contact forms, payment proofs, known Shopify customers,
+    or legitimate emails routed through Google Workspace Groups (which add own List-ID / Precedence: list).
     """
     addr_low = (sender_addr or "").strip().lower()
     subj_low = (subject or "").strip().lower()
@@ -107,12 +109,39 @@ def is_likely_junk_or_automated(
     if addr_low and find_matching_orders(customer_email=addr_low, limit=1):
         return False, ""
 
-    # Filter 1: Bulk / mailing-list / automated headers
-    if headers_map.get("list-unsubscribe") or headers_map.get("list-id"):
-        return True, "list-unsubscribe"
-    prec = headers_map.get("precedence", "").lower()
-    if any(p in prec for p in ("bulk", "list", "junk")):
-        return True, f"precedence:{prec}"
+    # Detect whether List-ID / List-Unsubscribe came from our OWN Google Workspace Group (e.g. cs.domain.com)
+    own_group_tokens: set[str] = set()
+    for mb in cs_mailboxes:
+        clean_mb = mb.strip().lower()
+        if "@" in clean_mb:
+            local, dom = clean_mb.split("@", 1)
+            own_group_tokens.add(f"{local}.{dom}")
+            own_group_tokens.add(f"{local}+unsubscribe@{dom}")
+            own_group_tokens.add(dom)
+
+    list_id = headers_map.get("list-id", "").lower()
+    list_unsub = headers_map.get("list-unsubscribe", "").lower()
+    is_own_google_group = bool(
+        own_group_tokens
+        and (
+            any(tok in list_id for tok in own_group_tokens)
+            or any(tok in list_unsub for tok in own_group_tokens)
+        )
+    )
+
+    # Filter 1: External bulk / mailing-list / automated headers (never reject our own Google Group headers!)
+    if not is_own_google_group:
+        if list_unsub or list_id:
+            return True, "list-unsubscribe"
+        prec = headers_map.get("precedence", "").lower()
+        if any(p in prec for p in ("bulk", "list", "junk")):
+            return True, f"precedence:{prec}"
+    else:
+        # Even inside a Google Group, reject explicit bulk marketing precedence if present
+        prec = headers_map.get("precedence", "").lower()
+        if "bulk" in prec or "junk" in prec:
+            return True, f"precedence:{prec}"
+
     auto_sub = headers_map.get("auto-submitted", "").lower()
     if auto_sub and auto_sub != "no":
         return True, f"auto-submitted:{auto_sub}"
@@ -305,7 +334,7 @@ def _header_map(payload: dict[str, Any]) -> dict[str, str]:
     return out
 
 
-async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict[str, Any]:
+async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict[str, Any]:
     """Pull recent CS emails delivered to configured group mailboxes (e.g. cs@ / hello@) into SQLite."""
     if not gmail_connected(settings):
         return {"synced": 0, "status": "not_connected", "detail": "尚未連線 Gmail"}
@@ -314,18 +343,25 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict
     headers = {"Authorization": f"Bearer {token}"}
 
     if settings.gmail_cs_mailboxes:
-        or_q = " OR ".join(f"to:{addr}" for addr in settings.gmail_cs_mailboxes)
+        clauses: list[str] = []
+        for addr in settings.gmail_cs_mailboxes:
+            clauses.append(f"to:{addr}")
+            clauses.append(f"cc:{addr}")
+            if "@" in addr:
+                local, dom = addr.split("@", 1)
+                clauses.append(f"list:{local}.{dom}")
+        or_q = " OR ".join(clauses)
         query = f"({or_q}) -category:promotions -category:social -category:forums -in:spam -in:trash"
     else:
         query = "in:inbox -category:promotions -category:social -category:forums -in:spam -in:trash"
 
     ingested = 0
     skipped_junk = 0
-    async with httpx.AsyncClient(timeout=25.0) as client:
+    async with httpx.AsyncClient(timeout=30.0) as client:
         r = await client.get(
             "https://gmail.googleapis.com/gmail/v1/users/me/messages",
             headers=headers,
-            params={"q": query, "maxResults": min(max_results, 60)},
+            params={"q": query, "maxResults": min(max_results, 150)},
         )
         r.raise_for_status()
         msg_refs = r.json().get("messages") or []
@@ -350,13 +386,13 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict
             payload = msg.get("payload") or {}
             hmap = _header_map(payload)
             from_raw = hmap.get("from", "")
-            to_raw = f"{hmap.get('to', '')} {hmap.get('delivered-to', '')}".lower()
+            to_raw = f"{hmap.get('to', '')} {hmap.get('cc', '')} {hmap.get('delivered-to', '')} {hmap.get('list-id', '')}".lower()
             subject = hmap.get("subject", "(無主旨)")
             sender_name, sender_addr = email.utils.parseaddr(from_raw)
 
             mailbox_tag = ""
             for addr in settings.gmail_cs_mailboxes:
-                if addr in to_raw:
+                if addr in to_raw or addr.replace("@", ".") in to_raw:
                     mailbox_tag = addr.split("@")[0] + "@"
                     break
 
@@ -364,7 +400,14 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict
             if not body_text:
                 body_text = str(msg.get("snippet") or "")
 
-            is_junk, _reason = is_likely_junk_or_automated(hmap, sender_addr, subject, body_text, attachments)
+            is_junk, _reason = is_likely_junk_or_automated(
+                hmap,
+                sender_addr,
+                subject,
+                body_text,
+                attachments,
+                cs_mailboxes=settings.gmail_cs_mailboxes,
+            )
             if is_junk:
                 skipped_junk += 1
                 continue

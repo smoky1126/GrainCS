@@ -35,6 +35,7 @@ def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("GRAINCS_SERVER", raising=False)
     monkeypatch.setenv("META_VERIFY_TOKEN", "verify_tok_123")
     monkeypatch.setenv("META_APP_SECRET", "meta_secret_xyz")
+    monkeypatch.setenv("AI_PROVIDER", "aistudio")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     clear_settings_cache()
     init_db(db_file)
@@ -253,11 +254,16 @@ def test_gmail_junk_and_marketing_filter(isolated_db):
     )
     assert junk3 is False
 
-    # 4. Real customer asking about cake -> ALWAYS KEPT!
+    # 4. Real customer emailing a Google Workspace Group (Google adds List-ID + Precedence: list!) -> MUST BE KEPT!
     junk4, _ = is_likely_junk_or_automated(
-        {},
-        "customer@gmail.com",
+        {
+            "list-id": "<cs.bakery.example.com>",
+            "list-unsubscribe": "<mailto:cs+unsubscribe@bakery.example.com>",
+            "precedence": "list",
+        },
+        "newcustomer@gmail.com",
         "查詢生日蛋糕預訂",
         "你好，想問下星期六可唔可以訂一個開心果蛋糕？",
+        cs_mailboxes=("cs@bakery.example.com", "hello@bakery.example.com"),
     )
     assert junk4 is False

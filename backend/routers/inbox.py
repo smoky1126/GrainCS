@@ -380,7 +380,7 @@ async def gmail_oauth_callback(
 
 @router.post("/gmail/sync")
 async def trigger_gmail_sync(
-    max_results: int = Query(default=25, ge=5, le=60),
+    max_results: int = Query(default=60, ge=5, le=150),
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
     return await sync_gmail_inbox(get_settings(), max_results=max_results)
