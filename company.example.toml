@@ -80,6 +80,9 @@ shipping_root_folder_id = ""
 prediction_output_folder_id = ""
 calendar_id = ""
 
+[m18]
+portal_url = ""
+
 # Roles: admin | cs | production | shop
 [users."admin@example.com"]
 name = "Admin"

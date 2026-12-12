@@ -67,8 +67,15 @@ cp -f "$APP_DIR/deploy/graincs-sync.timer" "$UNIT_DIR/graincs-sync.timer"
 
 systemctl --user daemon-reload
 systemctl --user enable --now graincs.service graincs-sync.timer
-sleep 2
 
-echo "==> Health check..."
-curl -fsS http://127.0.0.1:8081/healthz && echo ""
-echo "Deployed ${GRAINCS_REF} cleanly!"
+echo "==> Health check (waiting up to 10s)..."
+for i in $(seq 1 10); do
+  if curl -fsS http://127.0.0.1:8081/healthz; then
+    echo ""
+    echo "Deployed ${GRAINCS_REF} cleanly!"
+    exit 0
+  fi
+  sleep 1
+done
+echo "WARNING: healthz did not respond within 10s. Check: journalctl --user -u graincs.service -n 30"
+exit 1

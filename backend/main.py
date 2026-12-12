@@ -12,7 +12,14 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import ROOT, get_settings
 from backend.db import init_db
-from backend.routers import orders, settings as settings_router, webhooks
+from backend.routers import (
+    forecast as forecast_router,
+    m18 as m18_router,
+    orders,
+    production_qty as production_qty_router,
+    settings as settings_router,
+    webhooks,
+)
 
 DIST_DIR = ROOT / "frontend" / "dist"
 
@@ -25,7 +32,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="GrainCS Portal API",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -41,6 +48,9 @@ if not get_settings().is_server:
 
 app.include_router(webhooks.router)
 app.include_router(orders.router)
+app.include_router(m18_router.router)
+app.include_router(forecast_router.router)
+app.include_router(production_qty_router.router)
 app.include_router(settings_router.router)
 
 

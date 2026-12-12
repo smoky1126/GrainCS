@@ -125,12 +125,185 @@ def _get_google_access_token(settings: AppSettings) -> str:
 
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/drive.file",
         "https://www.googleapis.com/auth/calendar",
     ]
     creds = service_account.Credentials.from_service_account_file(sa_path, scopes=scopes)
     creds.refresh(GoogleAuthRequest())
     _TOKEN_CACHE.update(token=creds.token, exp=now + 3300, sa_path=sa_path)
     return str(creds.token)
+
+
+def clear_google_token_cache() -> None:
+    _TOKEN_CACHE.update(token="", exp=0.0, sa_path="")
+
+
+async def list_drive_children(
+    settings: AppSettings,
+    folder_id: str,
+    mime_type: str | None = None,
+) -> list[dict[str, Any]]:
+    """List files/folders directly inside a Google Drive folder (supports My Drive & Shared Drives)."""
+    if not google_service_account_ready(settings) or not folder_id:
+        return []
+    token = _get_google_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    q_parts = [f"'{folder_id}' in parents", "trashed = false"]
+    if mime_type:
+        q_parts.append(f"mimeType = '{mime_type}'")
+    params: dict[str, Any] = {
+        "q": " and ".join(q_parts),
+        "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink)",
+        "pageSize": 200,
+        "supportsAllDrives": "true",
+        "includeItemsFromAllDrives": "true",
+    }
+    items: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        while True:
+            r = await client.get("https://www.googleapis.com/drive/v3/files", headers=headers, params=params)
+            r.raise_for_status()
+            payload = r.json()
+            items.extend(payload.get("files") or [])
+            next_tok = payload.get("nextPageToken")
+            if not next_tok:
+                break
+            params["pageToken"] = next_tok
+    return items
+
+
+async def get_spreadsheet_metadata(settings: AppSettings, sheet_id: str) -> dict[str, Any]:
+    """Fetch spreadsheet title and tab list (including numeric sheetId/gid)."""
+    token = _get_google_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = (
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}"
+        "?fields=properties.title,sheets.properties(sheetId,title,index,gridProperties)"
+    )
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.get(url, headers=headers)
+        r.raise_for_status()
+        data = r.json()
+    tabs = []
+    for sh in data.get("sheets") or []:
+        props = sh.get("properties") or {}
+        gp = props.get("gridProperties") or {}
+        tabs.append(
+            {
+                "sheet_id": str(props.get("sheetId", "")),
+                "title": str(props.get("title") or ""),
+                "index": int(props.get("index") or 0),
+                "row_count": int(gp.get("rowCount") or 0),
+                "col_count": int(gp.get("columnCount") or 0),
+            }
+        )
+    return {
+        "spreadsheet_id": sheet_id,
+        "title": str((data.get("properties") or {}).get("title") or ""),
+        "tabs": tabs,
+    }
+
+
+async def read_sheet_values(
+    settings: AppSettings,
+    sheet_id: str,
+    range_a1: str,
+    value_render_option: str = "UNFORMATTED_VALUE",
+) -> list[list[Any]]:
+    """Read a single A1 range from a Google Sheet."""
+    token = _get_google_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values/{quote(range_a1, safe='!:')}"
+    params = {"valueRenderOption": value_render_option}
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.get(url, headers=headers, params=params)
+        r.raise_for_status()
+        return r.json().get("values") or []
+
+
+async def batch_read_sheet_values(
+    settings: AppSettings,
+    sheet_id: str,
+    ranges: list[str],
+    value_render_option: str = "UNFORMATTED_VALUE",
+) -> list[dict[str, Any]]:
+    """Read multiple A1 ranges in a single Sheets API round-trip."""
+    if not ranges:
+        return []
+    token = _get_google_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values:batchGet"
+    params: list[tuple[str, str]] = [("valueRenderOption", value_render_option)]
+    for rng in ranges:
+        params.append(("ranges", rng))
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        r = await client.get(url, headers=headers, params=params)
+        r.raise_for_status()
+        return r.json().get("valueRanges") or []
+
+
+async def batch_update_sheet_values(
+    settings: AppSettings,
+    sheet_id: str,
+    updates: list[dict[str, Any]],
+    value_input_option: str = "USER_ENTERED",
+) -> dict[str, Any]:
+    """Formula-safe cell-by-cell batch update via spreadsheets.values.batchUpdate."""
+    if not updates:
+        return {"totalUpdatedCells": 0}
+    token = _get_google_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values:batchUpdate"
+    body = {
+        "valueInputOption": value_input_option,
+        "data": updates,
+    }
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        r = await client.post(url, headers=headers, json=body)
+        r.raise_for_status()
+        return r.json()
+
+
+async def export_sheet_tab_csv(settings: AppSettings, sheet_id: str, gid: str) -> bytes:
+    """Export a single Google Sheet tab verbatim as CSV bytes (100% M18-compatible)."""
+    token = _get_google_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        r = await client.get(url, headers=headers)
+        r.raise_for_status()
+        return r.content
+
+
+async def upload_file_to_drive(
+    settings: AppSettings,
+    folder_id: str,
+    filename: str,
+    content_bytes: bytes,
+    mime_type: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+) -> dict[str, Any]:
+    """Upload a binary file (e.g. forecast .xlsx) to a Google Drive folder."""
+    token = _get_google_access_token(settings)
+    boundary = "graincs_multipart_boundary_9f8a7b"
+    metadata = json.dumps({"name": filename, "parents": [folder_id]}, ensure_ascii=False).encode("utf-8")
+    body = (
+        f"--{boundary}\r\n"
+        f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+    ).encode("utf-8") + metadata + (
+        f"\r\n--{boundary}\r\n"
+        f"Content-Type: {mime_type}\r\n\r\n"
+    ).encode("utf-8") + content_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": f"multipart/related; boundary={boundary}",
+    }
+    url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink"
+    async with httpx.AsyncClient(timeout=40.0) as client:
+        r = await client.post(url, headers=headers, content=body)
+        r.raise_for_status()
+        return r.json()
 
 
 async def upsert_order_to_appsheet_google_sheet(

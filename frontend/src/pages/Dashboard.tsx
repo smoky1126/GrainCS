@@ -372,12 +372,47 @@ export function Dashboard({ me, refDate, onRefDateChange, onSelectOrder }: Dashb
           </div>
 
           <div className="rounded-2xl border border-[#E7E1D8] bg-white p-5">
+            <h2 className="text-sm font-bold text-stone-900 mb-3">每日出貨與生產捷徑</h2>
+            <div className="space-y-2 text-xs">
+              <Link
+                to="/m18"
+                className="flex items-center justify-between rounded-xl border border-[#E7E1D8] bg-[#FAF8F5]/60 px-3 py-2.5 hover:border-amber-300 hover:bg-amber-50/40 transition-colors"
+              >
+                <span className="font-semibold text-stone-800">M18 每日匯出進度</span>
+                <span className="font-bold text-amber-800 tabular-nums">
+                  {data?.m18_today?.uploaded ?? 0} / {data?.m18_today?.total ?? 15} 已上傳
+                </span>
+              </Link>
+              <Link
+                to="/production-qty"
+                className="flex items-center justify-between rounded-xl border border-[#E7E1D8] bg-[#FAF8F5]/60 px-3 py-2.5 hover:border-amber-300 hover:bg-amber-50/40 transition-colors"
+              >
+                <span className="font-semibold text-stone-800">分店熟包落貨表 / 媽媽指示</span>
+                <span className="font-semibold text-stone-500">
+                  {data?.recent_qty_edits?.length
+                    ? `最近 ${data.recent_qty_edits[0].cell_count} 格`
+                    : '即時編輯'}
+                </span>
+              </Link>
+              <Link
+                to="/forecast"
+                className="flex items-center justify-between rounded-xl border border-[#E7E1D8] bg-[#FAF8F5]/60 px-3 py-2.5 hover:border-amber-300 hover:bg-amber-50/40 transition-colors"
+              >
+                <span className="font-semibold text-stone-800">生產預測工作室 (prod_cal)</span>
+                <span className="font-semibold text-amber-700">開啟 →</span>
+              </Link>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#E7E1D8] bg-white p-5">
             <h2 className="text-sm font-bold text-stone-900 mb-3">自動同步狀態</h2>
             <div className="space-y-2.5 text-xs">
               {[
                 { label: 'Shopify Webhook 即時入單', on: me.integrations.shopify_webhook },
                 { label: 'Shopify Admin API 校對', on: me.integrations.shopify_admin },
                 { label: 'AppSheet 雙向鏡像 (Zapiet Sync)', on: me.integrations.appsheet_sheet_mirror },
+                { label: '分店熟包落貨表_v3 連線', on: Boolean(me.integrations.production_qty_sheet) },
+                { label: '出貨 Google Sheet 資料夾', on: Boolean(me.integrations.shipping_drive) },
               ].map((item) => (
                 <div key={item.label} className="flex items-center justify-between">
                   <span className="text-stone-600">{item.label}</span>

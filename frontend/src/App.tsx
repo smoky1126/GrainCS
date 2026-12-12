@@ -25,7 +25,10 @@ import { CommandSearch } from './components/CommandSearch'
 import { OrderDrawer } from './components/OrderDrawer'
 import { ComingSoonPage } from './pages/ComingSoonPage'
 import { Dashboard } from './pages/Dashboard'
+import { ForecastPage } from './pages/ForecastPage'
+import { M18Page } from './pages/M18Page'
 import { OrdersPage } from './pages/OrdersPage'
+import { ProductionQtyPage } from './pages/ProductionQtyPage'
 import { SettingsPage } from './pages/SettingsPage'
 import type { OrderRecord, UserRole } from './types'
 
@@ -119,9 +122,9 @@ function Shell() {
         {
           title: '出貨與生產',
           items: [
-            { to: '/m18', label: 'M18 每日匯出', icon: FileSpreadsheet, tag: 'P2' },
-            { to: '/forecast', label: '生產預測工作室', icon: BarChart3, tag: 'P2' },
-            { to: '/production-qty', label: '分店熟包落貨表', icon: SlidersHorizontal, tag: 'P2' },
+            { to: '/m18', label: 'M18 每日匯出', icon: FileSpreadsheet },
+            { to: '/forecast', label: '生產預測工作室', icon: BarChart3 },
+            { to: '/production-qty', label: '分店熟包落貨表', icon: SlidersHorizontal },
           ],
         },
         {
@@ -353,51 +356,9 @@ function Shell() {
               }
             />
             <Route path="/settings" element={<SettingsPage />} />
-            <Route
-              path="/m18"
-              element={
-                <ComingSoonPage
-                  title="M18 每日出貨表轉換中心"
-                  phase="Phase 2 — 下一步開發"
-                  description="自動讀取 5 間分店 × 3 大類別（麵包 / 甜品 / 雜貨）每月出貨 Google Sheet，一鍵檢查漏填鎖貨與未知 SKU，並原汁原味匯出 M18 單日 CSV。"
-                  bullets={[
-                    '5×3 每日健康狀態矩陣（綠 / 黃警示 / 紅漏頁）',
-                    '一鍵打包單日分頁原格式 CSV ZIP，直接上傳 M18',
-                    '內建已上傳打卡紀錄，防止漏傳或重複上傳',
-                  ]}
-                />
-              }
-            />
-            <Route
-              path="/forecast"
-              element={
-                <ComingSoonPage
-                  title="生產預測工作室 (升級版 prod_cal)"
-                  phase="Phase 2 — 下一步開發"
-                  description="無須再手動修改 Python 網址與日期！歷史銷售自動快取於本地 SQLite，5 間分店多月份預測 0.3 秒內完成。"
-                  bullets={[
-                    '視覺化介面管理組合分拆規則（CB03–CB06、曲奇蛋撻 6 件、-BC/-S）',
-                    '互動對比「目前標準出貨量 vs 建議生產量」並標記長期完售品項',
-                    '一鍵匯出 Excel 至 Production_Prediction 資料夾或直接推送至落貨表',
-                  ]}
-                />
-              }
-            />
-            <Route
-              path="/production-qty"
-              element={
-                <ComingSoonPage
-                  title="分店熟包落貨表管理 + 媽媽指示 AI 解析"
-                  phase="Phase 2 — 下一步開發"
-                  description="直接讀寫《分店熟包落貨表_v3》，貼上媽媽 WhatsApp 指示即自動解析成變更對照表，同步預覽各分店《麵團數量表》變動。"
-                  bullets={[
-                    '支援按分店檢視、跨 5 間分店單品橫向對比、熟包與明太子蒜球分頁',
-                    '只寫入數值儲存格與生效日期，100% 保護所有 SUMIF / INDEX 麵團公式',
-                    '每次更改完整寫入稽核日誌，支援一鍵還原 (Undo)',
-                  ]}
-                />
-              }
-            />
+            <Route path="/m18" element={<M18Page />} />
+            <Route path="/forecast" element={<ForecastPage />} />
+            <Route path="/production-qty" element={<ProductionQtyPage />} />
             <Route
               path="/inbox"
               element={

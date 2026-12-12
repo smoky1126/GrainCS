@@ -165,6 +165,25 @@ def dashboard_summary(
 
         max_date_row = conn.execute("SELECT MAX(pickup_date) AS max_d FROM orders WHERE pickup_date != ''").fetchone()
 
+        m18_rows = conn.execute(
+            "SELECT status FROM m18_export_log WHERE target_date = ?",
+            (today_s,),
+        ).fetchall()
+        m18_today = {
+            "total": 15,
+            "downloaded": sum(1 for r in m18_rows if r["status"] in {"downloaded", "uploaded"}),
+            "uploaded": sum(1 for r in m18_rows if r["status"] == "uploaded"),
+        }
+        qty_batches = conn.execute(
+            """
+            SELECT batch_id, actor_email, instruction_note, rolled_back, created_at, COUNT(*) AS cell_count
+            FROM qty_audit_log
+            GROUP BY batch_id
+            ORDER BY MAX(id) DESC
+            LIMIT 3
+            """
+        ).fetchall()
+
     return {
         "reference_date": today_s,
         "tomorrow_date": tomorrow_s,
@@ -173,6 +192,8 @@ def dashboard_summary(
         "next_7_days": next_7_days,
         "upcoming_by_shop": [dict(r) for r in shop_rows],
         "recent_syncs": [dict(r) for r in sync_rows],
+        "m18_today": m18_today,
+        "recent_qty_edits": [dict(r) for r in qty_batches],
     }
 
 

@@ -48,6 +48,9 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
             "appsheet_sheet_mirror": bool(google_ready and settings.order_summary_sheet_id),
             "google_calendar": bool(google_ready and settings.calendar_id),
             "zapiet_api": bool(settings.zapiet_api_key),
+            "shipping_drive": bool(google_ready and settings.shipping_root_folder_id),
+            "production_qty_sheet": bool(google_ready and settings.production_qty_sheet_id),
+            "gemini_ai": bool(settings.gemini_api_key),
         },
     }
 

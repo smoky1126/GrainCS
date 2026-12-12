@@ -60,7 +60,11 @@ class AppSettings:
     order_summary_tab: str = "Zapiet Sync"
     auto_mirror_sheet: bool = False
     production_qty_sheet_id: str = ""
+    shipping_root_folder_id: str = ""
+    prediction_output_folder_id: str = ""
     calendar_id: str = ""
+    m18_portal_url: str = ""
+    gemini_api_key: str = ""
 
     def resolve_shop(self, raw_value: str | None) -> ShopConfig:
         text = str(raw_value or "").strip()
@@ -188,7 +192,11 @@ def get_settings() -> AppSettings:
         order_summary_tab=str(google.get("order_summary_tab") or "Zapiet Sync").strip(),
         auto_mirror_sheet=os.environ.get("AUTO_MIRROR_SHEET", "0").strip() == "1",
         production_qty_sheet_id=str(google.get("production_qty_sheet_id") or "").strip(),
+        shipping_root_folder_id=str(google.get("shipping_root_folder_id") or "").strip(),
+        prediction_output_folder_id=str(google.get("prediction_output_folder_id") or "").strip(),
         calendar_id=str(google.get("calendar_id") or "").strip(),
+        m18_portal_url=str((data.get("m18") or {}).get("portal_url") or "").strip(),
+        gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
     )
 
 

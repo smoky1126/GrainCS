@@ -1,11 +1,19 @@
 import type {
   AuditLogRecord,
   DashboardSummary,
+  ForecastMetaResponse,
+  ForecastRule,
+  ForecastRunResponse,
+  M18MatrixResponse,
   MeResponse,
   OrderDetailResponse,
   OrderRecord,
   OrderSlice,
   OrdersListResponse,
+  ProductionAuditBatch,
+  ProductionCellEditDiff,
+  ProductionParseResponse,
+  ProductionSheetResponse,
   SkuRecord,
   UserRole,
 } from './types'
@@ -119,6 +127,137 @@ export const api = {
     }),
 
   listAuditLogs: () => apiFetch<{ logs: AuditLogRecord[] }>('/api/settings/audit'),
+
+  // ---------- Phase 2: Module 3 (M18 Daily Exporter) ----------
+  getM18Matrix: (targetDate: string, refresh = false) => {
+    const sp = new URLSearchParams()
+    if (targetDate) sp.set('target_date', targetDate)
+    if (refresh) sp.set('refresh', 'true')
+    return apiFetch<M18MatrixResponse>(`/api/m18/matrix?${sp.toString()}`)
+  },
+
+  updateM18Status: (payload: {
+    target_date: string
+    shop_code: string
+    category: string
+    status: 'pending' | 'downloaded' | 'uploaded'
+  }) =>
+    apiFetch<{ status: string }>('/api/m18/status', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  // ---------- Phase 2: Module 4 (Forecast Studio) ----------
+  getForecastMeta: () => apiFetch<ForecastMetaResponse>('/api/forecast/meta'),
+
+  runForecast: (payload: {
+    shops: string[]
+    category: string
+    months: { year: number; month: number }[]
+    exclude_dates: string[]
+    buffer_pct: number
+    sell_out_buffer: number
+    sync_from_drive?: boolean
+    force_refresh?: boolean
+    compare_production_sheet?: boolean
+  }) =>
+    apiFetch<ForecastRunResponse>('/api/forecast/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  saveForecastRule: (payload: {
+    rule_type: string
+    source_match: string
+    target_skus: string[]
+    multiplier: number
+    enabled: boolean
+    note: string
+  }) =>
+    apiFetch<{ rule: ForecastRule; rules: ForecastRule[] }>('/api/forecast/rules', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteForecastRule: (ruleId: number) =>
+    apiFetch<{ deleted: number; rules: ForecastRule[] }>(`/api/forecast/rules/${ruleId}`, {
+      method: 'DELETE',
+    }),
+
+  exportForecastToDrive: (payload: {
+    shop_code: string
+    category: string
+    months: { year: number; month: number }[]
+    exclude_dates: string[]
+    buffer_pct: number
+    sell_out_buffer: number
+    save_to_drive: boolean
+  }) =>
+    apiFetch<{ uploaded: boolean; file: { id: string; name: string; webViewLink?: string } }>(
+      '/api/forecast/export-xlsx',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  importForecastXlsx: async (formData: FormData) => {
+    const headers = new Headers()
+    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
+    const res = await fetch('/api/forecast/import-xlsx', {
+      method: 'POST',
+      headers,
+      body: formData,
+    })
+    if (!res.ok) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`)
+    }
+    return res.json()
+  },
+
+  // ---------- Phase 2: Module 5 (Production Qty Editor) ----------
+  getProductionSheet: (refresh = false) =>
+    apiFetch<ProductionSheetResponse>(`/api/production-qty/sheet${refresh ? '?refresh=true' : ''}`),
+
+  previewProductionEdits: (
+    edits: { sheet_tab: string; cell_a1: string; new_value: number | string | null; reason?: string }[],
+  ) =>
+    apiFetch<{
+      edits: ProductionCellEditDiff[]
+      errors: string[]
+      dough_impacts: ProductionParseResponse['dough_impacts']
+    }>('/api/production-qty/preview', {
+      method: 'POST',
+      body: JSON.stringify({ edits }),
+    }),
+
+  parseMomInstruction: (instruction: string, defaultShop?: string) =>
+    apiFetch<ProductionParseResponse>('/api/production-qty/parse-instruction', {
+      method: 'POST',
+      body: JSON.stringify({ instruction, default_shop: defaultShop }),
+    }),
+
+  applyProductionEdits: (
+    edits: { sheet_tab: string; cell_a1: string; new_value: number | string | null; reason?: string }[],
+    instructionNote = '',
+  ) =>
+    apiFetch<{
+      batch_id: string
+      updated_cells: number
+      edits: ProductionCellEditDiff[]
+    }>('/api/production-qty/apply', {
+      method: 'POST',
+      body: JSON.stringify({ edits, instruction_note: instructionNote }),
+    }),
+
+  undoProductionBatch: (batchId: string) =>
+    apiFetch<{ batch_id: string; restored_cells: number }>(
+      `/api/production-qty/undo/${encodeURIComponent(batchId)}`,
+      { method: 'POST' },
+    ),
+
+  listProductionAudit: () =>
+    apiFetch<{ batches: ProductionAuditBatch[] }>('/api/production-qty/audit'),
 }
 
 export function shopBadgeClasses(color: string): string {

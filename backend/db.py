@@ -112,6 +112,88 @@ CREATE TABLE IF NOT EXISTS audit_log (
     after_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
+
+-- Phase 2: Module 3 (M18 Daily Single-Tab CSV Exporter)
+CREATE TABLE IF NOT EXISTS m18_export_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_date TEXT NOT NULL,
+    shop_code TEXT NOT NULL,
+    category TEXT NOT NULL,
+    sheet_id TEXT NOT NULL DEFAULT '',
+    sheet_gid TEXT NOT NULL DEFAULT '',
+    tab_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    total_sales REAL NOT NULL DEFAULT 0,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(target_date, shop_code, category)
+);
+
+-- Phase 2: Module 4 (Local SQLite Sales Cache for sub-0.3s 5-Shop Production Forecast)
+CREATE TABLE IF NOT EXISTS daily_sales_cache (
+    shop_code TEXT NOT NULL,
+    category TEXT NOT NULL,
+    sale_date TEXT NOT NULL,
+    weekday INTEGER NOT NULL,
+    product_id TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    leftover REAL NOT NULL DEFAULT 0,
+    incoming REAL NOT NULL DEFAULT 0,
+    produced REAL NOT NULL DEFAULT 0,
+    sold REAL NOT NULL DEFAULT 0,
+    total_available REAL NOT NULL DEFAULT 0,
+    damaged REAL NOT NULL DEFAULT 0,
+    locked REAL NOT NULL DEFAULT 0,
+    tasting REAL NOT NULL DEFAULT 0,
+    unit_price REAL NOT NULL DEFAULT 0,
+    sales_amount REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (shop_code, category, sale_date, product_id, product_name)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_sales_lookup ON daily_sales_cache(shop_code, category, sale_date);
+
+CREATE TABLE IF NOT EXISTS sales_month_sync (
+    shop_code TEXT NOT NULL,
+    category TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    month INTEGER NOT NULL,
+    sheet_id TEXT NOT NULL DEFAULT '',
+    sheet_name TEXT NOT NULL DEFAULT '',
+    days_cached INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (shop_code, category, year, month)
+);
+
+CREATE TABLE IF NOT EXISTS forecast_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_type TEXT NOT NULL,
+    source_match TEXT NOT NULL,
+    target_skus_json TEXT NOT NULL DEFAULT '[]',
+    multiplier REAL NOT NULL DEFAULT 1.0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(rule_type, source_match)
+);
+
+-- Phase 2: Module 5 (Production Qty Cell-Level Audit & 1-Click Undo)
+CREATE TABLE IF NOT EXISTS qty_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL,
+    actor_email TEXT NOT NULL,
+    sheet_tab TEXT NOT NULL,
+    cell_a1 TEXT NOT NULL,
+    sku TEXT NOT NULL DEFAULT '',
+    product_name TEXT NOT NULL DEFAULT '',
+    day_label TEXT NOT NULL DEFAULT '',
+    old_value TEXT NOT NULL DEFAULT '',
+    new_value TEXT NOT NULL DEFAULT '',
+    instruction_note TEXT NOT NULL DEFAULT '',
+    rolled_back INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qty_audit_batch ON qty_audit_log(batch_id);
 """
 
 

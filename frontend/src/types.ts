@@ -27,6 +27,9 @@ export interface MeResponse {
     appsheet_sheet_mirror: boolean
     google_calendar: boolean
     zapiet_api: boolean
+    shipping_drive?: boolean
+    production_qty_sheet?: boolean
+    gemini_ai?: boolean
   }
 }
 
@@ -136,6 +139,274 @@ export interface DashboardSummary {
     records_processed: number
     detail: string
     created_at: string
+  }[]
+  m18_today?: {
+    total: number
+    downloaded: number
+    uploaded: number
+  }
+  recent_qty_edits?: {
+    batch_id: string
+    actor_email: string
+    instruction_note: string
+    rolled_back: number
+    created_at: string
+    cell_count: number
+  }[]
+}
+
+// ---------- Phase 2: Module 3 (M18 Daily Exporter) ----------
+export interface M18Warning {
+  severity: 'error' | 'warning' | 'info'
+  code: string
+  message: string
+}
+
+export interface M18MatrixCell {
+  shop_code: string
+  shop_label: string
+  category: string
+  category_label: string
+  target_date: string
+  tab_name: string
+  status: 'pending' | 'downloaded' | 'uploaded'
+  updated_by: string
+  updated_at: string
+  sheet_id: string
+  sheet_name: string
+  sheet_gid: string
+  web_view_link: string
+  available: boolean
+  row_count: number
+  total_sold: number
+  total_sales: number
+  warnings: M18Warning[]
+  health: 'ok' | 'warning' | 'error' | 'missing'
+}
+
+export interface M18MatrixResponse {
+  target_date: string
+  day_tab: string
+  drive_ready: boolean
+  drive_error: string
+  m18_portal_url: string
+  shops: { code: string; label: string }[]
+  categories: { code: string; label: string }[]
+  summary: {
+    total: number
+    available: number
+    healthy: number
+    warnings: number
+    errors: number
+    downloaded: number
+    uploaded: number
+    total_sales: number
+  }
+  cells: M18MatrixCell[]
+}
+
+// ---------- Phase 2: Module 4 (Production Forecast Studio) ----------
+export interface ForecastRule {
+  id: number
+  rule_type: 'name_merge' | 'suffix_merge' | 'combo_split'
+  source_match: string
+  target_skus: string[]
+  multiplier: number
+  enabled: boolean
+  note: string
+  updated_at: string
+}
+
+export interface CachedMonthRecord {
+  shop_code: string
+  category: string
+  year: number
+  month: number
+  sheet_name: string
+  days_cached: number
+  synced_at: string
+}
+
+export interface ForecastMetaResponse {
+  shops: { code: string; label: string }[]
+  categories: { code: string; label: string }[]
+  cached_months: CachedMonthRecord[]
+  rules: ForecastRule[]
+  default_year: number
+  default_month: number
+  drive_upload_ready: boolean
+}
+
+export interface ForecastWeeklyRow {
+  product_id: string
+  product_name: string
+  sell_out_days_count: number
+  days: Record<string, number>
+  current: Record<string, number | null>
+  deltas: Record<string, number | null>
+  weekly_total: number
+  current_weekly_total: number | null
+}
+
+export interface ForecastWeekdayEntry {
+  product_id: string
+  product_name: string
+  avg_available_raw: number
+  avg_sold_raw: number
+  avg_available: number
+  avg_sold: number
+  recommended: number
+  is_sell_out: boolean
+  sell_out_rate: number
+  sample_days: number
+}
+
+export interface ForecastShopResult {
+  shop_code: string
+  shop_label: string
+  category: string
+  category_label: string
+  buffer_pct: number
+  sell_out_buffer: number
+  exclude_dates: string[]
+  processed_dates: string[]
+  date_min: string
+  date_max: string
+  days_count: number
+  weekly_summary: ForecastWeeklyRow[]
+  weekdays: Record<string, ForecastWeekdayEntry[]>
+}
+
+export interface ForecastRunResponse {
+  category: string
+  sync_results: Record<string, unknown>[]
+  results: ForecastShopResult[]
+  cached_months: CachedMonthRecord[]
+}
+
+// ---------- Phase 2: Module 5 (Production Qty Editor + Mom AI) ----------
+export interface ProdQtyColumn {
+  key: string
+  col_letter: string
+  col_idx: number
+  header: string
+  label: string
+  is_rain: boolean
+  active: boolean
+}
+
+export interface ProdQtyCell {
+  a1: string
+  value: number | null
+  raw: string
+  locked: boolean
+}
+
+export interface ProdQtyProduct {
+  row_num: number
+  sku: string
+  name: string
+  dough_name: string
+  values: Record<string, number | null>
+  cells: Record<string, ProdQtyCell>
+  weekly_total: number
+}
+
+export interface ProdQtyDoughTotal {
+  dough_name: string
+  totals: Record<string, number>
+  weekly_total: number
+}
+
+export interface ProdQtyShopSheet {
+  shop_code: string
+  shop_label: string
+  effective_date: string
+  columns: ProdQtyColumn[]
+  products: ProdQtyProduct[]
+  dough_totals: ProdQtyDoughTotal[]
+  formula_locked_cells: string[]
+}
+
+export interface BakedDispatchBlock {
+  title: string
+  start_row: number
+  shops: string[]
+  items: {
+    row_num: number
+    name: string
+    cells: Record<string, ProdQtyCell>
+  }[]
+}
+
+export interface MentaikoBlock {
+  title: string
+  shops: string[]
+  items: {
+    name: string
+    values: Record<string, string>
+  }[]
+}
+
+export interface ProductionSheetResponse {
+  source: string
+  sheet_id: string
+  sheet_url?: string
+  shops: Record<string, ProdQtyShopSheet>
+  shop_order: string[]
+  baked_dispatch: BakedDispatchBlock[]
+  mentaiko: MentaikoBlock[]
+  loaded_at: string
+  gemini_ready: boolean
+}
+
+export interface ProductionCellEditDiff {
+  sheet_tab: string
+  cell_a1: string
+  sku: string
+  product_name: string
+  dough_name: string
+  day_key: string
+  day_label: string
+  old_value: number | null
+  new_value: number | null
+  delta: number
+  reason?: string
+}
+
+export interface DoughImpactRow {
+  shop_code: string
+  shop_label: string
+  dough_name: string
+  day_key: string
+  day_label: string
+  before: number
+  after: number
+  delta: number
+}
+
+export interface ProductionParseResponse {
+  engine: string
+  edits: ProductionCellEditDiff[]
+  dough_impacts: DoughImpactRow[]
+  warnings: string[]
+}
+
+export interface ProductionAuditBatch {
+  batch_id: string
+  actor_email: string
+  instruction_note: string
+  rolled_back: boolean
+  created_at: string
+  cell_count: number
+  changes: {
+    sheet_tab: string
+    cell_a1: string
+    sku: string
+    product_name: string
+    day_label: string
+    old_value: string
+    new_value: string
   }[]
 }
 
