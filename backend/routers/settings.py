@@ -31,6 +31,7 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
         "company": {
             "name": settings.company_name,
             "short_name": settings.short_name,
+            "instruction_source_label": settings.instruction_source_label,
             "timezone": settings.timezone,
             "shopify_store_domain": settings.shopify_store_domain,
         },

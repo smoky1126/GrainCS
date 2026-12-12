@@ -36,6 +36,7 @@ class UserConfig:
 class AppSettings:
     company_name: str
     short_name: str
+    instruction_source_label: str
     logo_path: str
     timezone: str
     shopify_store_domain: str
@@ -156,6 +157,7 @@ def get_settings() -> AppSettings:
     return AppSettings(
         company_name=str(company.get("name") or "CS Portal"),
         short_name=str(company.get("short_name") or "CS Portal"),
+        instruction_source_label=str(company.get("instruction_source_label") or "管理層").strip(),
         logo_path=str(company.get("logo_path") or "").strip(),
         timezone=str(company.get("timezone") or "Asia/Hong_Kong"),
         shopify_store_domain=shopify_domain.strip(),

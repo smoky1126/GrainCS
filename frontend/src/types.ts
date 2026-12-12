@@ -16,6 +16,7 @@ export interface MeResponse {
   company: {
     name: string
     short_name: string
+    instruction_source_label?: string
     has_logo?: boolean
     timezone: string
     shopify_store_domain: string

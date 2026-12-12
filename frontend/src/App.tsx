@@ -358,7 +358,7 @@ function Shell() {
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/m18" element={<M18Page />} />
             <Route path="/forecast" element={<ForecastPage />} />
-            <Route path="/production-qty" element={<ProductionQtyPage />} />
+            <Route path="/production-qty" element={<ProductionQtyPage sourceLabel={me.company.instruction_source_label || '管理層'} />} />
             <Route
               path="/inbox"
               element={

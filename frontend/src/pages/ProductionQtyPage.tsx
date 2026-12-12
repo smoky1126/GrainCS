@@ -29,7 +29,7 @@ const WEEKDAY_KEYS = [
   { key: 'sun', label: '日/假' },
 ]
 
-export function ProductionQtyPage() {
+export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?: string }) {
   const qc = useQueryClient()
   const [viewMode, setViewMode] = useState<ViewMode>('shop')
   const [activeShop, setActiveShop] = useState<string>('WC')
@@ -212,7 +212,7 @@ export function ProductionQtyPage() {
               分店熟包落貨表管理
             </h1>
             <p className="mt-1 text-sm text-stone-500">
-              貼上媽媽指示即可一鍵轉換為精準儲存格修改，寫入前即時預覽《麵團數量表》變動，並支援一鍵還原。
+              貼上{sourceLabel}指示即可一鍵轉換為精準儲存格修改，寫入前即時預覽《麵團數量表》變動，並支援一鍵還原。
             </p>
           </div>
 
@@ -277,7 +277,9 @@ export function ProductionQtyPage() {
               <Sparkles className="h-4 w-4" />
             </span>
             <div>
-              <h2 className="text-sm font-bold text-stone-900">貼上媽媽指示（AI 快速修改落貨量）</h2>
+              <h2 className="text-sm font-bold text-stone-900">
+                貼上{sourceLabel}指示（AI 快速修改落貨量）
+              </h2>
               <p className="text-[11px] text-stone-500">
                 支援廣東話/中文/英文、單店或「全線分店」、星期範圍（「星期一至五」「六日」「大雨」）與增減指令
               </p>

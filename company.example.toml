@@ -3,6 +3,7 @@
 [company]
 name = "Bakery CS"
 short_name = "GrainCS Hub"
+instruction_source_label = "管理層"
 # Optional private logo path (gitignored, served dynamically via /api/brand/logo)
 logo_path = ""
 timezone = "Asia/Hong_Kong"

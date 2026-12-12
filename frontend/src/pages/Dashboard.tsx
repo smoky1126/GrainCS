@@ -387,7 +387,9 @@ export function Dashboard({ me, refDate, onRefDateChange, onSelectOrder }: Dashb
                 to="/production-qty"
                 className="flex items-center justify-between rounded-xl border border-[#E7E1D8] bg-[#FAF8F5]/60 px-3 py-2.5 hover:border-amber-300 hover:bg-amber-50/40 transition-colors"
               >
-                <span className="font-semibold text-stone-800">分店熟包落貨表 / 媽媽指示</span>
+                <span className="font-semibold text-stone-800">
+                  分店熟包落貨表 / {me.company.instruction_source_label || '管理層'}指示
+                </span>
                 <span className="font-semibold text-stone-500">
                   {data?.recent_qty_edits?.length
                     ? `最近 ${data.recent_qty_edits[0].cell_count} 格`
