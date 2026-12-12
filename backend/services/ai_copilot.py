@@ -1,0 +1,285 @@
+"""Phase 3 AI Reply Co-Pilot powered by Gemini 4 Hydrogen (configurable via GEMINI_MODEL).
+
+Grounds every reply draft in:
+  1. Live CS Quick Reply templates & Bakery Knowledge Base (kb_entries)
+  2. Live Shopify Product Catalog (prices, sizes, variants, descriptions)
+  3. Matched live Shopify Orders (pickup date, shop, items, payment status, birthday plate)
+  4. Learned real past CS staff tone samples (inbox_style_samples)
+Never auto-sends — always generates a draft for CS human review & 1-click edit/send.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from typing import Any
+
+import httpx
+
+from backend.config import AppSettings
+from backend.services.kb_service import search_relevant_context
+
+TONE_INSTRUCTIONS = {
+    "standard": "使用親切自然、專業有禮的香港繁體中文書面語（若客人以英文查詢，則以親切自然的香港英文回覆）。",
+    "warmer": "語氣更加溫暖親切、貼心（如香港手工麵包店熟客客服），保持真誠禮貌。",
+    "shorter": "精簡扼要（2至4句），適合 WhatsApp / IG DM 快速閱讀，直接答中重點。",
+    "english": "Reply in warm, polite, natural Hong Kong English regardless of the customer's language.",
+    "with_addresses": "回覆重點之餘，順便附上相關分店資料、營業時間或取貨須知（參考知識庫）。",
+    "payment_confirmed": "禮貌確認已收到客人的轉數快/PayMe/銀行入數證明，並重申已確認的訂單編號、取貨日期及分店，祝對方用餐愉快。",
+}
+
+
+def _detect_english(text: str) -> bool:
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text or ""))
+    latin = len(re.findall(r"[A-Za-z]", text or ""))
+    return latin > 20 and cjk < 4
+
+
+def _build_grounded_prompt(
+    *,
+    settings: AppSettings,
+    customer_text: str,
+    channel: str,
+    tone: str,
+    customer_name: str,
+    matched_orders: list[dict[str, Any]],
+    extra_note: str = "",
+) -> tuple[str, dict[str, Any]]:
+    ctx = search_relevant_context(customer_text, kb_limit=8, prod_limit=6)
+    tone_rule = TONE_INSTRUCTIONS.get(tone, TONE_INSTRUCTIONS["standard"])
+
+    kb_block = "\n".join(
+        f"- [{e['category']}] {e['title']}: {e['content_zh'] or e['content_en']}"
+        + (f" (EN: {e['content_en']})" if e["content_zh"] and e["content_en"] else "")
+        for e in ctx["kb_entries"]
+    ) or "（暫無知識庫條目）"
+
+    prod_block = "\n".join(
+        f"- {p['title']} ({p['price_range']}) | 類別: {p['product_type']} | 簡介: {p['body_text'][:180]}"
+        for p in ctx["products"]
+    ) or "（暫未比對到特定網店產品）"
+
+    order_block = "\n".join(
+        f"- 訂單 {o['order_name']} | 狀態: {o['payment_status']} / {o['fulfillment_status']} | "
+        f"取貨/送貨: {o['pickup_date']} {o['time_slot']} @ {o['shop_label']} | "
+        f"項目: {str(o['display_items']).replace(chr(10), ', ')} | 生日牌: {o['birthday_plate'] or '無'}"
+        for o in matched_orders[:4]
+    ) or "（未有匹配訂單）"
+
+    style_block = "\n".join(
+        f"範本 {i + 1}: {s['staff_reply'][:260]}"
+        for i, s in enumerate(ctx["style_samples"][:4])
+    ) or "（沿用標準友善香港手工麵包店客服語氣）"
+
+    prompt = (
+        f"你是 {settings.company_name}（香港手工麵包及西餅店）的專屬資深客戶服務同事。\n"
+        f"請為以下來自 {channel.upper()} 的客人查詢撰寫一則可直接發送的回覆草稿。\n\n"
+        "【核心規則】\n"
+        f"1. {tone_rule}\n"
+        "2. 嚴格根據以下【實時訂單】、【產品目錄】與【知識庫/快捷回覆】作答，切勿虛構未提供的價錢、分店地址或承諾。\n"
+        "3. 如涉及退款、嚴重投訴或需要人手確認的特殊要求，請用禮貌語氣先致歉並說明同事正即時跟進。\n"
+        "4. 只輸出回覆正文，不要加上『草稿：』、『回覆如下：』等前綴。\n\n"
+        f"【客人名稱】{customer_name or '客人'}\n"
+        f"【對話內容】\n{customer_text}\n\n"
+        f"【客戶相關 Shopify 實時訂單】\n{order_block}\n\n"
+        f"【相關產品資料】\n{prod_block}\n\n"
+        f"【店舖知識庫與常用快捷回覆】\n{kb_block}\n\n"
+        f"【本店過往客服語氣參考】\n{style_block}\n"
+    )
+    if extra_note.strip():
+        prompt += f"\n【客服同事額外指示】\n{extra_note.strip()}\n"
+
+    return prompt, {
+        "kb_count": len(ctx["kb_entries"]),
+        "product_count": len(ctx["products"]),
+        "order_count": len(matched_orders),
+        "style_count": len(ctx["style_samples"]),
+        "top_kb": ctx["kb_entries"][:2],
+    }
+
+
+def _fallback_template_draft(
+    *,
+    settings: AppSettings,
+    customer_text: str,
+    tone: str,
+    customer_name: str,
+    matched_orders: list[dict[str, Any]],
+    top_kb: list[dict[str, Any]],
+) -> str:
+    """Helpful local draft when GEMINI_API_KEY is not configured yet."""
+    is_en = tone == "english" or (tone != "payment_confirmed" and _detect_english(customer_text))
+    greet_name = f" {customer_name}" if customer_name and customer_name != "客人" else ""
+
+    if tone == "payment_confirmed" and matched_orders:
+        o = matched_orders[0]
+        if is_en:
+            return (
+                f"Hi{greet_name},\n\n"
+                f"Thank you! We have received your payment proof and confirmed your order {o['order_name']} "
+                f"({o['pickup_date']} {o['time_slot']} @ {o['shop_label']}).\n\n"
+                f"We look forward to serving you!\nBest regards,\n{settings.company_name} CS Team"
+            )
+        return (
+            f"你好{greet_name}！\n\n"
+            f"多謝你的回覆，我們已收到你的入數證明，並已確認訂單 {o['order_name']}（取貨日期：{o['pickup_date']} {o['time_slot']}，地點：{o['shop_label']}）。\n\n"
+            f"如有任何疑問，歡迎隨時聯絡我們！\n{settings.company_name} 客服部"
+        )
+
+    if top_kb:
+        chosen = top_kb[0]
+        body = (chosen.get("content_en") or chosen.get("content_zh")) if is_en else (chosen.get("content_zh") or chosen.get("content_en"))
+        if body:
+            return body
+
+    if matched_orders:
+        o = matched_orders[0]
+        if is_en:
+            return (
+                f"Hi{greet_name},\n\n"
+                f"Thank you for contacting {settings.company_name}. Regarding your order {o['order_name']} "
+                f"(scheduled for {o['pickup_date']} at {o['shop_label']}), we are checking this for you right away "
+                f"and will follow up shortly.\n\nBest regards,\n{settings.company_name} CS Team"
+            )
+        return (
+            f"你好{greet_name}！\n\n"
+            f"多謝聯絡 {settings.company_name}。關於你的訂單 {o['order_name']}（{o['pickup_date']} · {o['shop_label']}），"
+            f"我們已收到你的查詢，正在為你核實並盡快跟進回覆。\n\n{settings.company_name} 客服部"
+        )
+
+    if is_en:
+        return (
+            f"Hi{greet_name},\n\n"
+            f"Thank you for reaching out to {settings.company_name}! We have received your inquiry and will get back to you shortly.\n\n"
+            f"Best regards,\n{settings.company_name} CS Team"
+        )
+    return (
+        f"你好{greet_name}！\n\n"
+        f"多謝查詢 {settings.company_name}！我們已收到你的訊息，正在為你查詢詳情，稍後盡快回覆你。\n\n"
+        f"{settings.company_name} 客服部"
+    )
+
+
+async def generate_reply_draft(
+    *,
+    settings: AppSettings,
+    customer_text: str,
+    channel: str = "gmail",
+    tone: str = "standard",
+    customer_name: str = "",
+    matched_orders: list[dict[str, Any]] | None = None,
+    extra_note: str = "",
+) -> dict[str, Any]:
+    """Generate a grounded CS reply draft using Gemini 4 Hydrogen (or smart local fallback)."""
+    orders = matched_orders or []
+    prompt, meta = _build_grounded_prompt(
+        settings=settings,
+        customer_text=customer_text,
+        channel=channel,
+        tone=tone,
+        customer_name=customer_name,
+        matched_orders=orders,
+        extra_note=extra_note,
+    )
+
+    if settings.gemini_api_key:
+        model_id = settings.gemini_model or "gemini-4-hydrogen"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={settings.gemini_api_key}"
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.35},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                r = await client.post(url, json=payload)
+                r.raise_for_status()
+                data = r.json()
+            draft = str(data["candidates"][0]["content"]["parts"][0]["text"]).strip()
+            if draft:
+                return {
+                    "draft": draft,
+                    "engine": model_id,
+                    "context_used": {
+                        "kb_count": meta["kb_count"],
+                        "product_count": meta["product_count"],
+                        "order_count": meta["order_count"],
+                        "style_count": meta["style_count"],
+                    },
+                }
+        except Exception as exc:
+            fallback = _fallback_template_draft(
+                settings=settings,
+                customer_text=customer_text,
+                tone=tone,
+                customer_name=customer_name,
+                matched_orders=orders,
+                top_kb=meta["top_kb"],
+            )
+            return {
+                "draft": fallback,
+                "engine": "fallback",
+                "warning": f"Gemini 暫時無法連線（已改用本地範本）：{exc}",
+                "context_used": {
+                    "kb_count": meta["kb_count"],
+                    "product_count": meta["product_count"],
+                    "order_count": meta["order_count"],
+                    "style_count": meta["style_count"],
+                },
+            }
+
+    fallback = _fallback_template_draft(
+        settings=settings,
+        customer_text=customer_text,
+        tone=tone,
+        customer_name=customer_name,
+        matched_orders=orders,
+        top_kb=meta["top_kb"],
+    )
+    return {
+        "draft": fallback,
+        "engine": "template_fallback",
+        "warning": "尚未設定 GEMINI_API_KEY（已使用本地快捷回覆與訂單資料生成草稿）",
+        "context_used": {
+            "kb_count": meta["kb_count"],
+            "product_count": meta["product_count"],
+            "order_count": meta["order_count"],
+            "style_count": meta["style_count"],
+        },
+    }
+
+
+async def analyze_payment_proof_image(
+    settings: AppSettings,
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+) -> dict[str, Any]:
+    """Use Gemini 4 Hydrogen Vision to extract amount, date, payment method & reference from a bank/FPS/PayMe slip."""
+    if not settings.gemini_api_key:
+        return {"analyzed": False, "detail": "請先設定 GEMINI_API_KEY 以啟用 AI 讀取入數紙功能"}
+
+    model_id = settings.gemini_model or "gemini-4-hydrogen"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={settings.gemini_api_key}"
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": (
+                            "請從這張香港轉數快(FPS)/PayMe/銀行轉帳入數證明截圖中提取資料，並只回傳嚴格 JSON：\n"
+                            '{"method":"FPS|PayMe|Bank|Unknown","amount_hkd":0,"date":"","reference":"","payer":"","notes":""}'
+                        )
+                    },
+                    {"inline_data": {"mime_type": mime_type, "data": b64}},
+                ]
+            }
+        ],
+        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+    }
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.post(url, json=payload)
+        r.raise_for_status()
+        raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = json.loads(raw)
+    return {"analyzed": True, "engine": model_id, "result": parsed}

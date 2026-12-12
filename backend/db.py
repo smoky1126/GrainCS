@@ -194,6 +194,87 @@ CREATE TABLE IF NOT EXISTS qty_audit_log (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_qty_audit_batch ON qty_audit_log(batch_id);
+
+-- Phase 3: Omnichannel AI Unified Inbox, Knowledge Base & Shopify Product Catalog
+CREATE TABLE IF NOT EXISTS kb_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL DEFAULT 'general',
+    title TEXT NOT NULL,
+    shortcut TEXT NOT NULL DEFAULT '',
+    content_zh TEXT NOT NULL DEFAULT '',
+    content_en TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kb_source ON kb_entries(source, enabled);
+
+CREATE TABLE IF NOT EXISTS shopify_products (
+    shopify_product_id TEXT PRIMARY KEY,
+    handle TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    product_type TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    variants_json TEXT NOT NULL DEFAULT '[]',
+    price_range TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inbox_style_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL DEFAULT 'gmail',
+    customer_snippet TEXT NOT NULL DEFAULT '',
+    staff_reply TEXT NOT NULL,
+    staff_name TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT 'zh',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inbox_threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    external_thread_id TEXT NOT NULL,
+    mailbox_tag TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    customer_name TEXT NOT NULL DEFAULT '',
+    customer_email TEXT NOT NULL DEFAULT '',
+    customer_phone TEXT NOT NULL DEFAULT '',
+    customer_handle TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    is_payment_proof INTEGER NOT NULL DEFAULT 0,
+    matched_order_id TEXT NOT NULL DEFAULT '',
+    assigned_to TEXT NOT NULL DEFAULT '',
+    unread_count INTEGER NOT NULL DEFAULT 1,
+    last_message_preview TEXT NOT NULL DEFAULT '',
+    last_message_at TEXT NOT NULL,
+    last_inbound_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(channel, external_thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_threads_list ON inbox_threads(status, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inbox_threads_channel ON inbox_threads(channel, last_message_at DESC);
+
+CREATE TABLE IF NOT EXISTS inbox_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL REFERENCES inbox_threads(id) ON DELETE CASCADE,
+    external_message_id TEXT NOT NULL DEFAULT '',
+    direction TEXT NOT NULL,
+    sender_name TEXT NOT NULL DEFAULT '',
+    sender_address TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    ai_draft_used INTEGER NOT NULL DEFAULT 0,
+    sent_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_messages_thread ON inbox_messages(thread_id, id ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_messages_ext ON inbox_messages(thread_id, external_message_id) WHERE external_message_id != '';
 """
 
 

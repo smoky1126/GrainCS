@@ -23,9 +23,9 @@ import {
 import { api, getDevRoleOverride, setDevRoleOverride } from './api'
 import { CommandSearch } from './components/CommandSearch'
 import { OrderDrawer } from './components/OrderDrawer'
-import { ComingSoonPage } from './pages/ComingSoonPage'
 import { Dashboard } from './pages/Dashboard'
 import { ForecastPage } from './pages/ForecastPage'
+import { InboxPage } from './pages/InboxPage'
 import { M18Page } from './pages/M18Page'
 import { OrdersPage } from './pages/OrdersPage'
 import { ProductionQtyPage } from './pages/ProductionQtyPage'
@@ -116,7 +116,7 @@ function Shell() {
           items: [
             { to: '/', label: '營運總覽', icon: LayoutDashboard },
             { to: '/orders', label: 'Shopify 訂單', icon: Package, badge: dash?.counts.today },
-            { to: '/inbox', label: 'AI 統一收件箱', icon: Inbox, tag: 'P3' },
+            { to: '/inbox', label: 'AI 統一收件箱', icon: Inbox },
           ],
         },
         {
@@ -359,21 +359,7 @@ function Shell() {
             <Route path="/m18" element={<M18Page />} />
             <Route path="/forecast" element={<ForecastPage />} />
             <Route path="/production-qty" element={<ProductionQtyPage sourceLabel={me.company.instruction_source_label || '管理層'} />} />
-            <Route
-              path="/inbox"
-              element={
-                <ComingSoonPage
-                  title="全渠道統一收件箱 + AI 客服助理"
-                  phase="Phase 3 — 規劃就緒"
-                  description="整合 Gmail、WhatsApp Business (Coexistence 保留手機 App)、Instagram DM 與 Facebook Messenger，右側自動顯示客人 Shopify 訂單紀錄。"
-                  bullets={[
-                    `自動偵測廣東話書面語 / 英文，結合 ${me.company.name} 產品目錄與實時訂單生成草稿`,
-                    '一鍵微調語氣（更親切 / 更簡短 / 轉英文 / 附分店地址）',
-                    'Phase 4 支援非辦公時間安全常見問題自動回覆，投訴/退款自動標紅交由人工',
-                  ]}
-                />
-              }
-            />
+            <Route path="/inbox" element={<InboxPage onSelectOrder={handleSelectOrder} />} />
             <Route path="*" element={<Navigate to={isKitchenOnly ? '/orders' : '/'} replace />} />
           </Routes>
         </main>

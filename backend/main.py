@@ -14,6 +14,7 @@ from backend.config import ROOT, get_settings
 from backend.db import init_db
 from backend.routers import (
     forecast as forecast_router,
+    inbox as inbox_router,
     m18 as m18_router,
     orders,
     production_qty as production_qty_router,
@@ -32,7 +33,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="GrainCS Portal API",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -48,6 +49,7 @@ if not get_settings().is_server:
 
 app.include_router(webhooks.router)
 app.include_router(orders.router)
+app.include_router(inbox_router.router)
 app.include_router(m18_router.router)
 app.include_router(forecast_router.router)
 app.include_router(production_qty_router.router)

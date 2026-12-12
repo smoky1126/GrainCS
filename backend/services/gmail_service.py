@@ -1,0 +1,386 @@
+"""Phase 3 Gmail Connector:
+- OAuth2 connection & auto-refreshing access tokens (read/send for CS mailbox receiving cs@ & hello@)
+- Incremental sync with mailbox tagging (cs@ vs hello@), Shopify contact form parsing, & attachment metadata
+- Inline attachment byte proxy (for viewing customer FPS/PayMe payment proof screenshots inside GrainCS)
+- Threaded RFC 2822 reply sender (supports Gmail 'Send mail as' group alias)
+- 'Learn Tone from Sent Emails' importer to seed inbox_style_samples from real past CS replies
+"""
+
+from __future__ import annotations
+
+import base64
+import email.utils
+import html
+import json
+import re
+import time
+from email.header import Header
+from email.mime.text import MIMEText
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+
+from backend.config import ROOT, AppSettings
+from backend.db import get_conn, log_sync
+from backend.services.inbox_service import upsert_inbound_message
+from backend.services.kb_service import add_style_sample
+
+GMAIL_SCOPES = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.modify",
+]
+
+
+def _resolve_path(raw: str) -> Path:
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else ROOT / p
+
+
+def gmail_oauth_client_ready(settings: AppSettings) -> bool:
+    if not settings.gmail_oauth_client_file:
+        return False
+    p = _resolve_path(settings.gmail_oauth_client_file)
+    return p.is_file()
+
+
+def gmail_connected(settings: AppSettings) -> bool:
+    if not settings.gmail_token_file:
+        return False
+    p = _resolve_path(settings.gmail_token_file)
+    if not p.is_file():
+        return False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return bool(data.get("refresh_token") or data.get("access_token"))
+    except Exception:
+        return False
+
+
+def _load_oauth_client(settings: AppSettings) -> dict[str, Any]:
+    p = _resolve_path(settings.gmail_oauth_client_file)
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    cfg = raw.get("web") or raw.get("installed") or raw
+    return {
+        "client_id": cfg["client_id"],
+        "client_secret": cfg["client_secret"],
+        "auth_uri": cfg.get("auth_uri") or "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_uri": cfg.get("token_uri") or "https://oauth2.googleapis.com/token",
+    }
+
+
+def build_gmail_auth_url(settings: AppSettings, redirect_uri: str, state: str = "graincs") -> str:
+    cfg = _load_oauth_client(settings)
+    params = {
+        "client_id": cfg["client_id"],
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": " ".join(GMAIL_SCOPES),
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    }
+    return f"{cfg['auth_uri']}?{urlencode(params)}"
+
+
+async def exchange_gmail_code(settings: AppSettings, code: str, redirect_uri: str) -> dict[str, Any]:
+    cfg = _load_oauth_client(settings)
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        r = await client.post(
+            cfg["token_uri"],
+            data={
+                "code": code,
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+        )
+        r.raise_for_status()
+        tok = r.json()
+    tok["expires_at"] = time.time() + int(tok.get("expires_in") or 3600)
+    tok_path = _resolve_path(settings.gmail_token_file)
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    tok_path.write_text(json.dumps(tok, indent=2), encoding="utf-8")
+    return {"connected": True}
+
+
+async def _get_gmail_access_token(settings: AppSettings) -> str:
+    tok_path = _resolve_path(settings.gmail_token_file)
+    if not tok_path.is_file():
+        raise RuntimeError("尚未連線 Gmail 帳號")
+    tok = json.loads(tok_path.read_text(encoding="utf-8"))
+    if tok.get("access_token") and float(tok.get("expires_at") or 0) > time.time() + 120:
+        return str(tok["access_token"])
+
+    refresh_token = tok.get("refresh_token")
+    if not refresh_token:
+        raise RuntimeError("Gmail refresh_token 缺失，請重新授權連線")
+    cfg = _load_oauth_client(settings)
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        r = await client.post(
+            cfg["token_uri"],
+            data={
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+        r.raise_for_status()
+        refreshed = r.json()
+    tok["access_token"] = refreshed["access_token"]
+    tok["expires_at"] = time.time() + int(refreshed.get("expires_in") or 3600)
+    tok_path.write_text(json.dumps(tok, indent=2), encoding="utf-8")
+    return str(tok["access_token"])
+
+
+def _b64url_decode(data: str) -> bytes:
+    pad = "=" * ((4 - len(data) % 4) % 4)
+    return base64.urlsafe_b64decode(data + pad)
+
+
+def _extract_body_and_attachments(payload: dict[str, Any], message_id: str) -> tuple[str, list[dict[str, Any]]]:
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    attachments: list[dict[str, Any]] = []
+
+    def _walk(part: dict[str, Any]) -> None:
+        mime = str(part.get("mimeType") or "").lower()
+        filename = str(part.get("filename") or "").strip()
+        body = part.get("body") or {}
+        att_id = str(body.get("attachmentId") or "").strip()
+
+        if filename or att_id:
+            attachments.append(
+                {
+                    "message_id": message_id,
+                    "attachment_id": att_id,
+                    "filename": filename or "attachment",
+                    "mime_type": mime,
+                    "size": int(body.get("size") or 0),
+                }
+            )
+            return
+
+        data = body.get("data")
+        if data:
+            try:
+                decoded = _b64url_decode(data).decode("utf-8", errors="replace")
+            except Exception:
+                decoded = ""
+            if mime == "text/plain":
+                plain_parts.append(decoded)
+            elif mime == "text/html":
+                html_parts.append(decoded)
+
+        for sub in part.get("parts") or []:
+            _walk(sub)
+
+    _walk(payload)
+
+    if plain_parts:
+        text = "\n".join(plain_parts).strip()
+    elif html_parts:
+        raw = "\n".join(html_parts)
+        raw = re.sub(r"<style[\s\S]*?</style>|<script[\s\S]*?</script>", "", raw, flags=re.I)
+        raw = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
+        raw = re.sub(r"</p>|</div>|</li>", "\n", raw, flags=re.I)
+        text = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    else:
+        text = ""
+
+    return text, attachments
+
+
+def _header_map(payload: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for h in payload.get("headers") or []:
+        name = str(h.get("name") or "").lower()
+        if name and name not in out:
+            out[name] = str(h.get("value") or "")
+    return out
+
+
+async def sync_gmail_inbox(settings: AppSettings, max_results: int = 25) -> dict[str, Any]:
+    """Pull recent CS emails delivered to configured group mailboxes (e.g. cs@ / hello@) into SQLite."""
+    if not gmail_connected(settings):
+        return {"synced": 0, "status": "not_connected", "detail": "尚未連線 Gmail"}
+
+    token = await _get_gmail_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    if settings.gmail_cs_mailboxes:
+        or_q = " OR ".join(f"to:{addr}" for addr in settings.gmail_cs_mailboxes)
+        query = f"({or_q}) -in:spam -in:trash"
+    else:
+        query = "in:inbox -in:spam -in:trash"
+
+    ingested = 0
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.get(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+            headers=headers,
+            params={"q": query, "maxResults": min(max_results, 60)},
+        )
+        r.raise_for_status()
+        msg_refs = r.json().get("messages") or []
+
+        for ref in msg_refs:
+            mid = ref["id"]
+            mr = await client.get(
+                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}",
+                headers=headers,
+                params={"format": "full"},
+            )
+            if mr.status_code != 200:
+                continue
+            msg = mr.json()
+            label_ids = set(msg.get("labelIds") or [])
+            if "SENT" in label_ids and "INBOX" not in label_ids:
+                continue
+
+            payload = msg.get("payload") or {}
+            hmap = _header_map(payload)
+            from_raw = hmap.get("from", "")
+            to_raw = f"{hmap.get('to', '')} {hmap.get('delivered-to', '')}".lower()
+            subject = hmap.get("subject", "(無主旨)")
+            sender_name, sender_addr = email.utils.parseaddr(from_raw)
+
+            mailbox_tag = ""
+            for addr in settings.gmail_cs_mailboxes:
+                if addr in to_raw:
+                    mailbox_tag = addr.split("@")[0] + "@"
+                    break
+
+            body_text, attachments = _extract_body_and_attachments(payload, mid)
+            if not body_text:
+                body_text = str(msg.get("snippet") or "")
+
+            res = upsert_inbound_message(
+                channel="gmail",
+                external_thread_id=str(msg.get("threadId") or mid),
+                external_message_id=mid,
+                sender_name=sender_name or sender_addr,
+                sender_address=sender_addr,
+                body_text=body_text,
+                subject=subject,
+                mailbox_tag=mailbox_tag,
+                customer_email=sender_addr,
+                attachments=attachments,
+            )
+            if not res.get("duplicate"):
+                ingested += 1
+
+    with get_conn() as conn:
+        log_sync(conn, "gmail_inbox_sync", "ok", ingested, f"Ingested {ingested} new emails")
+
+    return {"synced": ingested, "checked": len(msg_refs), "status": "ok"}
+
+
+async def fetch_gmail_attachment_bytes(
+    settings: AppSettings,
+    external_message_id: str,
+    attachment_id: str,
+) -> bytes:
+    token = await _get_gmail_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = (
+        f"https://gmail.googleapis.com/gmail/v1/users/me/messages/"
+        f"{external_message_id}/attachments/{attachment_id}"
+    )
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.get(url, headers=headers)
+        r.raise_for_status()
+        data = r.json().get("data") or ""
+    return _b64url_decode(data)
+
+
+async def send_gmail_reply(
+    settings: AppSettings,
+    thread: dict[str, Any],
+    reply_body: str,
+    from_alias: str = "",
+) -> dict[str, Any]:
+    """Send a threaded reply via Gmail API to the customer's email address."""
+    to_addr = str(thread.get("customer_email") or "").strip()
+    if not to_addr:
+        raise ValueError("此對話沒有客人電郵地址，無法透過 Gmail 回覆")
+
+    token = await _get_gmail_access_token(settings)
+    subject = str(thread.get("subject") or "查詢回覆").strip()
+    if not subject.lower().startswith("re:"):
+        subject = f"Re: {subject}"
+
+    mime = MIMEText(reply_body, "plain", "utf-8")
+    mime["To"] = to_addr
+    mime["Subject"] = str(Header(subject, "utf-8"))
+    if from_alias.strip():
+        mime["From"] = from_alias.strip()
+
+    raw_b64 = base64.urlsafe_b64encode(mime.as_bytes()).decode("ascii")
+    payload: dict[str, Any] = {"raw": raw_b64}
+    if thread.get("external_thread_id") and not str(thread["external_thread_id"]).startswith("manual_"):
+        payload["threadId"] = str(thread["external_thread_id"])
+
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.post(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json=payload,
+        )
+        r.raise_for_status()
+        sent = r.json()
+    return {"sent": True, "external_message_id": str(sent.get("id") or "")}
+
+
+async def learn_style_from_sent_gmail(settings: AppSettings, max_samples: int = 12) -> dict[str, Any]:
+    """Sample recent sent CS replies from Gmail to teach Gemini the team's authentic HK tone."""
+    if not gmail_connected(settings):
+        return {"learned": 0, "status": "not_connected"}
+
+    token = await _get_gmail_access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    learned = 0
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.get(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+            headers=headers,
+            params={"q": "in:sent -in:draft", "maxResults": min(max_samples, 25)},
+        )
+        r.raise_for_status()
+        refs = r.json().get("messages") or []
+        for ref in refs:
+            mr = await client.get(
+                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{ref['id']}",
+                headers=headers,
+                params={"format": "full"},
+            )
+            if mr.status_code != 200:
+                continue
+            msg = mr.json()
+            payload = msg.get("payload") or {}
+            hmap = _header_map(payload)
+            body, _ = _extract_body_and_attachments(payload, ref["id"])
+            # Strip quoted reply lines starting with '>' or 'On ... wrote:'
+            clean_lines = []
+            for line in body.splitlines():
+                if line.strip().startswith(">") or re.match(r"^On .+ wrote:$", line.strip()):
+                    break
+                clean_lines.append(line)
+            staff_reply = "\n".join(clean_lines).strip()
+            if len(staff_reply) < 20:
+                continue
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", staff_reply))
+            add_style_sample(
+                channel="gmail",
+                customer_snippet=hmap.get("subject", ""),
+                staff_reply=staff_reply[:800],
+                staff_name="CS Team",
+                language="zh" if has_cjk else "en",
+            )
+            learned += 1
+    return {"learned": learned, "status": "ok"}

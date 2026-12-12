@@ -79,7 +79,13 @@ order_summary_tab = "Zapiet Sync"
 production_qty_sheet_id = ""
 shipping_root_folder_id = ""
 prediction_output_folder_id = ""
+cs_quick_reply_sheet_id = ""
 calendar_id = ""
+
+[inbox]
+gmail_cs_mailboxes = ["cs@example.com", "hello@example.com"]
+gmail_oauth_client_file = ""
+gmail_token_file = "local_data/gmail_token.json"
 
 [m18]
 portal_url = ""

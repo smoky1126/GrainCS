@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
 
 from backend.config import get_settings
 from backend.db import get_conn, get_sku_map, log_sync, upsert_order, utc_now_iso
 from backend.services.google_sync import upsert_order_to_appsheet_google_sheet, upsert_order_to_gcal
+from backend.services.meta_service import ingest_meta_webhook_payload, verify_meta_signature
 from backend.services.zapiet_parser import parse_shopify_webhook_order, verify_shopify_hmac
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -88,3 +89,40 @@ async def shopify_order_webhook(
         "appsheet_mirror": sheet_status,
         "gcal_sync": gcal_status,
     }
+
+
+@router.get("/meta")
+def meta_webhook_verify(
+    hub_mode: str = Query(default="", alias="hub.mode"),
+    hub_verify_token: str = Query(default="", alias="hub.verify_token"),
+    hub_challenge: str = Query(default="", alias="hub.challenge"),
+) -> Response:
+    """Meta webhook subscription verification for Instagram DM, Messenger & WhatsApp Cloud API."""
+    settings = get_settings()
+    if not settings.meta_verify_token:
+        raise HTTPException(status_code=503, detail="META_VERIFY_TOKEN not configured")
+    if hub_mode == "subscribe" and hub_verify_token == settings.meta_verify_token:
+        return Response(content=hub_challenge, media_type="text/plain")
+    raise HTTPException(status_code=403, detail="Invalid Meta verify token")
+
+
+@router.post("/meta")
+async def meta_webhook_ingest(
+    request: Request,
+    x_hub_signature_256: str = Header(default=""),
+) -> dict[str, Any]:
+    """Receive HMAC-SHA256 verified inbound messages from IG DM, FB Messenger & WhatsApp Cloud API."""
+    settings = get_settings()
+    raw_body = await request.body()
+    if not settings.meta_app_secret:
+        raise HTTPException(status_code=503, detail="META_APP_SECRET not configured")
+    if not verify_meta_signature(raw_body, x_hub_signature_256, settings.meta_app_secret):
+        raise HTTPException(status_code=401, detail="Invalid Meta webhook HMAC signature")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Malformed JSON payload") from exc
+    res = ingest_meta_webhook_payload(payload)
+    with get_conn() as conn:
+        log_sync(conn, f"webhook:meta:{res['object']}", "ok", res["ingested"], "Meta inbound message")
+    return {"ok": True, **res}

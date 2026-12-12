@@ -67,6 +67,15 @@ class AppSettings:
     m18_portal_url: str = ""
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
+    cs_quick_reply_sheet_id: str = ""
+    gmail_cs_mailboxes: tuple[str, ...] = ()
+    gmail_oauth_client_file: str = ""
+    gmail_token_file: str = ""
+    meta_verify_token: str = ""
+    meta_app_secret: str = ""
+    meta_page_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_access_token: str = ""
 
     def resolve_shop(self, raw_value: str | None) -> ShopConfig:
         text = str(raw_value or "").strip()
@@ -121,6 +130,7 @@ def get_settings() -> AppSettings:
     access = data.get("access") or {}
     orders = data.get("orders") or {}
     google = data.get("google") or {}
+    inbox = data.get("inbox") or {}
 
     shops: dict[str, ShopConfig] = {}
     for code, raw in (data.get("shops") or {}).items():
@@ -204,6 +214,23 @@ def get_settings() -> AppSettings:
             os.environ.get("GEMINI_MODEL", "").strip()
             or str((data.get("ai") or {}).get("gemini_model") or "gemini-4-hydrogen").strip()
         ),
+        cs_quick_reply_sheet_id=str(google.get("cs_quick_reply_sheet_id") or "").strip(),
+        gmail_cs_mailboxes=tuple(
+            str(m).strip().lower() for m in (inbox.get("gmail_cs_mailboxes") or []) if str(m).strip()
+        ),
+        gmail_oauth_client_file=(
+            os.environ.get("GMAIL_OAUTH_CLIENT_FILE", "").strip()
+            or str(inbox.get("gmail_oauth_client_file") or "").strip()
+        ),
+        gmail_token_file=(
+            os.environ.get("GMAIL_TOKEN_FILE", "").strip()
+            or str(inbox.get("gmail_token_file") or "local_data/gmail_token.json").strip()
+        ),
+        meta_verify_token=os.environ.get("META_VERIFY_TOKEN", "").strip(),
+        meta_app_secret=os.environ.get("META_APP_SECRET", "").strip(),
+        meta_page_access_token=os.environ.get("META_PAGE_ACCESS_TOKEN", "").strip(),
+        whatsapp_phone_number_id=os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip(),
+        whatsapp_access_token=os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip(),
     )
 
 

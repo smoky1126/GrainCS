@@ -31,6 +31,9 @@ export interface MeResponse {
     shipping_drive?: boolean
     production_qty_sheet?: boolean
     gemini_ai?: boolean
+    gmail_inbox?: boolean
+    meta_inbox?: boolean
+    whatsapp_inbox?: boolean
   }
 }
 
@@ -410,6 +413,161 @@ export interface ProductionAuditBatch {
     old_value: string
     new_value: string
   }[]
+}
+
+// ---------- Phase 3: Omnichannel AI Unified Inbox & Knowledge Base ----------
+export interface InboxMetaResponse {
+  channels: {
+    gmail_oauth_ready: boolean
+    gmail_connected: boolean
+    gmail_mailboxes: string[]
+    meta_connected: boolean
+    whatsapp_connected: boolean
+  }
+  ai: {
+    gemini_ready: boolean
+    gemini_model: string
+  }
+  counts: {
+    kb_entries: number
+    shopify_products: number
+    style_samples: number
+  }
+  cs_quick_reply_sheet_ready: boolean
+}
+
+export interface InboxThread {
+  id: number
+  channel: 'gmail' | 'whatsapp' | 'instagram' | 'messenger' | string
+  external_thread_id: string
+  mailbox_tag: string
+  subject: string
+  customer_name: string
+  customer_email: string
+  customer_phone: string
+  customer_handle: string
+  status: 'open' | 'pending' | 'resolved'
+  is_payment_proof: boolean
+  matched_order_id: string
+  assigned_to: string
+  unread_count: number
+  last_message_preview: string
+  last_message_at: string
+  last_inbound_at: string
+  within_24h: boolean
+}
+
+export interface InboxAttachment {
+  message_id?: string
+  attachment_id?: string
+  media_id?: string
+  url?: string
+  filename: string
+  mime_type: string
+  size?: number
+}
+
+export interface InboxMessage {
+  id: number
+  thread_id: number
+  external_message_id: string
+  direction: 'in' | 'out'
+  sender_name: string
+  sender_address: string
+  body_text: string
+  attachments: InboxAttachment[]
+  ai_draft_used: boolean
+  sent_by: string
+  created_at: string
+}
+
+export interface InboxMatchedOrder {
+  shopify_order_id: string
+  order_name: string
+  pickup_date: string
+  time_slot: string
+  fulfillment_method: string
+  shop_code: string
+  shop_label: string
+  display_items: string
+  total_units: number
+  birthday_plate: string
+  payment_status: string
+  fulfillment_status: string
+  kitchen_checked: number | boolean
+  customer_name: string
+  customer_phone: string
+  customer_email: string
+  customer_note: string
+  internal_note: string
+  is_large_order: number | boolean
+}
+
+export interface InboxThreadsResponse {
+  threads: InboxThread[]
+  counts: {
+    all: number
+    open: number
+    pending: number
+    resolved: number
+    payment_proof: number
+  }
+}
+
+export interface InboxThreadDetailResponse {
+  thread: InboxThread
+  messages: InboxMessage[]
+  matched_orders: InboxMatchedOrder[]
+}
+
+export interface KbEntry {
+  id: number
+  category: string
+  title: string
+  shortcut: string
+  content_zh: string
+  content_en: string
+  tags: string
+  source: string
+  enabled: number
+  updated_at: string
+}
+
+export interface ShopifyProductRecord {
+  shopify_product_id: string
+  handle: string
+  title: string
+  product_type: string
+  tags: string
+  body_text: string
+  variants: { title: string; sku: string; price: string }[]
+  price_range: string
+  image_url: string
+  status: string
+  updated_at: string
+}
+
+export interface StyleSampleRecord {
+  id: number
+  channel: string
+  customer_snippet: string
+  staff_reply: string
+  staff_name: string
+  language: string
+  created_at: string
+}
+
+export interface AiDraftResponse {
+  draft: string
+  engine: string
+  warning?: string
+  context_used: {
+    kb_count: number
+    product_count: number
+    order_count: number
+    style_count: number
+  }
+  matched_orders?: InboxMatchedOrder[]
 }
 
 export interface SkuRecord {

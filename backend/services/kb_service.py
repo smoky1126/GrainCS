@@ -1,0 +1,433 @@
+"""Phase 3 Knowledge Base, CS Quick Reply Sheet Sync, Style Samples & Live Shopify Product Catalog."""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from typing import Any
+
+from backend.config import AppSettings
+from backend.db import get_conn, log_audit, log_sync, utc_now_iso
+from backend.services.google_sync import (
+    get_spreadsheet_metadata,
+    google_service_account_ready,
+    read_sheet_values,
+)
+from backend.services.shopify_client import ShopifyClient
+
+
+def _strip_html(raw: str) -> str:
+    if not raw:
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
+    text = re.sub(r"</p>|</div>|</li>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+async def sync_shopify_products(settings: AppSettings) -> dict[str, Any]:
+    """Sync active Shopify products (titles, descriptions, variants, prices, images) into local SQLite."""
+    client = ShopifyClient(settings)
+    if not client.is_configured:
+        return {"synced": 0, "status": "not_configured", "detail": "Shopify Admin API 未設定"}
+
+    products = await client.fetch_active_products(limit=250)
+    now = utc_now_iso()
+    count = 0
+    with get_conn() as conn:
+        for prod in products:
+            pid = str(prod.get("id") or "").strip()
+            if not pid:
+                continue
+            variants = []
+            prices: list[float] = []
+            for v in prod.get("variants") or []:
+                price_raw = str(v.get("price") or "").strip()
+                try:
+                    p_num = float(price_raw)
+                    if p_num > 0:
+                        prices.append(p_num)
+                except ValueError:
+                    pass
+                variants.append(
+                    {
+                        "title": str(v.get("title") or ""),
+                        "sku": str(v.get("sku") or "").strip().upper(),
+                        "price": price_raw,
+                    }
+                )
+            if prices:
+                lo, hi = min(prices), max(prices)
+                price_range = f"HK${lo:g}" if abs(lo - hi) < 0.01 else f"HK${lo:g} - HK${hi:g}"
+            else:
+                price_range = ""
+
+            image_url = ""
+            if isinstance(prod.get("image"), dict):
+                image_url = str(prod["image"].get("src") or "")
+            elif prod.get("images"):
+                image_url = str((prod["images"][0] or {}).get("src") or "")
+
+            conn.execute(
+                """
+                INSERT INTO shopify_products (
+                    shopify_product_id, handle, title, product_type, tags, body_text,
+                    variants_json, price_range, image_url, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(shopify_product_id) DO UPDATE SET
+                    handle = excluded.handle,
+                    title = excluded.title,
+                    product_type = excluded.product_type,
+                    tags = excluded.tags,
+                    body_text = excluded.body_text,
+                    variants_json = excluded.variants_json,
+                    price_range = excluded.price_range,
+                    image_url = excluded.image_url,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    pid,
+                    str(prod.get("handle") or ""),
+                    str(prod.get("title") or ""),
+                    str(prod.get("product_type") or ""),
+                    str(prod.get("tags") or ""),
+                    _strip_html(str(prod.get("body_html") or "")),
+                    json.dumps(variants, ensure_ascii=False),
+                    price_range,
+                    image_url,
+                    str(prod.get("status") or "active"),
+                    now,
+                ),
+            )
+            count += 1
+        log_sync(conn, "shopify_products_sync", "ok", count, f"Synced {count} active Shopify products")
+
+    return {"synced": count, "status": "ok"}
+
+
+def list_shopify_products(q: str = "", limit: int = 100) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if q.strip():
+            like = f"%{q.strip()}%"
+            rows = conn.execute(
+                """
+                SELECT * FROM shopify_products
+                WHERE title LIKE ? OR product_type LIKE ? OR tags LIKE ? OR body_text LIKE ? OR variants_json LIKE ?
+                ORDER BY title ASC LIMIT ?
+                """,
+                (like, like, like, like, like, min(limit, 250)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM shopify_products ORDER BY product_type ASC, title ASC LIMIT ?",
+                (min(limit, 250),),
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["variants"] = json.loads(d.pop("variants_json") or "[]")
+        except json.JSONDecodeError:
+            d["variants"] = []
+        out.append(d)
+    return out
+
+
+async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:
+    """Sync CS Quick Reply Google Sheet tabs into kb_entries (source='google_sheet')."""
+    sheet_id = settings.cs_quick_reply_sheet_id
+    if not google_service_account_ready(settings) or not sheet_id:
+        return {"synced": 0, "status": "not_configured", "detail": "尚未設定 CS Quick Reply 試算表 ID"}
+
+    meta = await get_spreadsheet_metadata(settings, sheet_id)
+    now = utc_now_iso()
+    imported_rows: list[dict[str, str]] = []
+
+    for tab in meta["tabs"]:
+        tab_title = tab["title"]
+        values = await read_sheet_values(settings, sheet_id, f"'{tab_title}'!A1:H200")
+        if not values:
+            continue
+
+        # Detect header row if row 1 contains header-like labels
+        first_row = [str(c or "").strip() for c in values[0]]
+        first_joined = " ".join(first_row).lower()
+        has_header = any(
+            kw in first_joined
+            for kw in ("題", "topic", "title", "category", "類別", "分類", "中文", "英文", "reply", "回覆", "內容", "快捷")
+        )
+        start_idx = 1 if has_header else 0
+
+        def _col_idx(keywords: tuple[str, ...]) -> int | None:
+            if not has_header:
+                return None
+            for i, h in enumerate(first_row):
+                low = h.lower()
+                if any(k in low for k in keywords):
+                    return i
+            return None
+
+        idx_cat = _col_idx(("類別", "分類", "category", "type"))
+        idx_title = _col_idx(("標題", "問題", "情境", "項目", "topic", "title", "question", "name"))
+        idx_zh = _col_idx(("中文", "廣東話", "繁體", "reply", "回覆", "內容", "content", "template", "zh"))
+        idx_en = _col_idx(("英文", "english", "en"))
+        idx_sc = _col_idx(("快捷", "shortcut", "code"))
+
+        for row in values[start_idx:]:
+            clean = [str(c or "").strip() for c in row]
+            if not any(clean):
+                continue
+
+            def _get(i: int | None) -> str:
+                return clean[i] if (i is not None and i < len(clean)) else ""
+
+            if has_header and (idx_title is not None or idx_zh is not None):
+                cat = _get(idx_cat) or tab_title
+                title = _get(idx_title)
+                zh = _get(idx_zh)
+                en = _get(idx_en)
+                sc = _get(idx_sc)
+                # Fallback if columns weren't explicitly named
+                if not title and clean:
+                    title = clean[0]
+                if not zh and len(clean) > 1:
+                    zh = clean[1]
+            else:
+                # Headerless 2- or 3-column sheet: [Title, Reply ZH, Reply EN]
+                cat = tab_title
+                title = clean[0] if len(clean) > 0 else ""
+                zh = clean[1] if len(clean) > 1 else ""
+                en = clean[2] if len(clean) > 2 else ""
+                sc = ""
+
+            if not title and not zh and not en:
+                continue
+            if not title:
+                title = (zh or en)[:28]
+
+            imported_rows.append(
+                {
+                    "category": cat[:40],
+                    "title": title[:120],
+                    "shortcut": sc[:30],
+                    "content_zh": zh,
+                    "content_en": en,
+                    "tags": tab_title,
+                }
+            )
+
+    with get_conn() as conn:
+        conn.execute("DELETE FROM kb_entries WHERE source = 'google_sheet'")
+        for r in imported_rows:
+            conn.execute(
+                """
+                INSERT INTO kb_entries (
+                    category, title, shortcut, content_zh, content_en, tags, source, enabled, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'google_sheet', 1, ?)
+                """,
+                (
+                    r["category"],
+                    r["title"],
+                    r["shortcut"],
+                    r["content_zh"],
+                    r["content_en"],
+                    r["tags"],
+                    now,
+                ),
+            )
+        log_sync(conn, "cs_quick_reply_sync", "ok", len(imported_rows), f"Synced {len(imported_rows)} quick replies")
+
+    return {"synced": len(imported_rows), "status": "ok", "sheet_title": meta["title"]}
+
+
+def list_kb_entries(q: str = "", category: str = "", enabled_only: bool = False) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    params: list[Any] = []
+    if enabled_only:
+        clauses.append("enabled = 1")
+    if category.strip():
+        clauses.append("category = ?")
+        params.append(category.strip())
+    if q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append("(title LIKE ? OR content_zh LIKE ? OR content_en LIKE ? OR tags LIKE ? OR shortcut LIKE ?)")
+        params.extend([like, like, like, like, like])
+    where = " AND ".join(clauses)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM kb_entries WHERE {where} ORDER BY source ASC, category ASC, id ASC",
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_kb_entry(
+    *,
+    entry_id: int | None,
+    category: str,
+    title: str,
+    shortcut: str,
+    content_zh: str,
+    content_en: str,
+    tags: str,
+    enabled: bool,
+    actor_email: str,
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("標題不能為空")
+    with get_conn() as conn:
+        if entry_id:
+            conn.execute(
+                """
+                UPDATE kb_entries
+                SET category=?, title=?, shortcut=?, content_zh=?, content_en=?, tags=?, enabled=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    category.strip() or "general",
+                    clean_title,
+                    shortcut.strip(),
+                    content_zh.strip(),
+                    content_en.strip(),
+                    tags.strip(),
+                    1 if enabled else 0,
+                    now,
+                    entry_id,
+                ),
+            )
+            saved_id = entry_id
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO kb_entries (
+                    category, title, shortcut, content_zh, content_en, tags, source, enabled, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?)
+                """,
+                (
+                    category.strip() or "general",
+                    clean_title,
+                    shortcut.strip(),
+                    content_zh.strip(),
+                    content_en.strip(),
+                    tags.strip(),
+                    1 if enabled else 0,
+                    now,
+                ),
+            )
+            saved_id = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM kb_entries WHERE id=?", (saved_id,)).fetchone()
+        log_audit(
+            conn,
+            actor_email=actor_email,
+            action="kb_entry_save",
+            target_type="kb_entry",
+            target_id=str(saved_id),
+            after={"title": clean_title, "category": category},
+        )
+    return dict(row)
+
+
+def delete_kb_entry(entry_id: int, actor_email: str) -> None:
+    with get_conn() as conn:
+        old = conn.execute("SELECT * FROM kb_entries WHERE id=?", (entry_id,)).fetchone()
+        if not old:
+            raise KeyError("找不到此知識庫條目")
+        conn.execute("DELETE FROM kb_entries WHERE id=?", (entry_id,))
+        log_audit(
+            conn,
+            actor_email=actor_email,
+            action="kb_entry_delete",
+            target_type="kb_entry",
+            target_id=str(entry_id),
+            before={"title": old["title"]},
+        )
+
+
+def list_style_samples(limit: int = 20) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM inbox_style_samples WHERE enabled = 1 ORDER BY id DESC LIMIT ?",
+            (min(limit, 50),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_style_sample(
+    *,
+    channel: str,
+    customer_snippet: str,
+    staff_reply: str,
+    staff_name: str,
+    language: str,
+) -> dict[str, Any]:
+    if not staff_reply.strip():
+        raise ValueError("範本回覆內容不能為空")
+    now = utc_now_iso()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO inbox_style_samples (
+                channel, customer_snippet, staff_reply, staff_name, language, enabled, created_at
+            ) VALUES (?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                channel.strip() or "gmail",
+                customer_snippet.strip()[:400],
+                staff_reply.strip()[:1200],
+                staff_name.strip()[:60],
+                language.strip() or "zh",
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM inbox_style_samples WHERE id=?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+def delete_style_sample(sample_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM inbox_style_samples WHERE id=?", (sample_id,))
+
+
+def search_relevant_context(query_text: str, kb_limit: int = 8, prod_limit: int = 6) -> dict[str, Any]:
+    """Rank relevant KB entries and Shopify products for a customer inquiry to keep AI prompts tight & accurate."""
+    raw = query_text.strip().lower()
+    # Extract alphanumeric tokens + 2-char CJK n-grams
+    ascii_tokens = set(re.findall(r"[a-z0-9]{2,}", raw))
+    cjk_chars = "".join(re.findall(r"[\u4e00-\u9fff]+", raw))
+    cjk_grams = {cjk_chars[i : i + 2] for i in range(max(0, len(cjk_chars) - 1))} if len(cjk_chars) >= 2 else set()
+    tokens = ascii_tokens | cjk_grams
+
+    def _score(haystack: str) -> int:
+        if not tokens:
+            return 1
+        low = haystack.lower()
+        return sum(1 for t in tokens if t in low)
+
+    all_kb = list_kb_entries(enabled_only=True)
+    scored_kb = sorted(
+        all_kb,
+        key=lambda e: _score(f"{e['category']} {e['title']} {e['content_zh']} {e['content_en']} {e['tags']}"),
+        reverse=True,
+    )
+    # Always include store/general info plus top matching templates
+    top_kb = scored_kb[:kb_limit]
+
+    all_prods = list_shopify_products(limit=250)
+    scored_prods = [
+        (p, _score(f"{p['title']} {p['product_type']} {p['tags']} {p['body_text']}"))
+        for p in all_prods
+    ]
+    matched_prods = [p for p, sc in sorted(scored_prods, key=lambda x: x[1], reverse=True) if sc > 0][:prod_limit]
+
+    return {
+        "kb_entries": top_kb,
+        "products": matched_prods,
+        "style_samples": list_style_samples(limit=6),
+    }

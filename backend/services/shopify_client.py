@@ -101,6 +101,16 @@ class ShopifyClient:
             resp.raise_for_status()
             return dict(resp.json().get("order") or {})
 
+    async def fetch_active_products(self, limit: int = 250) -> list[dict[str, Any]]:
+        if not self.is_configured:
+            return []
+        headers = await self._headers()
+        params = {"status": "active", "limit": min(limit, 250)}
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.get(f"{self._base_url()}/products.json", headers=headers, params=params)
+            resp.raise_for_status()
+            return list(resp.json().get("products") or [])
+
     def admin_order_url(self, shopify_order_id: str) -> str:
         if not self.domain or not shopify_order_id:
             return ""

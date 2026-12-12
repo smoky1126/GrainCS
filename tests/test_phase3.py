@@ -1,0 +1,227 @@
+"""Phase 3 Automated Test Suite:
+- Shopify Contact Form parser (hello@ emails -> extracts real customer name/email/phone)
+- Payment Proof detector (FPS / PayMe / attachment + order number)
+- Auto-matching customer inquiries to local SQLite Shopify orders
+- 1-click Payment Proof Confirmation (marks order PAID + generates confirmation reply)
+- Meta / WhatsApp webhook HMAC-SHA256 verification & inbound ingestion
+- AI Co-Pilot Scratchpad & Knowledge Base CRUD + RBAC
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.config import clear_settings_cache
+from backend.db import get_conn, init_db, upsert_order
+from backend.main import app
+from backend.services.inbox_service import (
+    detect_payment_proof,
+    parse_shopify_contact_form,
+    upsert_inbound_message,
+)
+
+
+@pytest.fixture()
+def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_file = tmp_path / "test_phase3.db"
+    monkeypatch.setenv("GRAINCS_DB", str(db_file))
+    monkeypatch.delenv("GRAINCS_SERVER", raising=False)
+    monkeypatch.setenv("META_VERIFY_TOKEN", "verify_tok_123")
+    monkeypatch.setenv("META_APP_SECRET", "meta_secret_xyz")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    clear_settings_cache()
+    init_db(db_file)
+    yield db_file
+    clear_settings_cache()
+
+
+def _seed_unpaid_order(order_id: str = "99001", order_name: str = "#16001") -> None:
+    with get_conn() as conn:
+        upsert_order(
+            conn,
+            {
+                "shopify_order_id": order_id,
+                "order_name": order_name,
+                "order_number_int": 16001,
+                "pickup_date": "2026-12-15",
+                "time_slot": "14:00 - 15:00",
+                "fulfillment_method": "pickup",
+                "shop_code": "TKS",
+                "shop_label": "6.TKS自取",
+                "raw_shop": "Taikoo",
+                "sku_csv": "C001",
+                "item_csv": "Pistachio Cake",
+                "qty_csv": "1",
+                "item_count": 1,
+                "total_units": 1,
+                "display_items": "開心果蛋糕 x 1",
+                "birthday_plate": "Happy Birthday Amy",
+                "customer_note": "",
+                "payment_status": "PENDING",
+                "fulfillment_status": "unfulfilled",
+                "customer_name": "Amy Chan",
+                "customer_phone": "+852 9123 4567",
+                "customer_email": "amy.chan@example.com",
+            },
+            [{"sku": "C001", "title_en": "Pistachio Cake", "title_zh": "開心果蛋糕", "quantity": 1}],
+        )
+
+
+def test_shopify_contact_form_parser_and_payment_proof():
+    body = (
+        "You received a new message from your online store's contact form.\n"
+        "Name: Amy Chan\n"
+        "Email: amy.chan@example.com\n"
+        "Phone Number: 9123 4567\n"
+        "Body: Hi, I just sent FPS payment proof for order #16001. Please confirm!"
+    )
+    parsed = parse_shopify_contact_form(
+        "New customer message on Dec 12", body, "mailer@shopify.com"
+    )
+    assert parsed["is_contact_form"] == "1"
+    assert parsed["name"] == "Amy Chan"
+    assert parsed["email"] == "amy.chan@example.com"
+    assert parsed["phone"] == "+852 9123 4567"
+    assert "FPS payment proof" in parsed["clean_body"]
+    assert detect_payment_proof("Re: #16001", parsed["clean_body"], []) is True
+
+
+def test_inbox_thread_order_matching_payment_confirm_and_ai_draft(isolated_db):
+    _seed_unpaid_order()
+    ing = upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_thread_1",
+        external_message_id="gm_msg_1",
+        sender_name="Shopify",
+        sender_address="mailer@shopify.com",
+        subject="New customer message",
+        body_text=(
+            "Name: Amy Chan\n"
+            "Email: amy.chan@example.com\n"
+            "Phone: 91234567\n"
+            "Body: 你好，我已經用轉數快入數 #16001，附上入數紙！"
+        ),
+        attachments=[{"message_id": "gm_msg_1", "attachment_id": "att_1", "filename": "fps.jpg", "mime_type": "image/jpeg"}],
+    )
+    assert ing["is_payment_proof"] is True
+    assert ing["matched_order_id"] == "99001"
+
+    client = TestClient(app)
+
+    # Thread list & detail include matched PENDING order
+    r_list = client.get("/api/inbox/threads?payment_proof_only=true")
+    assert r_list.status_code == 200
+    assert len(r_list.json()["threads"]) == 1
+
+    tid = ing["thread_id"]
+    r_det = client.get(f"/api/inbox/threads/{tid}")
+    assert r_det.status_code == 200
+    det = r_det.json()
+    assert det["thread"]["customer_email"] == "amy.chan@example.com"
+    assert det["matched_orders"][0]["order_name"] == "#16001"
+
+    # 1-click Payment Proof Confirmation marks order PAID & generates confirmation reply
+    r_conf = client.post(
+        f"/api/inbox/threads/{tid}/confirm-payment",
+        json={"shopify_order_id": "99001", "sync_to_sheet": False},
+    )
+    assert r_conf.status_code == 200
+    assert r_conf.json()["order"]["payment_status"] == "PAID"
+    assert "#16001" in r_conf.json()["confirmation_draft"]
+
+    # Scratchpad draft auto-matches by phone
+    r_sp = client.post(
+        "/api/inbox/scratchpad-draft",
+        json={"customer_text": "你好，想問下星期二太古拎蛋糕係咪已經確認？", "customer_phone": "91234567"},
+    )
+    assert r_sp.status_code == 200
+    assert r_sp.json()["matched_orders"][0]["order_name"] == "#16001"
+    assert len(r_sp.json()["draft"]) > 10
+
+
+def test_meta_and_whatsapp_webhooks_hmac_and_ingest(isolated_db):
+    _seed_unpaid_order()
+    client = TestClient(app)
+
+    # 1. GET verification challenge
+    r_ver = client.get(
+        "/webhooks/meta?hub.mode=subscribe&hub.verify_token=verify_tok_123&hub.challenge=CHALLENGE_OK"
+    )
+    assert r_ver.status_code == 200
+    assert r_ver.text == "CHALLENGE_OK"
+
+    r_bad_ver = client.get(
+        "/webhooks/meta?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=NO"
+    )
+    assert r_bad_ver.status_code == 403
+
+    # 2. POST WhatsApp Cloud API inbound message with valid HMAC-SHA256
+    wa_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "contacts": [{"wa_id": "85291234567", "profile": {"name": "Amy WA"}}],
+                            "messages": [
+                                {
+                                    "id": "wamid.12345",
+                                    "from": "85291234567",
+                                    "type": "text",
+                                    "text": {"body": "Hi, checking my order #16001 please"},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        ],
+    }
+    raw = json.dumps(wa_payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(b"meta_secret_xyz", raw, hashlib.sha256).hexdigest()
+
+    r_bad_sig = client.post("/webhooks/meta", content=raw, headers={"X-Hub-Signature-256": "sha256=deadbeef"})
+    assert r_bad_sig.status_code == 401
+
+    r_ok = client.post("/webhooks/meta", content=raw, headers={"X-Hub-Signature-256": sig})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ingested"] == 1
+
+    threads = client.get("/api/inbox/threads?channel=whatsapp").json()["threads"]
+    assert len(threads) == 1
+    assert threads[0]["customer_phone"] == "+852 9123 4567"
+    assert threads[0]["matched_order_id"] == "99001"
+
+
+def test_kb_and_style_samples_crud_and_rbac(isolated_db):
+    client = TestClient(app)
+
+    # Production role blocked from modifying KB
+    r_deny = client.put(
+        "/api/inbox/kb",
+        headers={"X-Dev-Role": "production"},
+        json={"category": "FAQ", "title": "Hours", "content_zh": "08:00-20:00"},
+    )
+    assert r_deny.status_code == 403
+
+    # CS role can create & delete KB entries
+    r_add = client.put(
+        "/api/inbox/kb",
+        headers={"X-Dev-Role": "cs"},
+        json={"category": "分店地址", "title": "太古分店", "content_zh": "太古城中心地下"},
+    )
+    assert r_add.status_code == 200
+    eid = r_add.json()["entry"]["id"]
+
+    r_list = client.get("/api/inbox/kb?q=太古")
+    assert len(r_list.json()["entries"]) == 1
+
+    r_del = client.delete(f"/api/inbox/kb/{eid}", headers={"X-Dev-Role": "cs"})
+    assert r_del.status_code == 200

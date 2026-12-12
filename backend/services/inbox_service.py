@@ -1,0 +1,543 @@
+"""Phase 3 Core Inbox Service:
+- SQLite omnichannel thread & message persistence (Gmail, WhatsApp, IG DM, FB Messenger)
+- Shopify contact form parser (extracts real customer Name/Email/Phone from hello@ form emails)
+- Payment Proof detector (FPS / PayMe / bank slip / screenshot detection)
+- Sub-ms customer-to-Shopify-order auto-matcher (by #order, email, or HK +852 phone)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from backend.db import get_conn, log_audit, utc_now_iso
+from backend.services.zapiet_parser import normalize_hk_phone
+
+PAYMENT_PROOF_KEYWORDS = (
+    "payment proof",
+    "bank slip",
+    "bank transfer",
+    "receipt",
+    "payme",
+    "fps",
+    "轉數快",
+    "入數",
+    "過數",
+    "付款證明",
+    "入數紙",
+    "收據",
+    "銀行轉帳",
+    "銀行轉賬",
+    "已付款",
+    "已轉帳",
+    "已轉賬",
+    "已過數",
+)
+
+
+def parse_shopify_contact_form(subject: str, body: str, sender_email: str) -> dict[str, str]:
+    """Detect & parse Shopify storefront Contact Us emails forwarded to hello@.
+
+    Returns dict with keys: is_contact_form, name, email, phone, clean_body.
+    """
+    subj_low = (subject or "").lower()
+    sender_low = (sender_email or "").lower()
+    is_shopify_sender = "shopify" in sender_low or "new customer message" in subj_low or "顧客的新訊息" in (subject or "")
+
+    # Match common Shopify contact email fields (EN & ZH)
+    m_email = re.search(r"(?:^|\n)\s*(?:Email|電郵|電子郵件)\s*[:：]\s*([^\s<>]+@[^\s<>]+)", body or "", re.I)
+    m_name = re.search(r"(?:^|\n)\s*(?:Name|姓名|名字)\s*[:：]\s*(.+)", body or "", re.I)
+    m_phone = re.search(r"(?:^|\n)\s*(?:Phone(?:\s*Number)?|電話|聯絡電話)\s*[:：]\s*(.+)", body or "", re.I)
+    m_body = re.search(r"(?:^|\n)\s*(?:Body|Message|Comment|內容|訊息|查詢內容)\s*[:：]\s*([\s\S]+)", body or "", re.I)
+
+    if not (is_shopify_sender or (m_email and m_body)):
+        return {
+            "is_contact_form": "",
+            "name": "",
+            "email": "",
+            "phone": "",
+            "clean_body": (body or "").strip(),
+        }
+
+    cust_email = m_email.group(1).strip().lower() if m_email else ""
+    cust_name = m_name.group(1).strip() if m_name else ""
+    cust_phone = normalize_hk_phone(m_phone.group(1).strip()) if m_phone else ""
+    clean_body = m_body.group(1).strip() if m_body else (body or "").strip()
+
+    return {
+        "is_contact_form": "1",
+        "name": cust_name,
+        "email": cust_email,
+        "phone": cust_phone,
+        "clean_body": clean_body,
+    }
+
+
+def detect_payment_proof(subject: str, body: str, attachments: list[dict[str, Any]] | None = None) -> bool:
+    """Detect whether an inbound message is likely a customer payment proof (FPS / PayMe / bank slip)."""
+    haystack = f"{subject or ''} {body or ''}".lower()
+    atts = attachments or []
+    has_visual_att = any(
+        str(a.get("mime_type") or "").startswith("image/")
+        or str(a.get("mime_type") or "") == "application/pdf"
+        or str(a.get("filename") or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".heic", ".pdf"))
+        for a in atts
+    )
+
+    if any(kw in haystack for kw in PAYMENT_PROOF_KEYWORDS):
+        return True
+    if has_visual_att and re.search(r"#\d{4,6}\b|order\s*#?\d{4,6}|訂單", haystack, re.I):
+        return True
+    return False
+
+
+def _extract_order_numbers(text: str) -> list[str]:
+    found = re.findall(r"#(\d{4,6})\b", text or "")
+    if not found:
+        found = re.findall(r"(?:order|訂單)\s*#?\s*(\d{4,6})\b", text or "", re.I)
+    return list(dict.fromkeys(found))
+
+
+def find_matching_orders(
+    *,
+    customer_email: str = "",
+    customer_phone: str = "",
+    text: str = "",
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Fast local SQLite lookup matching a customer's inquiry to their live Shopify orders."""
+    order_nums = _extract_order_numbers(text)
+    clean_email = (customer_email or "").strip().lower()
+    digits = re.sub(r"\D", "", customer_phone or "")
+    phone_tail = digits[-8:] if len(digits) >= 8 else ""
+
+    matched_ids: list[str] = []
+    with get_conn() as conn:
+        if order_nums:
+            for num in order_nums[:4]:
+                rows = conn.execute(
+                    "SELECT shopify_order_id FROM orders WHERE order_name = ? OR order_number_int = ? LIMIT 3",
+                    (f"#{num}", int(num)),
+                ).fetchall()
+                for r in rows:
+                    if r["shopify_order_id"] not in matched_ids:
+                        matched_ids.append(r["shopify_order_id"])
+
+        if clean_email:
+            rows = conn.execute(
+                "SELECT shopify_order_id FROM orders WHERE LOWER(customer_email) = ? ORDER BY order_number_int DESC LIMIT ?",
+                (clean_email, limit),
+            ).fetchall()
+            for r in rows:
+                if r["shopify_order_id"] not in matched_ids:
+                    matched_ids.append(r["shopify_order_id"])
+
+        if phone_tail:
+            rows = conn.execute(
+                """
+                SELECT shopify_order_id FROM orders
+                WHERE REPLACE(REPLACE(customer_phone, ' ', ''), '-', '') LIKE ?
+                ORDER BY order_number_int DESC LIMIT ?
+                """,
+                (f"%{phone_tail}", limit),
+            ).fetchall()
+            for r in rows:
+                if r["shopify_order_id"] not in matched_ids:
+                    matched_ids.append(r["shopify_order_id"])
+
+        if not matched_ids:
+            return []
+
+        placeholders = ",".join("?" for _ in matched_ids[:limit])
+        rows = conn.execute(
+            f"""
+            SELECT shopify_order_id, order_name, pickup_date, time_slot, fulfillment_method,
+                   shop_code, shop_label, display_items, total_units, birthday_plate,
+                   payment_status, fulfillment_status, kitchen_checked, customer_name,
+                   customer_phone, customer_email, customer_note, internal_note, is_large_order
+            FROM orders
+            WHERE shopify_order_id IN ({placeholders})
+            ORDER BY CASE WHEN UPPER(payment_status) = 'PENDING' THEN 0 ELSE 1 END,
+                     order_number_int DESC
+            """,
+            matched_ids[:limit],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def upsert_inbound_message(
+    *,
+    channel: str,
+    external_thread_id: str,
+    external_message_id: str,
+    sender_name: str,
+    sender_address: str,
+    body_text: str,
+    subject: str = "",
+    mailbox_tag: str = "",
+    customer_email: str = "",
+    customer_phone: str = "",
+    customer_handle: str = "",
+    attachments: list[dict[str, Any]] | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Idempotently ingest an inbound message into inbox_threads + inbox_messages."""
+    now = created_at or utc_now_iso()
+    atts = attachments or []
+
+    # Parse Shopify contact form automatically for Gmail
+    final_name = (sender_name or "").strip()
+    final_email = (customer_email or "").strip().lower()
+    final_phone = normalize_hk_phone(customer_phone) if customer_phone else ""
+    final_body = (body_text or "").strip()
+
+    if channel == "gmail":
+        parsed_form = parse_shopify_contact_form(subject, final_body, sender_address)
+        if parsed_form["is_contact_form"]:
+            if parsed_form["name"]:
+                final_name = parsed_form["name"]
+            if parsed_form["email"]:
+                final_email = parsed_form["email"]
+            if parsed_form["phone"]:
+                final_phone = parsed_form["phone"]
+            final_body = parsed_form["clean_body"]
+            if not mailbox_tag:
+                mailbox_tag = "hello@ (Shopify查詢)"
+        elif not final_email and "@" in (sender_address or ""):
+            final_email = sender_address.strip().lower()
+
+    # Extract HK phone from message body if not set
+    if not final_phone:
+        m_hk = re.search(r"(?:\+?852[\s-]?)?([5689]\d{3}[\s-]?\d{4})\b", final_body)
+        if m_hk:
+            final_phone = normalize_hk_phone(m_hk.group(1))
+
+    is_proof = detect_payment_proof(subject, final_body, atts)
+    matched = find_matching_orders(
+        customer_email=final_email,
+        customer_phone=final_phone,
+        text=f"{subject} {final_body}",
+        limit=3,
+    )
+    matched_order_id = matched[0]["shopify_order_id"] if matched else ""
+    preview = re.sub(r"\s+", " ", final_body)[:140]
+
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT * FROM inbox_threads WHERE channel = ? AND external_thread_id = ?",
+            (channel, external_thread_id),
+        ).fetchone()
+
+        if existing:
+            thread_id = int(existing["id"])
+            # Deduplicate exact external_message_id
+            if external_message_id:
+                dup = conn.execute(
+                    "SELECT id FROM inbox_messages WHERE thread_id = ? AND external_message_id = ?",
+                    (thread_id, external_message_id),
+                ).fetchone()
+                if dup:
+                    return {"thread_id": thread_id, "message_id": int(dup["id"]), "duplicate": True}
+
+            conn.execute(
+                """
+                UPDATE inbox_threads SET
+                    subject = CASE WHEN ? != '' THEN ? ELSE subject END,
+                    mailbox_tag = CASE WHEN ? != '' THEN ? ELSE mailbox_tag END,
+                    customer_name = CASE WHEN ? != '' THEN ? ELSE customer_name END,
+                    customer_email = CASE WHEN ? != '' THEN ? ELSE customer_email END,
+                    customer_phone = CASE WHEN ? != '' THEN ? ELSE customer_phone END,
+                    customer_handle = CASE WHEN ? != '' THEN ? ELSE customer_handle END,
+                    status = CASE WHEN status = 'resolved' THEN 'open' ELSE status END,
+                    is_payment_proof = CASE WHEN ? = 1 THEN 1 ELSE is_payment_proof END,
+                    matched_order_id = CASE WHEN ? != '' THEN ? ELSE matched_order_id END,
+                    unread_count = unread_count + 1,
+                    last_message_preview = ?,
+                    last_message_at = ?,
+                    last_inbound_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    subject,
+                    subject,
+                    mailbox_tag,
+                    mailbox_tag,
+                    final_name,
+                    final_name,
+                    final_email,
+                    final_email,
+                    final_phone,
+                    final_phone,
+                    customer_handle,
+                    customer_handle,
+                    1 if is_proof else 0,
+                    matched_order_id,
+                    matched_order_id,
+                    preview,
+                    now,
+                    now,
+                    utc_now_iso(),
+                    thread_id,
+                ),
+            )
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO inbox_threads (
+                    channel, external_thread_id, mailbox_tag, subject,
+                    customer_name, customer_email, customer_phone, customer_handle,
+                    status, is_payment_proof, matched_order_id, unread_count,
+                    last_message_preview, last_message_at, last_inbound_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    channel,
+                    external_thread_id,
+                    mailbox_tag,
+                    subject,
+                    final_name or final_email or final_phone or customer_handle or "客人",
+                    final_email,
+                    final_phone,
+                    customer_handle,
+                    1 if is_proof else 0,
+                    matched_order_id,
+                    preview,
+                    now,
+                    now,
+                    now,
+                    utc_now_iso(),
+                ),
+            )
+            thread_id = int(cur.lastrowid)
+
+        msg_cur = conn.execute(
+            """
+            INSERT INTO inbox_messages (
+                thread_id, external_message_id, direction, sender_name, sender_address,
+                body_text, attachments_json, ai_draft_used, sent_by, created_at
+            ) VALUES (?, ?, 'in', ?, ?, ?, ?, 0, '', ?)
+            """,
+            (
+                thread_id,
+                external_message_id,
+                final_name or sender_name,
+                final_email or sender_address,
+                final_body,
+                json.dumps(atts, ensure_ascii=False),
+                now,
+            ),
+        )
+        message_id = int(msg_cur.lastrowid)
+
+    return {
+        "thread_id": thread_id,
+        "message_id": message_id,
+        "duplicate": False,
+        "is_payment_proof": is_proof,
+        "matched_order_id": matched_order_id,
+    }
+
+
+def record_outbound_message(
+    *,
+    thread_id: int,
+    body_text: str,
+    actor_email: str,
+    actor_name: str,
+    external_message_id: str = "",
+    ai_draft_used: bool = False,
+    resolve_thread: bool = False,
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    preview = re.sub(r"\s+", " ", body_text.strip())[:140]
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO inbox_messages (
+                thread_id, external_message_id, direction, sender_name, sender_address,
+                body_text, attachments_json, ai_draft_used, sent_by, created_at
+            ) VALUES (?, ?, 'out', ?, ?, ?, '[]', ?, ?, ?)
+            """,
+            (
+                thread_id,
+                external_message_id,
+                actor_name,
+                actor_email,
+                body_text.strip(),
+                1 if ai_draft_used else 0,
+                actor_email,
+                now,
+            ),
+        )
+        next_status = "resolved" if resolve_thread else "pending"
+        conn.execute(
+            """
+            UPDATE inbox_threads
+            SET status = ?, unread_count = 0, last_message_preview = ?, last_message_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (next_status, f"你：{preview}", now, now, thread_id),
+        )
+        log_audit(
+            conn,
+            actor_email=actor_email,
+            action="inbox_reply_sent",
+            target_type="inbox_thread",
+            target_id=str(thread_id),
+            after={"ai_draft_used": ai_draft_used, "status": next_status},
+        )
+        row = conn.execute("SELECT * FROM inbox_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+def _within_24h_window(last_inbound_at: str) -> bool:
+    if not last_inbound_at:
+        return True
+    try:
+        dt = datetime.fromisoformat(last_inbound_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt) <= timedelta(hours=24)
+    except ValueError:
+        return True
+
+
+def list_threads(
+    *,
+    channel: str = "",
+    status: str = "",
+    payment_proof_only: bool = False,
+    q: str = "",
+    limit: int = 80,
+) -> dict[str, Any]:
+    clauses = ["1=1"]
+    params: list[Any] = []
+    if channel.strip() and channel != "all":
+        clauses.append("channel = ?")
+        params.append(channel.strip().lower())
+    if status.strip() and status != "all":
+        clauses.append("status = ?")
+        params.append(status.strip().lower())
+    if payment_proof_only:
+        clauses.append("is_payment_proof = 1")
+    if q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append(
+            "(customer_name LIKE ? OR customer_email LIKE ? OR customer_phone LIKE ? OR subject LIKE ? OR last_message_preview LIKE ?)"
+        )
+        params.extend([like, like, like, like, like])
+
+    where = " AND ".join(clauses)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM inbox_threads WHERE {where} ORDER BY last_message_at DESC LIMIT ?",
+            params + [min(limit, 200)],
+        ).fetchall()
+        counts_rows = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS all_count,
+                SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open_count,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved_count,
+                SUM(CASE WHEN is_payment_proof = 1 AND status != 'resolved' THEN 1 ELSE 0 END) AS proof_count
+            FROM inbox_threads
+            """
+        ).fetchone()
+
+    threads = []
+    for r in rows:
+        d = dict(r)
+        d["is_payment_proof"] = bool(d["is_payment_proof"])
+        d["within_24h"] = _within_24h_window(d.get("last_inbound_at") or "")
+        threads.append(d)
+
+    return {
+        "threads": threads,
+        "counts": {
+            "all": int(counts_rows["all_count"] or 0),
+            "open": int(counts_rows["open_count"] or 0),
+            "pending": int(counts_rows["pending_count"] or 0),
+            "resolved": int(counts_rows["resolved_count"] or 0),
+            "payment_proof": int(counts_rows["proof_count"] or 0),
+        },
+    }
+
+
+def get_thread_detail(thread_id: int, mark_read: bool = True) -> dict[str, Any]:
+    with get_conn() as conn:
+        thread_row = conn.execute("SELECT * FROM inbox_threads WHERE id = ?", (thread_id,)).fetchone()
+        if not thread_row:
+            raise KeyError("找不到此對話")
+        if mark_read and int(thread_row["unread_count"] or 0) > 0:
+            conn.execute("UPDATE inbox_threads SET unread_count = 0 WHERE id = ?", (thread_id,))
+        msg_rows = conn.execute(
+            "SELECT * FROM inbox_messages WHERE thread_id = ? ORDER BY id ASC",
+            (thread_id,),
+        ).fetchall()
+
+    thread = dict(thread_row)
+    thread["is_payment_proof"] = bool(thread["is_payment_proof"])
+    thread["within_24h"] = _within_24h_window(thread.get("last_inbound_at") or "")
+    if mark_read:
+        thread["unread_count"] = 0
+
+    messages = []
+    combined_text_parts = [thread.get("subject") or ""]
+    for m in msg_rows:
+        md = dict(m)
+        try:
+            md["attachments"] = json.loads(md.pop("attachments_json") or "[]")
+        except json.JSONDecodeError:
+            md["attachments"] = []
+        md["ai_draft_used"] = bool(md["ai_draft_used"])
+        messages.append(md)
+        combined_text_parts.append(md["body_text"])
+
+    matched_orders = find_matching_orders(
+        customer_email=thread.get("customer_email") or "",
+        customer_phone=thread.get("customer_phone") or "",
+        text=" ".join(combined_text_parts),
+        limit=8,
+    )
+
+    return {
+        "thread": thread,
+        "messages": messages,
+        "matched_orders": matched_orders,
+    }
+
+
+def update_thread_meta(
+    *,
+    thread_id: int,
+    status: str | None = None,
+    is_payment_proof: bool | None = None,
+    assigned_to: str | None = None,
+    actor_email: str = "",
+) -> dict[str, Any]:
+    sets: list[str] = ["updated_at = ?"]
+    params: list[Any] = [utc_now_iso()]
+    if status is not None:
+        if status not in {"open", "pending", "resolved"}:
+            raise ValueError("狀態必須為 open / pending / resolved")
+        sets.append("status = ?")
+        params.append(status)
+    if is_payment_proof is not None:
+        sets.append("is_payment_proof = ?")
+        params.append(1 if is_payment_proof else 0)
+    if assigned_to is not None:
+        sets.append("assigned_to = ?")
+        params.append(assigned_to.strip())
+    params.append(thread_id)
+    with get_conn() as conn:
+        cur = conn.execute(f"UPDATE inbox_threads SET {', '.join(sets)} WHERE id = ?", params)
+        if cur.rowcount == 0:
+            raise KeyError("找不到此對話")
+        row = conn.execute("SELECT * FROM inbox_threads WHERE id = ?", (thread_id,)).fetchone()
+    d = dict(row)
+    d["is_payment_proof"] = bool(d["is_payment_proof"])
+    return d

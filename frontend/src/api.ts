@@ -1,9 +1,14 @@
 import type {
+  AiDraftResponse,
   AuditLogRecord,
   DashboardSummary,
   ForecastMetaResponse,
   ForecastRule,
   ForecastRunResponse,
+  InboxMetaResponse,
+  InboxThreadDetailResponse,
+  InboxThreadsResponse,
+  KbEntry,
   M18MatrixResponse,
   MeResponse,
   OrderDetailResponse,
@@ -14,7 +19,9 @@ import type {
   ProductionCellEditDiff,
   ProductionParseResponse,
   ProductionSheetResponse,
+  ShopifyProductRecord,
   SkuRecord,
+  StyleSampleRecord,
   UserRole,
 } from './types'
 
@@ -258,6 +265,159 @@ export const api = {
 
   listProductionAudit: () =>
     apiFetch<{ batches: ProductionAuditBatch[] }>('/api/production-qty/audit'),
+
+  // ---------- Phase 3: Omnichannel AI Unified Inbox ----------
+  getInboxMeta: () => apiFetch<InboxMetaResponse>('/api/inbox/meta'),
+
+  listInboxThreads: (params: {
+    channel?: string
+    status?: string
+    paymentProofOnly?: boolean
+    q?: string
+  }) => {
+    const sp = new URLSearchParams()
+    if (params.channel) sp.set('channel', params.channel)
+    if (params.status) sp.set('status', params.status)
+    if (params.paymentProofOnly) sp.set('payment_proof_only', 'true')
+    if (params.q) sp.set('q', params.q)
+    return apiFetch<InboxThreadsResponse>(`/api/inbox/threads?${sp.toString()}`)
+  },
+
+  getInboxThread: (threadId: number) =>
+    apiFetch<InboxThreadDetailResponse>(`/api/inbox/threads/${threadId}`),
+
+  patchInboxThread: (
+    threadId: number,
+    payload: { status?: string; is_payment_proof?: boolean; assigned_to?: string },
+  ) =>
+    apiFetch<{ thread: unknown }>(`/api/inbox/threads/${threadId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  replyInboxThread: (
+    threadId: number,
+    payload: {
+      body_text: string
+      from_alias?: string
+      ai_draft_used?: boolean
+      resolve_thread?: boolean
+      record_only?: boolean
+    },
+  ) =>
+    apiFetch<{ message: unknown; delivered_via: string }>(`/api/inbox/threads/${threadId}/reply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  generateThreadAiDraft: (threadId: number, payload: { tone: string; extra_note?: string }) =>
+    apiFetch<AiDraftResponse>(`/api/inbox/threads/${threadId}/ai-draft`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  generateScratchpadDraft: (payload: {
+    customer_text: string
+    channel?: string
+    tone?: string
+    customer_name?: string
+    customer_phone?: string
+    customer_email?: string
+    extra_note?: string
+  }) =>
+    apiFetch<AiDraftResponse>('/api/inbox/scratchpad-draft', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  confirmPaymentProof: (threadId: number, shopifyOrderId: string) =>
+    apiFetch<{
+      order: OrderRecord
+      sheet_sync?: { synced: boolean; status: string; detail?: string } | null
+      confirmation_draft: string
+    }>(`/api/inbox/threads/${threadId}/confirm-payment`, {
+      method: 'POST',
+      body: JSON.stringify({ shopify_order_id: shopifyOrderId, sync_to_sheet: true }),
+    }),
+
+  analyzePaymentProofAttachment: (messageId: string, attachmentId: string, mimeType: string) =>
+    apiFetch<{ analyzed: boolean; detail?: string; result?: Record<string, unknown> }>(
+      `/api/inbox/attachments/${encodeURIComponent(messageId)}/${encodeURIComponent(
+        attachmentId,
+      )}/analyze?mime_type=${encodeURIComponent(mimeType)}`,
+      { method: 'POST' },
+    ),
+
+  syncGmailInbox: () => apiFetch<{ synced: number; status: string }>('/api/inbox/gmail/sync', { method: 'POST' }),
+
+  learnGmailStyle: () =>
+    apiFetch<{ learned: number; status: string }>('/api/inbox/gmail/learn-style', { method: 'POST' }),
+
+  getGmailAuthUrl: () => apiFetch<{ auth_url: string }>('/api/inbox/gmail/auth-url'),
+
+  createManualThread: (payload: {
+    channel: string
+    customer_name: string
+    customer_email?: string
+    customer_phone?: string
+    subject?: string
+    body_text: string
+  }) =>
+    apiFetch<{ thread_id: number }>('/api/inbox/threads/manual', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listKbEntries: (q = '') =>
+    apiFetch<{ entries: KbEntry[] }>(`/api/inbox/kb${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+
+  saveKbEntry: (payload: {
+    id?: number | null
+    category: string
+    title: string
+    shortcut?: string
+    content_zh: string
+    content_en?: string
+    tags?: string
+    enabled?: boolean
+  }) =>
+    apiFetch<{ entry: KbEntry }>('/api/inbox/kb', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteKbEntry: (id: number) =>
+    apiFetch<{ deleted: number }>(`/api/inbox/kb/${id}`, { method: 'DELETE' }),
+
+  syncKbSheet: () =>
+    apiFetch<{ synced: number; status: string; sheet_title?: string }>('/api/inbox/kb/sync-sheet', {
+      method: 'POST',
+    }),
+
+  listShopifyProducts: (q = '') =>
+    apiFetch<{ products: ShopifyProductRecord[] }>(
+      `/api/inbox/products${q ? `?q=${encodeURIComponent(q)}` : ''}`,
+    ),
+
+  syncShopifyProducts: () =>
+    apiFetch<{ synced: number; status: string }>('/api/inbox/products/sync', { method: 'POST' }),
+
+  listStyleSamples: () => apiFetch<{ samples: StyleSampleRecord[] }>('/api/inbox/style-samples'),
+
+  addStyleSample: (payload: {
+    channel?: string
+    customer_snippet?: string
+    staff_reply: string
+    staff_name?: string
+    language?: string
+  }) =>
+    apiFetch<{ sample: StyleSampleRecord }>('/api/inbox/style-samples', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteStyleSample: (id: number) =>
+    apiFetch<{ deleted: number }>(`/api/inbox/style-samples/${id}`, { method: 'DELETE' }),
 }
 
 export function shopBadgeClasses(color: string): string {
