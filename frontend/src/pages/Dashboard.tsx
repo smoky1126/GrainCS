@@ -31,6 +31,14 @@ function formatWeekdayZh(isoDate: string): string {
   return `星期${WEEKDAYS_ZH[d.getDay()]}`
 }
 
+function getTimeGreetingZh(): string {
+  const hr = new Date().getHours()
+  if (hr >= 5 && hr < 12) return '早安'
+  if (hr >= 12 && hr < 18) return '午安'
+  if (hr >= 18 && hr < 23) return '晚上好'
+  return '夜深了'
+}
+
 export function Dashboard({ me, refDate, onRefDateChange, onSelectOrder }: DashboardProps) {
   const { data, isLoading, refetch, isFetching } = useQuery({
     queryKey: ['dashboard', refDate],
@@ -67,7 +75,7 @@ export function Dashboard({ me, refDate, onRefDateChange, onSelectOrder }: Dashb
               <span>{formatWeekdayZh(data?.reference_date || '')}</span>
             </div>
             <h1 className="mt-2.5 text-2xl sm:text-3xl font-bold tracking-tight text-stone-900">
-              早安，{me.user.name}
+              {getTimeGreetingZh()}，{me.user.name}
             </h1>
             <p className="mt-1 text-sm text-stone-600">
               今日共有{' '}
