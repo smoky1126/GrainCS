@@ -14,6 +14,7 @@ from backend.services.gemini_client import gemini_is_configured
 from backend.services.gmail_service import gmail_connected
 from backend.services.google_sync import google_service_account_ready
 from backend.services.shopify_client import ShopifyClient
+from backend.services.ycloud_service import ycloud_is_configured
 
 router = APIRouter(prefix="/api", tags=["settings"])
 
@@ -56,7 +57,10 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
             "gemini_ai": gemini_is_configured(settings),
             "gmail_inbox": gmail_connected(settings),
             "meta_inbox": bool(settings.meta_page_access_token),
-            "whatsapp_inbox": bool(settings.whatsapp_phone_number_id and settings.whatsapp_access_token),
+            "whatsapp_inbox": bool(
+                ycloud_is_configured(settings)
+                or (settings.whatsapp_phone_number_id and settings.whatsapp_access_token)
+            ),
         },
     }
 

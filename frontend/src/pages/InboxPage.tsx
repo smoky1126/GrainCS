@@ -56,6 +56,7 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
   const [aiExtraNote, setAiExtraNote] = useState('')
   const [aiUsed, setAiUsed] = useState(false)
   const [resolveAfterSend, setResolveAfterSend] = useState(false)
+  const [saveAsStyle, setSaveAsStyle] = useState(false)
   const [aiBanner, setAiBanner] = useState('')
   const [toast, setToast] = useState<string>('')
 
@@ -170,17 +171,21 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
         body_text: replyText,
         ai_draft_used: aiUsed,
         resolve_thread: resolveAfterSend,
+        save_as_style_sample: saveAsStyle,
       }),
     onSuccess: (res) => {
       setReplyText('')
       setAiUsed(false)
+      setSaveAsStyle(false)
       setAiBanner('')
       qc.invalidateQueries({ queryKey: ['inbox-thread', activeThreadId] })
       qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      qc.invalidateQueries({ queryKey: ['inbox-styles'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
       notify(
         res.delivered_via === 'local_record'
           ? '已儲存回覆紀錄（尚未連接此渠道發送 API，可先複製貼上發送）'
-          : `已成功透過 ${res.delivered_via.toUpperCase()} 傳送回覆！`,
+          : `已成功透過 ${res.delivered_via.replace('_ycloud', '').toUpperCase()} 傳送回覆！`,
       )
     },
   })
@@ -381,6 +386,15 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
             </span>
             <span
               className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                meta?.channels.whatsapp_connected
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-stone-50 border-stone-200 text-stone-500'
+              }`}
+            >
+              WhatsApp {meta?.channels.whatsapp_connected ? '已連線' : '待連線'}
+            </span>
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
                 meta?.channels.gmail_connected
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
                   : 'bg-stone-50 border-stone-200 text-stone-500'
@@ -506,7 +520,7 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
             </div>
 
             <div className="flex flex-wrap items-center gap-1">
-              {['all', 'gmail', 'whatsapp', 'instagram', 'messenger'].map((ch) => (
+              {['all', 'whatsapp', 'gmail', 'instagram', 'messenger'].map((ch) => (
                 <button
                   key={ch}
                   type="button"
@@ -831,15 +845,26 @@ export function InboxPage({ onSelectOrder }: InboxPageProps) {
                 />
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="inline-flex items-center gap-1.5 text-xs text-stone-600 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={resolveAfterSend}
-                      onChange={(e) => setResolveAfterSend(e.target.checked)}
-                      className="accent-amber-700"
-                    />
-                    回覆後標記已解決
-                  </label>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-stone-600 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={resolveAfterSend}
+                        onChange={(e) => setResolveAfterSend(e.target.checked)}
+                        className="accent-amber-700"
+                      />
+                      回覆後標記已解決
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-xs text-amber-800 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={saveAsStyle}
+                        onChange={(e) => setSaveAsStyle(e.target.checked)}
+                        className="accent-amber-700"
+                      />
+                      ✨ 存為公司 AI 語氣範本
+                    </label>
+                  </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"

@@ -11,6 +11,7 @@ from backend.config import get_settings
 from backend.db import get_conn, get_sku_map, log_sync, upsert_order, utc_now_iso
 from backend.services.google_sync import upsert_order_to_appsheet_google_sheet, upsert_order_to_gcal
 from backend.services.meta_service import ingest_meta_webhook_payload, verify_meta_signature
+from backend.services.ycloud_service import ingest_ycloud_webhook_payload, verify_ycloud_signature
 from backend.services.zapiet_parser import parse_shopify_webhook_order, verify_shopify_hmac
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -125,4 +126,35 @@ async def meta_webhook_ingest(
     res = ingest_meta_webhook_payload(payload)
     with get_conn() as conn:
         log_sync(conn, f"webhook:meta:{res['object']}", "ok", res["ingested"], "Meta inbound message")
+    return {"ok": True, **res}
+
+
+@router.post("/ycloud")
+async def ycloud_whatsapp_webhook(
+    request: Request,
+    ycloud_signature: str = Header(default="", alias="YCloud-Signature"),
+) -> dict[str, Any]:
+    """Receive HMAC-SHA256 verified YCloud v2 WhatsApp Business App Coexistence webhooks
+    (inbound customer messages, phone app smb.message.echoes, and 6-month smb.history backfill).
+    """
+    settings = get_settings()
+    raw_body = await request.body()
+    if not settings.ycloud_webhook_secret:
+        raise HTTPException(status_code=503, detail="YCLOUD_WEBHOOK_SECRET not configured")
+    if not verify_ycloud_signature(raw_body, ycloud_signature, settings.ycloud_webhook_secret):
+        raise HTTPException(status_code=401, detail="Invalid YCloud-Signature HMAC signature")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Malformed JSON payload") from exc
+
+    res = ingest_ycloud_webhook_payload(payload, settings)
+    with get_conn() as conn:
+        log_sync(
+            conn,
+            f"webhook:ycloud:{res['event_type']}",
+            "ok",
+            res["ingested"] + res["echoes"],
+            f"in={res['ingested']} echo={res['echoes']} learned={res['history_learned']}",
+        )
     return {"ok": True, **res}

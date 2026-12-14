@@ -302,6 +302,7 @@ export const api = {
       from_alias?: string
       ai_draft_used?: boolean
       resolve_thread?: boolean
+      save_as_style_sample?: boolean
       record_only?: boolean
     },
   ) =>

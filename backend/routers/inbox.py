@@ -46,6 +46,7 @@ from backend.services.kb_service import (
     sync_shopify_products,
 )
 from backend.services.meta_service import send_meta_reply
+from backend.services.ycloud_service import send_ycloud_whatsapp_reply, ycloud_is_configured
 
 router = APIRouter(prefix="/api/inbox", tags=["inbox"])
 
@@ -63,7 +64,15 @@ def get_inbox_meta(_user: AuthenticatedUser = Depends(get_current_user)) -> dict
             "gmail_connected": gmail_connected(settings),
             "gmail_mailboxes": list(settings.gmail_cs_mailboxes),
             "meta_connected": bool(settings.meta_page_access_token),
-            "whatsapp_connected": bool(settings.whatsapp_phone_number_id and settings.whatsapp_access_token),
+            "whatsapp_connected": bool(
+                ycloud_is_configured(settings)
+                or (settings.whatsapp_phone_number_id and settings.whatsapp_access_token)
+            ),
+            "whatsapp_provider": (
+                "ycloud"
+                if ycloud_is_configured(settings)
+                else ("meta" if (settings.whatsapp_phone_number_id and settings.whatsapp_access_token) else "")
+            ),
         },
         "ai": {
             "gemini_ready": gemini_is_configured(settings),
@@ -137,6 +146,7 @@ class ReplyPayload(BaseModel):
     from_alias: str = ""
     ai_draft_used: bool = False
     resolve_thread: bool = False
+    save_as_style_sample: bool = False
     record_only: bool = False
 
 
@@ -164,6 +174,10 @@ async def reply_thread_endpoint(
             sent = await send_gmail_reply(settings, thread, body.body_text, from_alias=body.from_alias)
             ext_msg_id = sent.get("external_message_id", "")
             delivered_via = "gmail"
+        elif channel == "whatsapp" and ycloud_is_configured(settings):
+            sent = await send_ycloud_whatsapp_reply(settings, thread, body.body_text)
+            ext_msg_id = sent.get("external_message_id", "")
+            delivered_via = "whatsapp_ycloud"
         elif channel in {"whatsapp", "instagram", "messenger"}:
             has_creds = (
                 (channel == "whatsapp" and settings.whatsapp_phone_number_id and settings.whatsapp_access_token)
@@ -183,6 +197,21 @@ async def reply_thread_endpoint(
         ai_draft_used=body.ai_draft_used,
         resolve_thread=body.resolve_thread,
     )
+
+    # Continuous shared-brain AI learning when CS approves saving this reply as a gold sample
+    if body.save_as_style_sample and len(body.body_text.strip()) >= 15:
+        import re
+
+        last_in = next((m["body_text"] for m in reversed(detail["messages"]) if m["direction"] == "in"), "")
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", body.body_text))
+        add_style_sample(
+            channel=channel,
+            customer_snippet=(thread.get("subject") or last_in)[:200],
+            staff_reply=body.body_text.strip()[:800],
+            staff_name=user.name,
+            language="zh" if has_cjk else "en",
+        )
+
     return {"message": msg, "delivered_via": delivered_via}
 
 

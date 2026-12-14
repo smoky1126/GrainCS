@@ -423,6 +423,7 @@ export interface InboxMetaResponse {
     gmail_mailboxes: string[]
     meta_connected: boolean
     whatsapp_connected: boolean
+    whatsapp_provider?: string
   }
   ai: {
     gemini_ready: boolean

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,8 @@ def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("GRAINCS_SERVER", raising=False)
     monkeypatch.setenv("META_VERIFY_TOKEN", "verify_tok_123")
     monkeypatch.setenv("META_APP_SECRET", "meta_secret_xyz")
+    monkeypatch.setenv("YCLOUD_WEBHOOK_SECRET", "ycloud_sec_789")
+    monkeypatch.setenv("YCLOUD_WHATSAPP_FROM", "+85260000000")
     monkeypatch.setenv("AI_PROVIDER", "aistudio")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     clear_settings_cache()
@@ -333,3 +336,106 @@ def test_gmail_personal_email_privacy_isolation(isolated_db):
     # Non-admin CS staff cannot disconnect or switch the Gmail OAuth account
     r_disc = client.post("/api/inbox/gmail/disconnect", headers={"X-Dev-Role": "cs"})
     assert r_disc.status_code == 403
+
+
+def test_ycloud_coexistence_webhook_echo_history_and_continuous_learning(isolated_db):
+    _seed_unpaid_order()
+    client = TestClient(app)
+
+    def _sign_ycloud(body_bytes: bytes) -> str:
+        ts = str(int(time.time()))
+        sig = hmac.new(b"ycloud_sec_789", f"{ts}.".encode("utf-8") + body_bytes, hashlib.sha256).hexdigest()
+        return f"t={ts},s={sig}"
+
+    # 1. Invalid signature -> 401
+    inbound_payload = {
+        "id": "evt_1",
+        "type": "whatsapp.inbound_message.received",
+        "whatsappInboundMessage": {
+            "id": "ym_1",
+            "wamid": "wamid.yc.1",
+            "from": "+85291234567",
+            "to": "+85260000000",
+            "customerProfile": {"name": "Amy HK"},
+            "type": "image",
+            "image": {
+                "link": "https://cdn.example.com/fps_slip.jpg",
+                "mime_type": "image/jpeg",
+                "caption": "已用轉數快入數 #16001，麻煩確認！",
+            },
+        },
+    }
+    raw1 = json.dumps(inbound_payload).encode("utf-8")
+    assert client.post("/webhooks/ycloud", content=raw1, headers={"YCloud-Signature": "t=1,s=bad"}).status_code == 401
+
+    # 2. Valid inbound payment proof -> auto-tagged payment proof & matched to #16001
+    r1 = client.post("/webhooks/ycloud", content=raw1, headers={"YCloud-Signature": _sign_ycloud(raw1)})
+    assert r1.status_code == 200
+    assert r1.json()["ingested"] == 1
+
+    threads = client.get("/api/inbox/threads?channel=whatsapp").json()["threads"]
+    assert len(threads) == 1
+    tid = threads[0]["id"]
+    assert threads[0]["is_payment_proof"] is True
+    assert threads[0]["matched_order_id"] == "99001"
+
+    # 3. Phone-app reply echo (whatsapp.smb.message.echoes) syncs 2-way into the same thread!
+    echo_payload = {
+        "id": "evt_2",
+        "type": "whatsapp.smb.message.echoes",
+        "whatsappMessage": {
+            "id": "ym_echo_1",
+            "wamid": "wamid.yc.echo1",
+            "from": "+85260000000",
+            "to": "+85291234567",
+            "type": "text",
+            "text": {"body": "收到喇多謝你！已經幫你確認好訂單 #16001 啦！"},
+        },
+    }
+    raw2 = json.dumps(echo_payload).encode("utf-8")
+    r2 = client.post("/webhooks/ycloud", content=raw2, headers={"YCloud-Signature": _sign_ycloud(raw2)})
+    assert r2.status_code == 200
+    assert r2.json()["echoes"] == 1
+
+    det = client.get(f"/api/inbox/threads/{tid}").json()
+    assert len(det["messages"]) == 2
+    assert det["messages"][1]["direction"] == "out"
+    assert det["messages"][1]["sender_name"] == "WhatsApp 手機 App"
+
+    # 4. 6-month onboarding history backfill automatically learns real staff WhatsApp replies!
+    hist_payload = {
+        "id": "evt_3",
+        "type": "whatsapp.smb.history",
+        "whatsappSmbHistory": {
+            "threads": [
+                {
+                    "id": "+85298887777",
+                    "messages": [
+                        {
+                            "id": "hist_out_1",
+                            "from": "+85260000000",
+                            "to": "+85298887777",
+                            "type": "text",
+                            "text": {"body": "您好！多謝查詢，我們所有手工酸種麵包均每日新鮮焗製，歡迎提前兩日預訂。"},
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    raw3 = json.dumps(hist_payload).encode("utf-8")
+    r3 = client.post("/webhooks/ycloud", content=raw3, headers={"YCloud-Signature": _sign_ycloud(raw3)})
+    assert r3.status_code == 200
+    assert r3.json()["history_learned"] == 1
+
+    # 5. Continuous learning checkbox saves approved CS reply to shared style_samples
+    r_rep = client.post(
+        f"/api/inbox/threads/{tid}/reply",
+        json={
+            "body_text": "您好！我們已核對您的轉數快入數紀錄，訂單 #16001 已正式確認，屆時太古分店見！",
+            "record_only": True,
+            "save_as_style_sample": True,
+        },
+    )
+    assert r_rep.status_code == 200
+    assert len(list_style_samples()) >= 2

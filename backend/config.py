@@ -80,6 +80,9 @@ class AppSettings:
     meta_page_access_token: str = ""
     whatsapp_phone_number_id: str = ""
     whatsapp_access_token: str = ""
+    ycloud_api_key: str = ""
+    ycloud_webhook_secret: str = ""
+    ycloud_whatsapp_from: str = ""
 
     def resolve_shop(self, raw_value: str | None) -> ShopConfig:
         text = str(raw_value or "").strip()
@@ -251,6 +254,12 @@ def get_settings() -> AppSettings:
         meta_page_access_token=os.environ.get("META_PAGE_ACCESS_TOKEN", "").strip(),
         whatsapp_phone_number_id=os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip(),
         whatsapp_access_token=os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip(),
+        ycloud_api_key=os.environ.get("YCLOUD_API_KEY", "").strip(),
+        ycloud_webhook_secret=os.environ.get("YCLOUD_WEBHOOK_SECRET", "").strip(),
+        ycloud_whatsapp_from=(
+            os.environ.get("YCLOUD_WHATSAPP_FROM", "").strip()
+            or str(inbox.get("ycloud_whatsapp_from") or "").strip()
+        ),
     )
 
 
