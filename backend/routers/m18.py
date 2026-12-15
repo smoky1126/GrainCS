@@ -46,7 +46,7 @@ async def download_m18_file(
     target_date: str = Query(...),
     shop: str = Query(...),
     category: str = Query(...),
-    fmt: str = Query(default="csv"),
+    fmt: str = Query(default="xlsx"),
     user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> Response:
     try:
@@ -76,7 +76,7 @@ async def download_m18_zip(
     target_date: str = Query(...),
     shops: str = Query(default=""),
     categories: str = Query(default=""),
-    fmt: str = Query(default="csv"),
+    fmt: str = Query(default="xlsx"),
     user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> Response:
     shop_list = [s.strip().upper() for s in shops.split(",") if s.strip()] or None

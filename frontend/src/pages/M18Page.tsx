@@ -47,7 +47,7 @@ function healthStyle(health: M18MatrixCell['health']) {
 export function M18Page() {
   const qc = useQueryClient()
   const [targetDate, setTargetDate] = useState<string>(() => formatTodayLocal(-1))
-  const [exportFmt, setExportFmt] = useState<'xlsx' | 'csv'>('csv')
+  const [exportFmt, setExportFmt] = useState<'xlsx' | 'csv'>('xlsx')
   const [inspectCell, setInspectCell] = useState<M18MatrixCell | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
 
@@ -157,6 +157,17 @@ export function M18Page() {
             <div className="inline-flex rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] p-0.5 text-xs">
               <button
                 type="button"
+                onClick={() => setExportFmt('xlsx')}
+                className={`rounded-lg px-2.5 py-1.5 font-semibold transition-colors ${
+                  exportFmt === 'xlsx'
+                    ? 'bg-white text-stone-900 shadow-2xs'
+                    : 'text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                Excel (M18 保留格線)
+              </button>
+              <button
+                type="button"
                 onClick={() => setExportFmt('csv')}
                 className={`rounded-lg px-2.5 py-1.5 font-semibold transition-colors ${
                   exportFmt === 'csv'
@@ -165,17 +176,6 @@ export function M18Page() {
                 }`}
               >
                 CSV (UTF-8)
-              </button>
-              <button
-                type="button"
-                onClick={() => setExportFmt('xlsx')}
-                className={`rounded-lg px-2.5 py-1.5 font-semibold transition-colors ${
-                  exportFmt === 'xlsx'
-                    ? 'bg-white text-stone-900 shadow-2xs'
-                    : 'text-stone-500 hover:text-stone-800'
-                }`}
-              >
-                Excel (保留格線)
               </button>
             </div>
 
@@ -480,7 +480,7 @@ export function M18Page() {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-800"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  仍然下載原格式 CSV
+                  仍然下載原格式 {exportFmt.toUpperCase()}
                 </button>
               )}
             </div>
