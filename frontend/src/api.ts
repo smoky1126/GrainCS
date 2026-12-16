@@ -120,6 +120,12 @@ export const api = {
       body: JSON.stringify({ decision, sync_to_sheet: true }),
     }),
 
+  syncWorkingFileSheet: () =>
+    apiFetch<{ ok: boolean; synced: number; checked_rows?: number; status: string }>(
+      '/api/orders/sync-sheet',
+      { method: 'POST' },
+    ),
+
   listSkus: () => apiFetch<{ skus: SkuRecord[] }>('/api/settings/skus'),
 
   saveSku: (payload: { sku: string; name_en: string; name_zh: string; category?: string }) =>

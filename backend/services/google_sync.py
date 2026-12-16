@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import json
+import re
 import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -15,6 +17,7 @@ from urllib.parse import quote
 import httpx
 
 from backend.config import ROOT, AppSettings
+from backend.db import compute_needs_check_reasons_db, get_conn, log_sync, utc_now_iso
 
 _TOKEN_CACHE: dict[str, Any] = {"token": "", "exp": 0.0, "sa_path": ""}
 
@@ -40,10 +43,12 @@ def build_zapiet_sync_row(order: dict[str, Any]) -> list[Any]:
         tag_parts.append(f"M={m_code}&D={d_part}T00:00:00Z")
     tag_value = ",".join(tag_parts)
 
-    # Prefer explicit shop_label / raw_shop so CS delivery branch overrides (e.g. 3.WC送貨) show up accurately
-    shop_val = order.get("raw_shop") or order.get("shop_label") or ""
-    if order.get("dispatch_shop"):
-        shop_val = f"{order['dispatch_shop']}送貨"
+    # Keep Zapiet Sync column D compatible with Working File's XLOOKUP ('SKU List'!$E:$E)
+    # Delivery branch overrides (e.g. 3.WC送貨) are written directly to 'Working File'!D{row} below!
+    if str(order.get("fulfillment_method") or "").lower() == "delivery":
+        shop_val = "Delivery"
+    else:
+        shop_val = order.get("raw_shop") or order.get("shop_label") or ""
 
     return [
         str(order["shopify_order_id"]),
@@ -361,6 +366,45 @@ async def upsert_order_to_appsheet_google_sheet(
                 target_row_idx = idx
                 break
 
+        async def _maybe_write_working_file_shop(fallback_row_idx: int) -> None:
+            shop_label = str(order.get("shop_label") or "").strip()
+            overrides_list = list(order.get("manual_overrides") or [])
+            if not overrides_list and order.get("manual_overrides_json"):
+                try:
+                    overrides_list = list((json.loads(order["manual_overrides_json"]) or {}).keys())
+                except Exception:
+                    overrides_list = []
+            should_write = bool(shop_label) and (
+                ("送貨" in shop_label and shop_label != "1.SPK送貨")
+                or ("shop_label" in overrides_list)
+            )
+            if not should_write:
+                return
+            wf_tab_enc = quote("'Working File'", safe="")
+            wf_row_idx = fallback_row_idx
+            try:
+                wf_lookup = await client.get(
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values/{wf_tab_enc}!A:B",
+                    headers=headers,
+                )
+                if wf_lookup.status_code == 200:
+                    wf_rows = wf_lookup.json().get("values") or []
+                    # Search from bottom so latest row wins if duplicates exist
+                    for idx in range(len(wf_rows) - 1, 0, -1):
+                        pair = wf_rows[idx]
+                        ca = str(pair[0]).strip() if len(pair) > 0 else ""
+                        cb = str(pair[1]).strip() if len(pair) > 1 else ""
+                        if (ca and ca == target_id) or (cb and cb == target_name):
+                            wf_row_idx = idx + 1
+                            break
+            except Exception:
+                pass
+            wf_url = (
+                f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values/"
+                f"{wf_tab_enc}!D{wf_row_idx}?valueInputOption=USER_ENTERED"
+            )
+            await client.put(wf_url, headers=headers, json={"values": [[shop_label]]})
+
         if target_row_idx is not None:
             upd_url = (
                 f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values/"
@@ -368,6 +412,7 @@ async def upsert_order_to_appsheet_google_sheet(
             )
             upd = await client.put(upd_url, headers=headers, json={"values": [row_values]})
             upd.raise_for_status()
+            await _maybe_write_working_file_shop(target_row_idx)
             return {"synced": True, "status": "updated", "row": target_row_idx}
 
         app_url = (
@@ -376,7 +421,232 @@ async def upsert_order_to_appsheet_google_sheet(
         )
         app_resp = await client.post(app_url, headers=headers, json={"values": [row_values]})
         app_resp.raise_for_status()
-        return {"synced": True, "status": "appended", "row": len(existing_rows) + 1}
+        new_row_idx = len(existing_rows) + 1
+        await _maybe_write_working_file_shop(new_row_idx)
+        return {"synced": True, "status": "appended", "row": new_row_idx}
+
+
+def _parse_sheet_date(raw: Any) -> str:
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, (int, float)) and raw > 40000:
+        return (date(1899, 12, 30) + timedelta(days=int(raw))).isoformat()
+    text = str(raw).strip()
+    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m2 = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})", text)
+    if m2:
+        # Handle MM/DD/YYYY or DD/MM/YYYY defensively
+        a, b, y = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+        if a > 12:
+            return f"{y:04d}-{b:02d}-{a:02d}"
+        return f"{y:04d}-{a:02d}-{b:02d}"
+    return ""
+
+
+def _parse_working_file_shop(shop_label: str, settings: AppSettings) -> tuple[str, str, str]:
+    """Map Working File shop label (e.g. '3.WC送貨', '6.TKS自取') -> (shop_code, dispatch_shop, method)."""
+    clean = shop_label.strip()
+    is_deliv = "送貨" in clean or "delivery" in clean.lower()
+    method = "delivery" if is_deliv else "pickup"
+    base_for_lookup = clean.replace("送貨", "自取") if is_deliv else clean
+    shop_cfg = settings.resolve_shop(base_for_lookup)
+    dispatch_shop = clean.replace("送貨", "").strip() if is_deliv else ""
+    return shop_cfg.code, dispatch_shop, method
+
+
+async def sync_working_file_overrides_from_sheet(
+    settings: AppSettings,
+    tail_rows: int = 250,
+) -> dict[str, Any]:
+    """Pull manual staff edits made directly in 'Working File' (e.g. changing 1.SPK送貨 -> 3.WC送貨,
+    or manually editing pickup date / shop / birthday plate) into local SQLite so GrainCS always stays
+    100% in sync with AppSheet & staff edits!
+    """
+    if not google_service_account_ready(settings) or not settings.order_summary_sheet_id:
+        return {"synced": 0, "status": "not_configured"}
+
+    sheet_id = settings.order_summary_sheet_id
+    # Locate the last populated row in Working File via Column B (訂單編號)
+    col_b = await read_sheet_values(settings, sheet_id, "'Working File'!B:B", value_render_option="FORMATTED_VALUE")
+    last_row = 1
+    for idx in range(len(col_b) - 1, 0, -1):
+        if col_b[idx] and str(col_b[idx][0]).strip():
+            last_row = idx + 1
+            break
+    if last_row <= 1:
+        return {"synced": 0, "status": "empty"}
+
+    start_row = max(2, last_row - tail_rows + 1)
+    rng = f"'Working File'!A{start_row}:L{last_row}"
+    val_rows = await read_sheet_values(settings, sheet_id, rng, value_render_option="UNFORMATTED_VALUE")
+    frm_rows = await read_sheet_values(settings, sheet_id, rng, value_render_option="FORMULA")
+
+    updated_count = 0
+    now = utc_now_iso()
+
+    with get_conn() as conn:
+        for i, vrow in enumerate(val_rows):
+            frow = frm_rows[i] if i < len(frm_rows) else []
+            if len(vrow) < 4:
+                continue
+            oid_raw = str(vrow[0] or "").strip()
+            oname = str(vrow[1] or "").strip()
+            if not oname and not oid_raw:
+                continue
+
+            existing = None
+            if oid_raw:
+                existing = conn.execute("SELECT * FROM orders WHERE shopify_order_id = ?", (oid_raw,)).fetchone()
+            if not existing and oname:
+                existing = conn.execute("SELECT * FROM orders WHERE order_name = ?", (oname,)).fetchone()
+            if not existing:
+                continue
+
+            wf_date = _parse_sheet_date(vrow[2] if len(vrow) > 2 else "")
+            wf_shop = str(vrow[3] or "").strip() if len(vrow) > 3 else ""
+            wf_plate = str(vrow[9] or "").strip() if len(vrow) > 9 else ""
+
+            f_date = str(frow[2] or "").strip() if len(frow) > 2 else ""
+            f_shop = str(frow[3] or "").strip() if len(frow) > 3 else ""
+            f_plate = str(frow[9] or "").strip() if len(frow) > 9 else ""
+
+            date_is_manual = bool(wf_date) and not f_date.startswith("=")
+            shop_is_manual = bool(wf_shop) and not f_shop.startswith("=")
+            plate_is_manual = bool(wf_plate) and not f_plate.startswith("=")
+
+            if not (date_is_manual or shop_is_manual or plate_is_manual):
+                continue
+
+            ex = dict(existing)
+            try:
+                overrides = json.loads(ex.get("manual_overrides_json") or "{}") or {}
+            except json.JSONDecodeError:
+                overrides = {}
+            try:
+                conflicts = json.loads(ex.get("shopify_conflict_json") or "{}") or {}
+            except json.JSONDecodeError:
+                conflicts = {}
+
+            changed = False
+            new_date = ex["pickup_date"]
+            new_shop_label = ex["shop_label"]
+            new_shop_code = ex["shop_code"]
+            new_dispatch = ex["dispatch_shop"]
+            new_method = ex["fulfillment_method"]
+            new_plate = ex["birthday_plate"]
+
+            if shop_is_manual and (wf_shop != ex["shop_label"] or "shop_label" not in overrides):
+                sc_code, disp, meth = _parse_working_file_shop(wf_shop, settings)
+                new_shop_label = wf_shop
+                new_shop_code = sc_code
+                new_dispatch = disp
+                new_method = meth
+                overrides["shop_label"] = "working_file_sheet"
+                overrides["shop_code"] = "working_file_sheet"
+                overrides["fulfillment_method"] = "working_file_sheet"
+                conflicts.pop("shop_label", None)
+                conflicts.pop("shop_code", None)
+                conflicts.pop("fulfillment_method", None)
+                changed = True
+
+            if date_is_manual and (wf_date != ex["pickup_date"] or "pickup_date" not in overrides):
+                new_date = wf_date
+                overrides["pickup_date"] = "working_file_sheet"
+                conflicts.pop("pickup_date", None)
+                changed = True
+
+            if plate_is_manual and (wf_plate != ex["birthday_plate"] or "birthday_plate" not in overrides):
+                new_plate = wf_plate
+                overrides["birthday_plate"] = "working_file_sheet"
+                conflicts.pop("birthday_plate", None)
+                changed = True
+
+            if not changed:
+                continue
+
+            items = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT sku, title_en, title_zh, quantity FROM order_items WHERE shopify_order_id = ?",
+                    (ex["shopify_order_id"],),
+                ).fetchall()
+            ]
+            merged = {
+                **ex,
+                "pickup_date": new_date,
+                "shop_label": new_shop_label,
+                "shop_code": new_shop_code,
+                "dispatch_shop": new_dispatch,
+                "fulfillment_method": new_method,
+                "birthday_plate": new_plate,
+                "manual_overrides_json": json.dumps(overrides, ensure_ascii=False),
+                "shopify_conflict_json": json.dumps(conflicts, ensure_ascii=False),
+            }
+            reasons = compute_needs_check_reasons_db(merged, items)
+
+            conn.execute(
+                """
+                UPDATE orders SET
+                    pickup_date = ?,
+                    shop_label = ?,
+                    shop_code = ?,
+                    dispatch_shop = ?,
+                    fulfillment_method = ?,
+                    birthday_plate = ?,
+                    manual_overrides_json = ?,
+                    shopify_conflict_json = ?,
+                    needs_check_reasons = ?,
+                    updated_at = ?
+                WHERE shopify_order_id = ?
+                """,
+                (
+                    new_date,
+                    new_shop_label,
+                    new_shop_code,
+                    new_dispatch,
+                    new_method,
+                    new_plate,
+                    merged["manual_overrides_json"],
+                    merged["shopify_conflict_json"],
+                    reasons,
+                    now,
+                    ex["shopify_order_id"],
+                ),
+            )
+            conn.execute("DELETE FROM orders_fts WHERE shopify_order_id = ?", (ex["shopify_order_id"],))
+            conn.execute(
+                """
+                INSERT INTO orders_fts (
+                    shopify_order_id, order_name, shop_label, sku_csv, display_items,
+                    birthday_plate, customer_note, internal_note, customer_name, customer_phone
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ex["shopify_order_id"],
+                    ex["order_name"],
+                    new_shop_label,
+                    ex["sku_csv"],
+                    ex["display_items"],
+                    new_plate,
+                    ex["customer_note"],
+                    ex["internal_note"],
+                    ex["customer_name"],
+                    ex["customer_phone"],
+                ),
+            )
+            updated_count += 1
+
+        log_sync(
+            conn,
+            "working_file_override_sync",
+            "ok",
+            updated_count,
+            f"Synced {updated_count} manual Working File overrides (rows {start_row}-{last_row})",
+        )
+
+    return {"synced": updated_count, "checked_rows": len(val_rows), "status": "ok"}
 
 
 async def upsert_order_to_gcal(

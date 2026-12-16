@@ -12,6 +12,7 @@ import {
   LayoutGrid,
   List,
   Moon,
+  RefreshCw,
   Search,
   X,
 } from 'lucide-react'
@@ -50,6 +51,8 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
   const [needsCheckOnly, setNeedsCheckOnly] = useState(false)
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards')
   const [showTotals, setShowTotals] = useState(true)
+  const [sheetSyncMsg, setSheetSyncMsg] = useState('')
+  const canEdit = me.user.role === 'admin' || me.user.role === 'cs'
 
   const shopColorMap = useMemo(
     () => Object.fromEntries(me.shops.map((s) => [s.code, s.color])),
@@ -82,6 +85,20 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['orders'] })
       qc.invalidateQueries({ queryKey: ['dashboard'] })
+    },
+  })
+
+  const syncSheetMut = useMutation({
+    mutationFn: () => api.syncWorkingFileSheet(),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['orders'] })
+      qc.invalidateQueries({ queryKey: ['dashboard'] })
+      setSheetSyncMsg(res.synced > 0 ? `已同步 ${res.synced} 筆更改` : '已是最新')
+      window.setTimeout(() => setSheetSyncMsg(''), 4000)
+    },
+    onError: () => {
+      setSheetSyncMsg('同步失敗')
+      window.setTimeout(() => setSheetSyncMsg(''), 4000)
     },
   })
 
@@ -144,6 +161,19 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
               className="font-semibold text-stone-800 focus:outline-none tabular-nums"
             />
           </div>
+
+          {canEdit && (
+            <button
+              type="button"
+              onClick={() => syncSheetMut.mutate()}
+              disabled={syncSheetMut.isPending}
+              title="即時從 Shopify Order Summary (Working File) 拉取同事手動修改的分店 / 日期 / 生日牌"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:border-amber-300 hover:text-stone-900 disabled:opacity-60 transition-colors"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 text-amber-600 ${syncSheetMut.isPending ? 'animate-spin' : ''}`} />
+              {syncSheetMut.isPending ? '同步中…' : sheetSyncMsg || '同步 Sheet'}
+            </button>
+          )}
 
           <a
             href={`/api/orders/export/kitchen-pdf?target_date=${encodeURIComponent(

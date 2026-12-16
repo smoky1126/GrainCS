@@ -410,13 +410,15 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
         if field_name in overrides and existing is not None:
             cs_val = str(existing[field_name] or "").strip()
             incoming_val = str(order.get(field_name) or "").strip()
-            # Ignore generic Zapiet "Delivery" (1.SPK送貨) when CS already assigned a delivery branch (e.g. 3.WC送貨)
+            # Ignore generic Zapiet "Delivery" (1.SPK送貨) when CS already assigned a delivery branch (e.g. 3.WC送貨),
+            # and ignore original Shopify checkout values when staff deliberately overrode the cell in Working File.
             is_generic_delivery_shop = (
                 field_name in {"shop_label", "shop_code"}
                 and str(order.get("fulfillment_method") or "").lower() == "delivery"
                 and str(existing["fulfillment_method"] or "").lower() == "delivery"
                 and str(order.get("shop_code") or "").upper() == "DELIVERY"
             )
+            is_working_file_override = overrides.get(field_name) == "working_file_sheet"
             # Trigger #4: Detect non-empty incoming Shopify diff on a CS-locked field
             if (
                 is_live_shopify
@@ -424,6 +426,7 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
                 and incoming_val != cs_val
                 and field_name != "raw_shop"
                 and not is_generic_delivery_shop
+                and not is_working_file_override
             ):
                 conflicts[field_name] = {"cs": cs_val, "shopify": incoming_val}
             merged[field_name] = existing[field_name]

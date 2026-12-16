@@ -15,6 +15,7 @@ from backend.db import compute_needs_check_reasons_db, get_conn, get_sku_map, lo
 from backend.services.google_sync import (
     build_gcal_event_payload,
     build_zapiet_sync_row,
+    sync_working_file_overrides_from_sheet,
     upsert_order_to_appsheet_google_sheet,
     upsert_order_to_gcal,
 )
@@ -725,12 +726,23 @@ async def resolve_shopify_conflict(
     return {"order": serialized, "sheet_sync": sheet_sync}
 
 
+@router.post("/orders/sync-sheet")
+async def trigger_working_file_sheet_sync(
+    tail_rows: int = Query(default=300, ge=20, le=1000),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Pull manual staff edits from 'Working File' tab in Shopify Order Summary into GrainCS."""
+    settings = get_settings()
+    res = await sync_working_file_overrides_from_sheet(settings, tail_rows=tail_rows)
+    return {"ok": True, **res}
+
+
 @router.post("/orders/sync-shopify")
 async def trigger_shopify_sync(
     minutes_back: int = Query(default=1440, ge=5, le=43200),
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
-    """Pull recent orders directly from Shopify Admin API into SQLite."""
+    """Pull recent orders directly from Shopify Admin API into SQLite, then apply Working File overrides."""
     settings = get_settings()
     client = ShopifyClient(settings)
     if not client.is_configured:
@@ -753,7 +765,18 @@ async def trigger_shopify_sync(
             len(synced_names),
             f"minutes_back={minutes_back}",
         )
-    return {"ok": True, "synced_count": len(synced_names), "sample_orders": synced_names[:10]}
+    wf_synced = 0
+    try:
+        wf_res = await sync_working_file_overrides_from_sheet(settings, tail_rows=300)
+        wf_synced = int(wf_res.get("synced") or 0)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "synced_count": len(synced_names),
+        "working_file_overrides": wf_synced,
+        "sample_orders": synced_names[:10],
+    }
 
 
 @router.post("/orders/{order_id}/sync-gcal")
