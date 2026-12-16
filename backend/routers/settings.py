@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
-from backend.config import get_settings
+from backend.config import ROOT, AppSettings, get_settings
 from backend.db import get_conn, log_audit, upsert_sku
 from backend.services.gemini_client import gemini_is_configured
 from backend.services.gmail_service import gmail_connected
@@ -19,11 +21,33 @@ from backend.services.ycloud_service import ycloud_is_configured
 router = APIRouter(prefix="/api", tags=["settings"])
 
 
+def _resolve_logo_file(settings: AppSettings) -> Path | None:
+    candidates: list[Path] = []
+    if settings.logo_path:
+        p = Path(settings.logo_path).expanduser()
+        candidates.append(p if p.is_absolute() else ROOT / p)
+    for ext in ("png", "jpg", "jpeg", "webp", "svg"):
+        candidates.append(ROOT / "local_data" / f"logo.{ext}")
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+@router.get("/brand/logo")
+def get_brand_logo(_user: AuthenticatedUser = Depends(get_current_user)):
+    logo_file = _resolve_logo_file(get_settings())
+    if not logo_file:
+        raise HTTPException(status_code=404, detail="未設定公司標誌")
+    return FileResponse(str(logo_file), headers={"Cache-Control": "public, max-age=3600"})
+
+
 @router.get("/me")
 def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
     settings = get_settings()
     shopify = ShopifyClient(settings)
     google_ready = google_service_account_ready(settings)
+    has_logo = _resolve_logo_file(settings) is not None
     return {
         "user": {
             "email": user.email,
@@ -37,6 +61,7 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
             "instruction_source_label": settings.instruction_source_label,
             "timezone": settings.timezone,
             "shopify_store_domain": settings.shopify_store_domain,
+            "has_logo": has_logo,
         },
         "shops": [
             {
