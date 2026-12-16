@@ -150,29 +150,30 @@ function Shell() {
       {/* Desktop Left Sidebar — Matched to GrainHR Brand Family */}
       <aside className="hidden md:flex md:w-64 md:flex-col border-r border-[#E7E1D8] bg-white sticky top-0 h-screen">
         <div className="px-5 pt-5 pb-4">
-          {me.company.has_logo ? (
-            <div className="space-y-1.5">
+          <Link
+            to={isKitchenOnly ? '/orders' : '/'}
+            className="block w-fit hover:opacity-85 transition-opacity"
+            title="返回首頁"
+          >
+            {me.company.has_logo ? (
               <img
                 src={me.company.logo_version ? `/api/brand/logo?v=${me.company.logo_version}` : '/api/brand/logo'}
                 alt={me.company.short_name}
-                className="h-11 w-auto max-w-full object-contain object-left select-none"
+                className="h-10 w-auto max-w-full object-contain object-left select-none"
               />
-              <div className="text-[11px] font-semibold tracking-wider text-stone-400 uppercase pl-0.5">
-                {me.company.short_name}
+            ) : (
+              <div className="flex items-center gap-2.5">
+                <img
+                  src="/icon-192.svg"
+                  alt={me.company.short_name}
+                  className="h-9 w-9 rounded-xl shadow-xs shrink-0"
+                />
+                <div className="font-bold text-base text-stone-900 tracking-tight">
+                  {me.company.short_name}
+                </div>
               </div>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2.5">
-              <img
-                src="/icon-192.svg"
-                alt={me.company.short_name}
-                className="h-9 w-9 rounded-xl shadow-xs shrink-0"
-              />
-              <div className="font-bold text-base text-stone-900 tracking-tight">
-                {me.company.short_name}
-              </div>
-            </div>
-          )}
+            )}
+          </Link>
 
           <button
             type="button"
@@ -268,7 +269,11 @@ function Shell() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Mobile Top Bar */}
         <header className="md:hidden sticky top-0 z-20 flex items-center justify-between border-b border-stone-200 bg-white/95 backdrop-blur-md px-4 py-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <Link
+            to={isKitchenOnly ? '/orders' : '/'}
+            className="flex items-center gap-2.5 min-w-0 hover:opacity-85 transition-opacity"
+            title="返回首頁"
+          >
             {me.company.has_logo ? (
               <img
                 src={me.company.logo_version ? `/api/brand/logo?v=${me.company.logo_version}` : '/api/brand/logo'}
@@ -276,14 +281,16 @@ function Shell() {
                 className="h-8 w-auto object-contain object-left shrink-0"
               />
             ) : (
-              <img
-                src="/icon-192.svg"
-                alt={me.company.short_name}
-                className="h-7 w-7 rounded-lg shrink-0"
-              />
+              <>
+                <img
+                  src="/icon-192.svg"
+                  alt={me.company.short_name}
+                  className="h-7 w-7 rounded-lg shrink-0"
+                />
+                <span className="font-semibold text-xs text-stone-500 truncate">{me.company.short_name}</span>
+              </>
             )}
-            <span className="font-semibold text-xs text-stone-500 truncate">{me.company.short_name}</span>
-          </div>
+          </Link>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
