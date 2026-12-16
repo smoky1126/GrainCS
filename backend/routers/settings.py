@@ -39,7 +39,7 @@ def get_brand_logo(_user: AuthenticatedUser = Depends(get_current_user)):
     logo_file = _resolve_logo_file(get_settings())
     if not logo_file:
         raise HTTPException(status_code=404, detail="未設定公司標誌")
-    return FileResponse(str(logo_file), headers={"Cache-Control": "public, max-age=3600"})
+    return FileResponse(str(logo_file), headers={"Cache-Control": "private, no-cache"})
 
 
 @router.get("/me")
@@ -47,7 +47,9 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
     settings = get_settings()
     shopify = ShopifyClient(settings)
     google_ready = google_service_account_ready(settings)
-    has_logo = _resolve_logo_file(settings) is not None
+    logo_file = _resolve_logo_file(settings)
+    has_logo = logo_file is not None
+    logo_version = str(int(logo_file.stat().st_mtime)) if logo_file else ""
     return {
         "user": {
             "email": user.email,
@@ -62,6 +64,7 @@ def get_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any
             "timezone": settings.timezone,
             "shopify_store_domain": settings.shopify_store_domain,
             "has_logo": has_logo,
+            "logo_version": logo_version,
         },
         "shops": [
             {

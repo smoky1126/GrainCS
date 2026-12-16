@@ -153,7 +153,7 @@ function Shell() {
           {me.company.has_logo ? (
             <div className="space-y-1.5">
               <img
-                src="/api/brand/logo"
+                src={me.company.logo_version ? `/api/brand/logo?v=${me.company.logo_version}` : '/api/brand/logo'}
                 alt={me.company.short_name}
                 className="h-11 w-auto max-w-full object-contain object-left select-none"
               />
@@ -271,7 +271,7 @@ function Shell() {
           <div className="flex items-center gap-2.5 min-w-0">
             {me.company.has_logo ? (
               <img
-                src="/api/brand/logo"
+                src={me.company.logo_version ? `/api/brand/logo?v=${me.company.logo_version}` : '/api/brand/logo'}
                 alt={me.company.short_name}
                 className="h-8 w-auto object-contain object-left shrink-0"
               />
