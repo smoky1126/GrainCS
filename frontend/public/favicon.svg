@@ -1,20 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960">
   <style>
-    .croissant { stroke: #1c1917; }
+    path { fill: #1c1917; }
     @media (prefers-color-scheme: dark) {
-      .croissant { stroke: #faf8f5; }
+      path { fill: #faf8f5; }
     }
   </style>
-  <!-- Center crown segment -->
-  <path class="croissant" d="M12.2 21.8L13.1 10.6C13.25 9.1 14.5 8 16 8C17.5 8 18.75 9.1 18.9 10.6L19.8 21.8C19.9 22.9 19.05 23.8 17.95 23.8H14.05C12.95 23.8 12.1 22.9 12.2 21.8Z" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Left shoulder segment -->
-  <path class="croissant" d="M13 10.7C10.5 10.6 8.3 12.1 7.6 14.5L6.5 18.2C6.1 19.7 7.1 21.2 8.6 21.6L12.2 22.3" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Left horn tip -->
-  <path class="croissant" d="M7.3 15.6C5.1 16.5 3.8 18.8 4.1 21.2C4.35 23.1 6.1 24.4 7.95 24C9.1 23.75 9.95 22.9 10.4 21.9" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Right shoulder segment -->
-  <path class="croissant" d="M19 10.7C21.5 10.6 23.7 12.1 24.4 14.5L25.5 18.2C25.9 19.7 24.9 21.2 23.4 21.6L19.8 22.3" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Right horn tip -->
-  <path class="croissant" d="M24.7 15.6C26.9 16.5 28.2 18.8 27.9 21.2C27.65 23.1 25.9 24.4 24.05 24C22.9 23.75 22.05 22.9 21.6 21.9" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Subtle warm amber CS badge dot (distinguishes GrainCS tab from GrainHR at a glance) -->
-  <circle cx="26.5" cy="7.5" r="3.2" fill="#D97706"/>
+  <path d="M804-282q17 9 30-4t4-30l-58-108-42 108 66 34Zm-200-38h48l96-238q3-8-1.5-13.5T736-580l-80-32q-9-3-17.5 2T628-596l-24 276Zm-296 0h48l-24-276q-2-11-10.5-15t-17.5-1l-80 32q-8 3-11.5 8.5T212-558l96 238Zm-152 38 66-34-42-108-58 108q-9 17 4 30t30 4Zm280-38h88l30-338q2-9-4.5-15.5T534-680H426q-8 0-14.5 6.5T406-658l30 338ZM138-200q-42 0-70-31.5T40-306q0-12 3.5-23.5T52-352l88-168q-14-40 1-79t53-55l80-32q14-5 28-7t28 1q14-29 39-48.5t57-19.5h108q32 0 57 19.5t39 48.5q14-2 28-.5t28 6.5l80 32q40 16 56 55t-2 77l88 168q6 11 9 23t3 25q0 45-30.5 75.5T814-200q-11 0-22-2.5t-22-7.5l-62-30H250l-56 30q-13 7-27.5 8.5T138-200Zm342-280Z"/>
 </svg>
