@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    .croissant { stroke: #1c1917; }
+    @media (prefers-color-scheme: dark) {
+      .croissant { stroke: #faf8f5; }
+    }
+  </style>
+  <!-- Center crown segment -->
+  <path class="croissant" d="M12.2 21.8L13.1 10.6C13.25 9.1 14.5 8 16 8C17.5 8 18.75 9.1 18.9 10.6L19.8 21.8C19.9 22.9 19.05 23.8 17.95 23.8H14.05C12.95 23.8 12.1 22.9 12.2 21.8Z" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Left shoulder segment -->
+  <path class="croissant" d="M13 10.7C10.5 10.6 8.3 12.1 7.6 14.5L6.5 18.2C6.1 19.7 7.1 21.2 8.6 21.6L12.2 22.3" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Left horn tip -->
+  <path class="croissant" d="M7.3 15.6C5.1 16.5 3.8 18.8 4.1 21.2C4.35 23.1 6.1 24.4 7.95 24C9.1 23.75 9.95 22.9 10.4 21.9" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right shoulder segment -->
+  <path class="croissant" d="M19 10.7C21.5 10.6 23.7 12.1 24.4 14.5L25.5 18.2C25.9 19.7 24.9 21.2 23.4 21.6L19.8 22.3" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right horn tip -->
+  <path class="croissant" d="M24.7 15.6C26.9 16.5 28.2 18.8 27.9 21.2C27.65 23.1 25.9 24.4 24.05 24C22.9 23.75 22.05 22.9 21.6 21.9" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Subtle warm amber CS badge dot (distinguishes GrainCS tab from GrainHR at a glance) -->
+  <circle cx="26.5" cy="7.5" r="3.2" fill="#D97706"/>
+</svg>
