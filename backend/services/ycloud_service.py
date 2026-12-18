@@ -397,21 +397,18 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
             to_digits = re.sub(r"\D", "", str(out_msg.get("to") or ""))
             body, _ = _extract_ycloud_msg_body_and_attachments(out_msg)
             msg_ts = _normalize_iso_ts(out_msg.get("sendTime") or out_msg.get("createTime"))
-            if to_digits and body and mtype != "unsupported":
-                can_learn = (existing_wa_samples + history_learned) < 35
+            if to_digits and to_digits != own_digits and body and mtype != "unsupported":
                 r = _record_phone_echo(
                     customer_wa_id=to_digits,
                     customer_name="",
                     external_message_id=str(out_msg.get("wamid") or out_msg.get("id") or ""),
                     body_text=body,
                     created_at=msg_ts,
-                    learn_style=can_learn,
+                    learn_style=False,
                     resolve_if_old=True,
                 )
                 if r.get("recorded"):
                     echoes += 1
-                    if can_learn and len(body) >= 25:
-                        history_learned += 1
 
         # Variant B: Grouped threads payload (whatsappSmbHistory.threads)
         hist = payload.get("whatsappSmbHistory") or payload.get("history") or {}
@@ -431,20 +428,21 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                 is_outbound = bool(own_digits and m_from == own_digits) or str(msg.get("direction") or "").lower() == "outbound"
                 if is_outbound:
                     target_peer = m_to or re.sub(r"\D", "", peer_id)
-                    can_learn = (existing_wa_samples + history_learned) < 35
-                    r = _record_phone_echo(
-                        customer_wa_id=target_peer,
-                        customer_name="",
-                        external_message_id=str(msg.get("id") or msg.get("wamid") or ""),
-                        body_text=body,
-                        created_at=msg_ts,
-                        learn_style=can_learn,
-                        resolve_if_old=True,
-                    )
-                    if r.get("recorded"):
-                        echoes += 1
-                        if can_learn and len(body) >= 25:
-                            history_learned += 1
+                    if target_peer and target_peer != own_digits:
+                        can_learn = (existing_wa_samples + history_learned) < 35
+                        r = _record_phone_echo(
+                            customer_wa_id=target_peer,
+                            customer_name="",
+                            external_message_id=str(msg.get("id") or msg.get("wamid") or ""),
+                            body_text=body,
+                            created_at=msg_ts,
+                            learn_style=can_learn,
+                            resolve_if_old=True,
+                        )
+                        if r.get("recorded"):
+                            echoes += 1
+                            if can_learn and len(body) >= 25:
+                                history_learned += 1
                 else:
                     sender_digits = m_from or re.sub(r"\D", "", peer_id)
                     if sender_digits:

@@ -171,7 +171,10 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['inbox-styles'] })
       qc.invalidateQueries({ queryKey: ['inbox-meta'] })
-      toast.success(`已掃描 ${res.scanned_threads} 個 WhatsApp 對話，學習 ${res.learned} 條真實 WhatsApp 語氣範本`)
+      const curated = res.ai_curated ? '（已由 AI 剔除內部／分店對話）' : ''
+      toast.success(
+        `已掃描 ${res.scanned_messages ?? res.scanned_threads} 條真實客人訊息，精選出 ${res.learned} 條 WhatsApp 客服語氣範本${curated}，略過 ${res.skipped_internal ?? 0} 條內部對話`,
+      )
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   })
@@ -456,7 +459,7 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
                     onClick={() => learnWaStyleMut.mutate()}
                     className="rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 shrink-0"
                   >
-                    {learnWaStyleMut.isPending ? '學習中…' : '從 WhatsApp 對話學習'}
+                    {learnWaStyleMut.isPending ? 'AI 精選中…' : '重新精選 WhatsApp 客服語氣'}
                   </button>
                   {meta?.channels.gmail_connected && (
                     <button

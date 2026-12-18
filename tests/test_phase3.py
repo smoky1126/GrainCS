@@ -859,7 +859,25 @@ def test_ycloud_coexistence_webhook_echo_history_and_continuous_learning(isolate
     det_fut = client.get(f"/api/inbox/threads/{t_future['thread_id']}").json()["thread"]
     assert det_fut["customer_name"] == "陳大文"
 
-    # 9. Channel-separated AI style learning (WhatsApp vs Gmail) & pre-draft human-check queue
+    # 9. Channel-separated AI style learning (WhatsApp vs Gmail) — MUST exclude internal shop/staff chats!
+    t_internal = upsert_inbound_message(
+        channel="whatsapp",
+        external_thread_id="wa_85269990000",
+        external_message_id="wa_int_in_1",
+        sender_name="WC 分店同事",
+        sender_address="+85269990000",
+        customer_phone="+852 6999 0000",
+        customer_handle="+85269990000",
+        body_text="個客話要改時間，報表未齊",
+    )
+    client.post(
+        f"/api/inbox/threads/{t_internal['thread_id']}/reply",
+        json={
+            "body_text": "會計話你哋照喺備用金扣就OK，下次唔好接🙏🏻",
+            "record_only": True,
+        },
+    )
+
     add_style_sample(
         channel="gmail",
         customer_snippet="Corporate bulk inquiry",
@@ -867,9 +885,14 @@ def test_ycloud_coexistence_webhook_echo_history_and_continuous_learning(isolate
         staff_name="CS Email",
         language="en",
     )
-    r_learn_wa = client.post("/api/inbox/whatsapp/learn-style")
+    r_learn_wa = client.post("/api/inbox/whatsapp/learn-style?reset_existing=true")
     assert r_learn_wa.status_code == 200
     assert r_learn_wa.json()["learned"] >= 1
+    assert r_learn_wa.json()["skipped_internal"] >= 1
+
+    wa_samples = list_style_samples(channel="whatsapp")
+    assert wa_samples
+    assert all("備用金" not in s["staff_reply"] and "下次唔好" not in s["staff_reply"] for s in wa_samples)
 
     wa_ctx = search_relevant_context("訂單確認", channel="whatsapp")
     gm_ctx = search_relevant_context("Corporate bulk inquiry", channel="gmail")

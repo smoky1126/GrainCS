@@ -593,39 +593,170 @@ def list_style_samples(channel: str = "", limit: int = 80) -> list[dict[str, Any
     return [dict(r) for r in rows]
 
 
-def learn_style_from_whatsapp_threads(max_samples: int = 40) -> dict[str, Any]:
-    """Mine real Customer Question -> Staff Reply Q&A pairs from synced WhatsApp conversations
-    in SQLite and store them strictly under channel='whatsapp' (separate from Gmail email tone).
+# Phrases that strongly indicate internal staff-to-staff, shop-ops, kitchen, accounting, or driver chatter
+# (NEVER let AI imitate internal staff language when replying to real customers!)
+INTERNAL_STAFF_CHAT_PHRASES = (
+    "個客",
+    "客人話",
+    "客人冇",
+    "客人想要",
+    "客人有沒",
+    "同客人講",
+    "個客人",
+    "你哋",
+    "你地",
+    "備用金",
+    "會計",
+    "報表",
+    "食環",
+    "下次唔好",
+    "開過張",
+    "按錯",
+    "入錯",
+    "未fulfill",
+    "fulfill",
+    "mark返",
+    "mark落",
+    "師傅",
+    "司機車牌",
+    "入單",
+    "咁都有得嘈",
+    "唔滿意報",
+    "老闆",
+    "經理",
+    "同事",
+    "寫字樓",
+    "出糧",
+    "返工",
+    "放假",
+    "更表",
+    "貨van",
+    "lalamove",
+)
+
+INTERNAL_CONTACT_NAME_TOKENS = (
+    "分店",
+    "門市",
+    "廚房",
+    "師傅",
+    "會計",
+    "司機",
+    "同事",
+    "寫字樓",
+    "工場",
+    "貨倉",
+    "供應商",
+    "staff",
+    "shop",
+    "store",
+    "kitchen",
+    "driver",
+    "supplier",
+    "vendor",
+    "office",
+    "admin",
+    "manager",
+    "hr",
+    "acct",
+    "accounting",
+    "spk",
+    "tks",
+    "tst",
+    "hku",
+    "wc",
+)
+
+
+def _is_internal_contact_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    if not low:
+        return False
+    # Phonebook entries tagged like "(Vendor) Name" or "[Shop] Name" are usually B2B/suppliers/internal
+    if low.startswith(("(", "（", "[")):
+        return True
+    return any(tok in low for tok in INTERNAL_CONTACT_NAME_TOKENS)
+
+
+def _looks_like_internal_staff_message(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    if any(p in low for p in INTERNAL_STAFF_CHAT_PHRASES):
+        return True
+    # Lists of 3+ raw 5-digit order IDs (e.g. "14234, 14846, 14627...") are internal fulfillment checklists
+    if len(re.findall(r"\b\d{5}\b", low)) >= 3:
+        return True
+    return False
+
+
+async def learn_style_from_whatsapp_threads(
+    settings: AppSettings | None = None,
+    max_samples: int = 50,
+    reset_existing: bool = True,
+) -> dict[str, Any]:
+    """Mine real, polite CUSTOMER-FACING `Customer Question -> CS Reply` Q&A pairs from synced
+    WhatsApp conversations in SQLite, strictly excluding:
+      - Self-chat threads (own WhatsApp business number)
+      - Internal shop / kitchen / driver / supplier threads
+      - Staff-to-staff jargon / operational checklists / venting
+    Prioritizes threads matched to verified Shopify customers and optionally runs a Gemini
+    quality gatekeeper pass to guarantee every saved sample is genuinely customer-facing!
     """
-    learned = 0
+    own_digits = re.sub(r"\D", "", (settings.ycloud_whatsapp_from if settings else "") or "")
     scanned_threads = 0
+    scanned_messages = 0
+    skipped_internal = 0
 
     with get_conn() as conn:
-        existing_rows = conn.execute(
-            "SELECT staff_reply FROM inbox_style_samples WHERE LOWER(channel) = 'whatsapp'"
-        ).fetchall()
-        seen_keys = {
-            re.sub(r"\s+", "", str(r["staff_reply"] or "")[:70]).lower()
-            for r in existing_rows
-        }
+        if reset_existing:
+            conn.execute("DELETE FROM inbox_style_samples WHERE LOWER(channel) = 'whatsapp'")
+            seen_keys: set[str] = set()
+        else:
+            existing_rows = conn.execute(
+                "SELECT staff_reply FROM inbox_style_samples WHERE LOWER(channel) = 'whatsapp'"
+            ).fetchall()
+            seen_keys = {
+                re.sub(r"\s+", "", str(r["staff_reply"] or "")[:70]).lower()
+                for r in existing_rows
+            }
 
+        # Prioritize verified Shopify customers (matched_order_id != '') first, then other customer threads
         wa_threads = conn.execute(
             """
-            SELECT id FROM inbox_threads
-            WHERE channel = 'whatsapp'
+            SELECT t.id, t.customer_name, t.customer_phone, t.customer_handle, t.matched_order_id,
+                   (SELECT COUNT(*) FROM inbox_messages m WHERE m.thread_id = t.id) AS msg_cnt
+            FROM inbox_threads t
+            WHERE t.channel = 'whatsapp'
               AND EXISTS (
                   SELECT 1 FROM inbox_messages m
-                  WHERE m.thread_id = inbox_threads.id AND m.direction = 'out'
+                  WHERE m.thread_id = t.id AND m.direction = 'out'
               )
-            ORDER BY last_message_at DESC
-            LIMIT 200
+            ORDER BY CASE WHEN t.matched_order_id != '' THEN 0 ELSE 1 END,
+                     t.last_message_at DESC
+            LIMIT 450
             """
         ).fetchall()
 
         candidates: list[dict[str, str]] = []
+        pool_target = min(max_samples * 2, 110)
+
         for th in wa_threads:
-            if len(candidates) >= max_samples:
+            if len(candidates) >= pool_target:
                 break
+            th_phone = re.sub(r"\D", "", str(th["customer_handle"] or th["customer_phone"] or ""))
+            if own_digits and th_phone and (th_phone == own_digits or th_phone.endswith(own_digits[-8:])):
+                skipped_internal += 1
+                continue
+
+            is_verified_customer = bool(str(th["matched_order_id"] or "").strip())
+            cname = str(th["customer_name"] or "").strip()
+            msg_cnt = int(th["msg_cnt"] or 0)
+
+            # High-volume 1-on-1 threads (>65 msgs) without a Shopify order match are almost always staff/shops
+            if not is_verified_customer and (_is_internal_contact_name(cname) or msg_cnt > 65):
+                skipped_internal += 1
+                continue
+
             scanned_threads += 1
             msgs = conn.execute(
                 """
@@ -636,19 +767,32 @@ def learn_style_from_whatsapp_threads(max_samples: int = 40) -> dict[str, Any]:
                 """,
                 (int(th["id"]),),
             ).fetchall()
+            scanned_messages += len(msgs)
+
+            # Thread-level sanity check: if the conversation itself has >= 2 internal staff markers, skip whole thread
+            internal_hits = sum(1 for m in msgs if _looks_like_internal_staff_message(str(m["body_text"] or "")))
+            if not is_verified_customer and internal_hits >= 2:
+                skipped_internal += 1
+                continue
 
             last_customer_q = ""
+            per_thread_added = 0
             for m in msgs:
                 body = str(m["body_text"] or "").strip()
-                if not body or body.startswith("[") and body.endswith("]"):
+                if not body or (body.startswith("[") and body.endswith("]")):
                     continue
                 if "unsupported" in body.lower() or "暫不支援預覽" in body:
                     continue
                 if m["direction"] == "in":
                     last_customer_q = body
                 elif m["direction"] == "out":
-                    # Skip trivial 1-word acknowledgements; keep substantive CS replies
-                    if len(body) < 18:
+                    if len(body) < 18 or per_thread_added >= 2:
+                        continue
+                    if _looks_like_internal_staff_message(body) or _looks_like_internal_staff_message(last_customer_q):
+                        skipped_internal += 1
+                        continue
+                    # Skip replies that are just forwarded image/URL without text
+                    if body.startswith("[圖片]") and len(body) < 30:
                         continue
                     dedup_key = re.sub(r"\s+", "", body[:70]).lower()
                     if dedup_key in seen_keys:
@@ -659,14 +803,52 @@ def learn_style_from_whatsapp_threads(max_samples: int = 40) -> dict[str, Any]:
                         {
                             "customer_snippet": (last_customer_q or "WhatsApp 客人查詢")[:220],
                             "staff_reply": body[:800],
-                            "staff_name": str(m["sender_name"] or "WhatsApp CS")[:60],
+                            "staff_name": "WhatsApp CS",
                             "language": "zh" if has_cjk else "en",
                         }
                     )
-                    if len(candidates) >= max_samples:
+                    per_thread_added += 1
+                    if len(candidates) >= pool_target:
                         break
 
-    for item in candidates:
+    # Optional Gemini Quality Gatekeeper: keep ONLY genuine, polite customer-facing CS replies
+    selected = candidates[:max_samples]
+    ai_filtered = False
+    if settings and gemini_is_configured(settings) and len(candidates) >= 4:
+        try:
+            numbered = "\n".join(
+                f"{idx}: 問={c['customer_snippet'][:100]} | 答={c['staff_reply'][:220]}"
+                for idx, c in enumerate(candidates[:80])
+            )
+            prompt = (
+                "以下是從烘焙店 WhatsApp 對話提取的『問｜答』候選清單。\n"
+                "請嚴格篩選，只保留**真正由客服禮貌回覆『真實顧客』的優質示範**（例如查詢蛋糕、麵包、取貨、送貨、付款、改單、生日牌、分店資訊）。\n"
+                "**必須剔除**任何：分店內部同事溝通、廚房/師傅對話、會計/報表、司機/供應商聯絡、背後討論客人、抱怨或不禮貌內容、缺乏上下文的單句。\n"
+                f"請只回傳保留項目的索引編號 JSON 陣列（最多 {max_samples} 個），例如 [0, 3, 5]："
+                f"\n\n{numbered}"
+            )
+            raw, _ = await generate_gemini_content(
+                settings,
+                parts=[{"text": prompt}],
+                response_mime_type="application/json",
+                temperature=0.0,
+                timeout=45.0,
+            )
+            keep_ids = json.loads(raw)
+            if isinstance(keep_ids, list):
+                valid = [
+                    candidates[int(i)]
+                    for i in keep_ids
+                    if isinstance(i, int) and 0 <= i < len(candidates)
+                ]
+                if valid:
+                    selected = valid[:max_samples]
+                    ai_filtered = True
+        except Exception:
+            selected = candidates[:max_samples]
+
+    learned = 0
+    for item in selected:
         add_style_sample(
             channel="whatsapp",
             customer_snippet=item["customer_snippet"],
@@ -679,6 +861,9 @@ def learn_style_from_whatsapp_threads(max_samples: int = 40) -> dict[str, Any]:
     return {
         "learned": learned,
         "scanned_threads": scanned_threads,
+        "scanned_messages": scanned_messages,
+        "skipped_internal": skipped_internal,
+        "ai_curated": ai_filtered,
         "channel": "whatsapp",
         "status": "ok",
     }
@@ -923,6 +1108,57 @@ def search_relevant_context(
         top_styles = scored_styles[:style_limit]
     else:
         top_styles = []
+
+    # Also search deeper across ALL verified customer-only historical CS replies in SQLite for this channel
+    # (strictly excluding internal staff/shop/supplier threads & internal jargon!)
+    fam = _style_channel_family(channel)
+    if fam and tokens:
+        seen_replies = {re.sub(r"\s+", "", str(s.get("staff_reply") or "")[:60]).lower() for s in top_styles}
+        with get_conn() as conn:
+            hist_rows = conn.execute(
+                """
+                SELECT m.thread_id, m.body_text, m.sender_name, t.customer_name, t.matched_order_id
+                FROM inbox_messages m
+                JOIN inbox_threads t ON t.id = m.thread_id
+                WHERE t.channel = ?
+                  AND m.direction = 'out'
+                  AND LENGTH(m.body_text) >= 18
+                ORDER BY m.id DESC
+                LIMIT 600
+                """,
+                ("gmail" if fam == "gmail" else "whatsapp",),
+            ).fetchall()
+
+        scored_hist: list[tuple[int, dict[str, Any]]] = []
+        for hr in hist_rows:
+            body = str(hr["body_text"] or "").strip()
+            cname = str(hr["customer_name"] or "").strip()
+            is_verified = bool(str(hr["matched_order_id"] or "").strip())
+            if not is_verified and _is_internal_contact_name(cname):
+                continue
+            if _looks_like_internal_staff_message(body):
+                continue
+            sc = _score(body)
+            if sc <= 0:
+                continue
+            dkey = re.sub(r"\s+", "", body[:60]).lower()
+            if dkey in seen_replies:
+                continue
+            seen_replies.add(dkey)
+            scored_hist.append(
+                (
+                    sc,
+                    {
+                        "channel": fam,
+                        "customer_snippet": "過往相關客人查詢",
+                        "staff_reply": body[:600],
+                        "staff_name": str(hr["sender_name"] or "CS"),
+                    },
+                )
+            )
+        scored_hist.sort(key=lambda x: x[0], reverse=True)
+        if scored_hist:
+            top_styles = (top_styles[: max(style_limit - 2, 3)] + [item for _, item in scored_hist[:2]])[:style_limit]
 
     return {
         "kb_entries": top_kb,

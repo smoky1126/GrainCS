@@ -427,7 +427,14 @@ export const api = {
     apiFetch<{ learned: number; status: string }>('/api/inbox/gmail/learn-style', { method: 'POST' }),
 
   learnWhatsappStyle: () =>
-    apiFetch<{ learned: number; scanned_threads: number; status: string }>('/api/inbox/whatsapp/learn-style', {
+    apiFetch<{
+      learned: number
+      scanned_threads: number
+      scanned_messages?: number
+      skipped_internal?: number
+      ai_curated?: boolean
+      status: string
+    }>('/api/inbox/whatsapp/learn-style?reset_existing=true', {
       method: 'POST',
     }),
 

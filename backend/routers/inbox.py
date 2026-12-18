@@ -657,12 +657,17 @@ def delete_product_endpoint(
 
 
 @router.post("/whatsapp/learn-style")
-def trigger_whatsapp_learn_style(
-    max_samples: int = Query(default=40, ge=5, le=80),
+async def trigger_whatsapp_learn_style(
+    max_samples: int = Query(default=50, ge=5, le=80),
+    reset_existing: bool = Query(default=True),
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
-    """Learn authentic WhatsApp CS tone separately from synced WhatsApp Q&A conversations."""
-    return learn_style_from_whatsapp_threads(max_samples=max_samples)
+    """Learn authentic customer-facing WhatsApp CS tone (strictly excluding internal staff/shop chats)."""
+    return await learn_style_from_whatsapp_threads(
+        settings=get_settings(),
+        max_samples=max_samples,
+        reset_existing=reset_existing,
+    )
 
 
 @router.get("/style-samples")
