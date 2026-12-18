@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BookOpen,
@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Upload,
   Users,
 } from 'lucide-react'
 import { api } from '../api'
@@ -61,6 +62,7 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
   const [disconnectOpen, setDisconnectOpen] = useState(false)
   const [dismissOpen, setDismissOpen] = useState(false)
   const [zoomImgUrl, setZoomImgUrl] = useState<string | null>(null)
+  const contactFileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     if (!dismissOpen) return
@@ -180,6 +182,20 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
       }
     },
     onError: (err) => toast.error(`同步聯絡人失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
+  const importContactsMut = useMutation({
+    mutationFn: api.importWhatsappContacts,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      if (activeThreadId) {
+        qc.invalidateQueries({ queryKey: ['inbox-thread', activeThreadId] })
+      }
+      toast.success(
+        `已匯入 ${res.contacts_imported} 位手機聯絡人，立即更新了 ${res.threads_updated} 個 WhatsApp 對話名稱！`,
+      )
+    },
+    onError: (err) => toast.error(`匯入通訊錄失敗：${err instanceof Error ? err.message : String(err)}`),
   })
 
   const disconnectGmailMut = useMutation({
@@ -381,16 +397,39 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
             ) : null}
 
             {meta?.channels.whatsapp_connected && (
-              <button
-                type="button"
-                disabled={syncWaContactsMut.isPending}
-                onClick={() => syncWaContactsMut.mutate()}
-                title="從 YCloud 聯絡人與 Shopify 訂單同步 WhatsApp 真實姓名"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
-              >
-                <Users className={`h-3.5 w-3.5 text-emerald-700 ${syncWaContactsMut.isPending ? 'animate-pulse' : ''}`} />
-                {syncWaContactsMut.isPending ? '同步中…' : '同步聯絡人'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={syncWaContactsMut.isPending}
+                  onClick={() => syncWaContactsMut.mutate()}
+                  title="從手機通訊錄、YCloud 與 Shopify 訂單同步 WhatsApp 真實姓名並清理空白訊息"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
+                >
+                  <Users className={`h-3.5 w-3.5 text-emerald-700 ${syncWaContactsMut.isPending ? 'animate-pulse' : ''}`} />
+                  {syncWaContactsMut.isPending ? '同步中…' : '同步聯絡人'}
+                </button>
+                <input
+                  ref={contactFileInputRef}
+                  type="file"
+                  accept=".vcf,.vcard,.csv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) importContactsMut.mutate(f)
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={importContactsMut.isPending}
+                  onClick={() => contactFileInputRef.current?.click()}
+                  title="上載 iPhone / Android 匯出的 .vcf 或 .csv 通訊錄，私密儲存於本機資料庫並自動顯示聯絡人名稱"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
+                >
+                  <Upload className="h-3.5 w-3.5 text-emerald-700" />
+                  {importContactsMut.isPending ? '匯入中…' : '匯入通訊錄'}
+                </button>
+              </>
             )}
 
             <button

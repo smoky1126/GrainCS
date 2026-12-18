@@ -396,6 +396,27 @@ export const api = {
       method: 'POST',
     }),
 
+  importWhatsappContacts: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const headers = new Headers()
+    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
+    const res = await fetch('/api/inbox/whatsapp/import-contacts', {
+      method: 'POST',
+      headers,
+      body: fd,
+    })
+    if (!res.ok) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`)
+    }
+    return res.json() as Promise<{
+      contacts_imported: number
+      threads_updated: number
+      total_saved_contacts: number
+      status: string
+    }>
+  },
+
   disconnectGmail: () =>
     apiFetch<{ disconnected: boolean; cleared_threads: number }>('/api/inbox/gmail/disconnect?clear_threads=true', {
       method: 'POST',

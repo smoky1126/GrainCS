@@ -7,7 +7,10 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import quopri
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -232,6 +235,273 @@ def _is_phone_like_name(val: str) -> bool:
     return stripped.isdigit() and len(stripped) >= 6
 
 
+def _normalize_contact_phone_digits(raw: str) -> tuple[str, str]:
+    """Return (canonical_digits, tail_8_digits) for matching HK & international phone numbers."""
+    digits = re.sub(r"\D", "", raw or "")
+    if not digits or len(digits) < 7:
+        return "", ""
+    # Strip common international 00 prefix (e.g. 00852...)
+    if digits.startswith("00") and len(digits) > 10:
+        digits = digits[2:]
+    if len(digits) == 8 and digits[0] in {"2", "3", "4", "5", "6", "7", "8", "9"}:
+        digits = "852" + digits
+    tail = digits[-8:] if len(digits) >= 8 else digits
+    return digits, tail
+
+
+def lookup_saved_contact(phone: str) -> dict[str, str] | None:
+    """Look up a phone number in locally imported phone contacts (`inbox_contacts`)."""
+    digits, tail = _normalize_contact_phone_digits(phone)
+    if not digits:
+        return None
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT display_name, email FROM inbox_contacts WHERE phone_digits = ? LIMIT 1",
+                (digits,),
+            ).fetchone()
+            if not row and tail:
+                row = conn.execute(
+                    "SELECT display_name, email FROM inbox_contacts WHERE phone_tail = ? LIMIT 1",
+                    (tail,),
+                ).fetchone()
+        if row and str(row["display_name"] or "").strip():
+            return {
+                "display_name": str(row["display_name"]).strip(),
+                "email": str(row["email"] or "").strip().lower(),
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _decode_vcard_value(params_upper: str, raw_val: str) -> str:
+    val = raw_val.strip()
+    if "QUOTED-PRINTABLE" in params_upper:
+        try:
+            val = quopri.decodestring(val.encode("utf-8", errors="ignore")).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+    # Unescape RFC 6350 backslash escapes (\, \; \\ \n)
+    val = val.replace("\\n", " ").replace("\\N", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+    return re.sub(r"\s+", " ", val).strip()
+
+
+def parse_contacts_file(content: bytes, filename: str = "") -> list[dict[str, str]]:
+    """Parse phone contacts from iPhone/iCloud/Android vCard (.vcf) or Google Contacts (.csv).
+    Returns list of dicts: {phone_digits, phone_tail, display_name, email}.
+    """
+    text = content.decode("utf-8-sig", errors="replace")
+    fname_low = (filename or "").lower()
+    out: list[dict[str, str]] = []
+
+    if "BEGIN:VCARD" in text.upper() or fname_low.endswith((".vcf", ".vcard")):
+        # Handle quoted-printable soft line breaks before standard RFC line unfolding
+        unfolded = re.sub(r"=\r?\n", "", text)
+        unfolded = re.sub(r"\r?\n[ \t]", "", unfolded)
+        blocks = re.findall(r"BEGIN:VCARD([\s\S]*?)END:VCARD", unfolded, flags=re.I)
+
+        for block in blocks:
+            fn = ""
+            n_fallback = ""
+            org_fallback = ""
+            phones: list[str] = []
+            email_val = ""
+
+            for raw_line in block.splitlines():
+                line = raw_line.strip()
+                if not line or ":" not in line:
+                    continue
+                prop_part, val_part = line.split(":", 1)
+                # Strip Apple vCard grouping prefix like "item1.TEL" -> "TEL"
+                prop_clean = prop_part.split(".", 1)[1] if "." in prop_part.split(";", 1)[0] else prop_part
+                prop_upper = prop_clean.upper()
+                prop_name = prop_upper.split(";", 1)[0].strip()
+
+                if prop_name == "FN":
+                    cand = _decode_vcard_value(prop_upper, val_part)
+                    if cand:
+                        fn = cand
+                elif prop_name == "N":
+                    parts = [_decode_vcard_value(prop_upper, p) for p in val_part.split(";")]
+                    # N:Last;First;Middle;Prefix;Suffix
+                    last_p = parts[0] if len(parts) > 0 else ""
+                    first_p = parts[1] if len(parts) > 1 else ""
+                    joined = " ".join(p for p in (first_p, last_p) if p).strip()
+                    if joined:
+                        n_fallback = joined
+                elif prop_name == "ORG":
+                    org_parts = [_decode_vcard_value(prop_upper, p) for p in val_part.split(";") if p.strip()]
+                    if org_parts:
+                        org_fallback = " ".join(org_parts).strip()
+                elif prop_name == "TEL":
+                    tel_val = re.sub(r"^tel:", "", val_part.strip(), flags=re.I)
+                    if tel_val:
+                        phones.append(tel_val)
+                elif prop_name == "EMAIL" and not email_val:
+                    em = _decode_vcard_value(prop_upper, val_part).lower()
+                    if "@" in em:
+                        email_val = em
+
+            display_name = fn or n_fallback or org_fallback
+            if not display_name or _is_phone_like_name(display_name):
+                continue
+            for ph in phones:
+                digits, tail = _normalize_contact_phone_digits(ph)
+                if digits:
+                    out.append(
+                        {
+                            "phone_digits": digits,
+                            "phone_tail": tail,
+                            "display_name": display_name,
+                            "email": email_val,
+                        }
+                    )
+        return out
+
+    # Fallback: CSV (Google Contacts export or simple Name,Phone CSV)
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return out
+    fields = list(reader.fieldnames)
+    phone_cols = [f for f in fields if any(k in f.lower() for k in ("phone", "tel", "mobile", "電話", "手機"))]
+    email_cols = [f for f in fields if "mail" in f.lower() or "電郵" in f]
+    for row in reader:
+        name = ""
+        for k in ("Name", "Full Name", "Display Name", "姓名", "聯絡人", "Nickname"):
+            if row.get(k) and str(row[k]).strip():
+                name = str(row[k]).strip()
+                break
+        if not name:
+            first = str(row.get("First Name") or row.get("Given Name") or "").strip()
+            last = str(row.get("Last Name") or row.get("Family Name") or "").strip()
+            name = " ".join(p for p in (first, last) if p).strip()
+        if not name:
+            name = str(row.get("Organization Name") or row.get("Organization 1 - Name") or row.get("Company") or "").strip()
+        if not name or _is_phone_like_name(name):
+            continue
+
+        email_val = ""
+        for ec in email_cols:
+            v = str(row.get(ec) or "").strip().lower()
+            if "@" in v:
+                email_val = v.split(":::")[0].strip()
+                break
+
+        for pc in phone_cols:
+            raw_cell = str(row.get(pc) or "").strip()
+            if not raw_cell:
+                continue
+            for piece in re.split(r":::|[,;/\n]", raw_cell):
+                digits, tail = _normalize_contact_phone_digits(piece)
+                if digits:
+                    out.append(
+                        {
+                            "phone_digits": digits,
+                            "phone_tail": tail,
+                            "display_name": name,
+                            "email": email_val,
+                        }
+                    )
+    return out
+
+
+def import_phone_contacts(
+    content: bytes,
+    filename: str = "",
+    actor_email: str = "",
+) -> dict[str, Any]:
+    """Import phone address-book contacts (.vcf / .csv) into SQLite `inbox_contacts`
+    and immediately rename all matching WhatsApp threads in `inbox_threads`.
+    """
+    parsed = parse_contacts_file(content, filename)
+    now = utc_now_iso()
+    deduped: dict[str, dict[str, str]] = {}
+    for item in parsed:
+        deduped[item["phone_digits"]] = item
+
+    threads_updated = 0
+    total_saved = 0
+    with get_conn() as conn:
+        for item in deduped.values():
+            conn.execute(
+                """
+                INSERT INTO inbox_contacts (phone_digits, phone_tail, display_name, email, source, updated_at)
+                VALUES (?, ?, ?, ?, 'phone_import', ?)
+                ON CONFLICT(phone_digits) DO UPDATE SET
+                    phone_tail = excluded.phone_tail,
+                    display_name = excluded.display_name,
+                    email = CASE WHEN excluded.email != '' THEN excluded.email ELSE inbox_contacts.email END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    item["phone_digits"],
+                    item["phone_tail"],
+                    item["display_name"],
+                    item["email"],
+                    now,
+                ),
+            )
+
+        # Build fast lookup maps from all saved contacts
+        all_contacts = conn.execute(
+            "SELECT phone_digits, phone_tail, display_name, email FROM inbox_contacts"
+        ).fetchall()
+        total_saved = len(all_contacts)
+        by_digits = {str(r["phone_digits"]): dict(r) for r in all_contacts}
+        by_tail = {str(r["phone_tail"]): dict(r) for r in all_contacts if r["phone_tail"]}
+
+        # Immediately apply phone contact names to all matching WhatsApp threads
+        wa_threads = conn.execute(
+            "SELECT id, external_thread_id, customer_name, customer_phone, customer_handle, customer_email "
+            "FROM inbox_threads WHERE channel = 'whatsapp'"
+        ).fetchall()
+        for th in wa_threads:
+            raw_phone = (
+                str(th["customer_handle"] or "")
+                or str(th["customer_phone"] or "")
+                or str(th["external_thread_id"] or "").replace("wa_", "")
+            )
+            digits, tail = _normalize_contact_phone_digits(raw_phone)
+            hit = by_digits.get(digits) or (by_tail.get(tail) if tail else None)
+            if not hit:
+                continue
+            new_name = str(hit["display_name"]).strip()
+            new_email = str(th["customer_email"] or "").strip() or str(hit["email"] or "").strip().lower()
+            if new_name != str(th["customer_name"] or "").strip() or new_email != str(th["customer_email"] or "").strip():
+                conn.execute(
+                    """
+                    UPDATE inbox_threads
+                    SET customer_name = ?,
+                        customer_email = CASE WHEN ? != '' THEN ? ELSE customer_email END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_name, new_email, new_email, now, int(th["id"])),
+                )
+                threads_updated += 1
+
+        log_audit(
+            conn,
+            actor_email=actor_email,
+            action="inbox_contacts_imported",
+            target_type="inbox_contacts",
+            target_id=filename or "upload",
+            after={
+                "contacts_imported": len(deduped),
+                "threads_updated": threads_updated,
+                "total_saved": total_saved,
+            },
+        )
+
+    return {
+        "contacts_imported": len(deduped),
+        "threads_updated": threads_updated,
+        "total_saved_contacts": total_saved,
+        "status": "ok",
+    }
+
+
 def upsert_inbound_message(
     *,
     channel: str,
@@ -283,6 +553,13 @@ def upsert_inbound_message(
         m_hk = re.search(r"(?:\+?852[\s-]?)?([5689]\d{3}[\s-]?\d{4})\b", final_body)
         if m_hk:
             final_phone = normalize_hk_phone(m_hk.group(1))
+
+    # Priority 1 for WhatsApp: exact phone contact name from locally imported phone address book
+    saved_contact = lookup_saved_contact(customer_handle or final_phone) if channel == "whatsapp" else None
+    if saved_contact:
+        final_name = saved_contact["display_name"]
+        if not final_email and saved_contact.get("email"):
+            final_email = saved_contact["email"]
 
     is_proof = detect_payment_proof(subject, final_body, atts)
     matched = find_matching_orders(

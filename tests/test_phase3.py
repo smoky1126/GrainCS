@@ -764,3 +764,54 @@ def test_ycloud_coexistence_webhook_echo_history_and_continuous_learning(isolate
     r_sync_c = client.post("/api/inbox/whatsapp/sync-contacts")
     assert r_sync_c.status_code == 200
     assert r_sync_c.json()["status"] == "ok"
+
+    # 8. Phone vCard (.vcf) contact import renames existing WhatsApp chats & auto-names future chats!
+    t_phone_only = upsert_inbound_message(
+        channel="whatsapp",
+        external_thread_id="wa_85261112222",
+        external_message_id="wa_po_1",
+        sender_name="+852 6111 2222",
+        sender_address="+85261112222",
+        customer_phone="+852 6111 2222",
+        customer_handle="+85261112222",
+        body_text="Hi, order inquiry",
+    )
+    sample_vcf = (
+        "BEGIN:VCARD\r\n"
+        "VERSION:3.0\r\n"
+        "FN:(Cafe) Demo Contact\r\n"
+        "item1.TEL;type=CELL:+852 6111 2222\r\n"
+        "EMAIL;type=INTERNET:demo.contact@example.com\r\n"
+        "END:VCARD\r\n"
+        "BEGIN:VCARD\r\n"
+        "VERSION:3.0\r\n"
+        "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E9=99=B3=E5=A4=A7=E6=96=87\r\n"
+        "TEL:9222 3333\r\n"
+        "END:VCARD\r\n"
+    ).encode("utf-8")
+    r_imp = client.post(
+        "/api/inbox/whatsapp/import-contacts",
+        files={"file": ("contacts.vcf", sample_vcf, "text/vcard")},
+    )
+    assert r_imp.status_code == 200
+    imp_json = r_imp.json()
+    assert imp_json["contacts_imported"] == 2
+    assert imp_json["threads_updated"] >= 1
+
+    det_renamed = client.get(f"/api/inbox/threads/{t_phone_only['thread_id']}").json()["thread"]
+    assert det_renamed["customer_name"] == "(Cafe) Demo Contact"
+    assert det_renamed["customer_email"] == "demo.contact@example.com"
+
+    # Future inbound message from Chinese phone contact automatically gets their phone-book name!
+    t_future = upsert_inbound_message(
+        channel="whatsapp",
+        external_thread_id="wa_85292223333",
+        external_message_id="wa_fut_1",
+        sender_name="+852 9222 3333",
+        sender_address="+85292223333",
+        customer_phone="+852 9222 3333",
+        customer_handle="+85292223333",
+        body_text="想訂麵包",
+    )
+    det_fut = client.get(f"/api/inbox/threads/{t_future['thread_id']}").json()["thread"]
+    assert det_fut["customer_name"] == "陳大文"

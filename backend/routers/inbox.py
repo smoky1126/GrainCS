@@ -30,6 +30,7 @@ from backend.services.inbox_service import (
     dismiss_or_block_thread,
     find_matching_orders,
     get_thread_detail,
+    import_phone_contacts,
     list_blocked_senders,
     list_threads,
     record_outbound_message,
@@ -495,8 +496,26 @@ def trigger_gmail_cleanup(
 async def trigger_whatsapp_sync_contacts(
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
-    """Sync real WhatsApp contact names from YCloud Contacts directory + Shopify orders DB."""
+    """Sync real WhatsApp contact names from phone book + YCloud Contacts directory + Shopify orders DB."""
     return await sync_ycloud_contact_names(get_settings())
+
+
+@router.post("/whatsapp/import-contacts")
+async def import_whatsapp_phone_contacts_endpoint(
+    file: UploadFile = File(...),
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Import phone address-book contacts (.vcf vCard from iPhone/iCloud or .csv from Google Contacts)
+    into local SQLite and immediately rename matching WhatsApp chats.
+    """
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上載檔案為空")
+    return import_phone_contacts(
+        content=content,
+        filename=file.filename or "contacts.vcf",
+        actor_email=user.email,
+    )
 
 
 @router.post("/gmail/learn-style")

@@ -24,6 +24,7 @@ from backend.db import get_conn, utc_now_iso
 from backend.services.inbox_service import (
     _is_phone_like_name,
     find_matching_orders,
+    lookup_saved_contact,
     record_outbound_message,
     upsert_inbound_message,
 )
@@ -227,6 +228,12 @@ def _record_phone_echo(
     phone_disp = normalize_hk_phone(clean_digits)
     now = created_at or utc_now_iso()
     is_old = resolve_if_old and _is_older_than_days(now, days=7)
+    saved_contact = lookup_saved_contact(clean_digits)
+    resolved_cust_name = (
+        (saved_contact["display_name"] if saved_contact else "")
+        or customer_name
+        or phone_disp
+    )
 
     with get_conn() as conn:
         row = conn.execute(
@@ -245,7 +252,7 @@ def _record_phone_echo(
                 """,
                 (
                     ext_thread,
-                    customer_name or phone_disp,
+                    resolved_cust_name,
                     phone_disp,
                     _normalize_e164(clean_digits),
                     "resolved" if is_old else "pending",
@@ -649,17 +656,26 @@ async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 30) 
             new_email = cur_email
             source = ""
 
+            # Priority 0: Locally imported phone address book (exact iPhone/Android contact name!)
+            saved_c = lookup_saved_contact(raw_phone)
+            if saved_c and saved_c.get("display_name"):
+                new_name = saved_c["display_name"]
+                source = "phone_book"
+                if not new_email and saved_c.get("email"):
+                    new_email = saved_c["email"]
+
             # Priority 1: YCloud Contacts directory (includes WhatsApp profile & synced phone address book names)
-            for k in keys:
-                hit = ycloud_map.get(k)
-                if hit:
-                    if hit.get("name") and not _is_phone_like_name(hit["name"]):
-                        new_name = hit["name"]
-                        source = "ycloud"
-                    if not new_email and hit.get("email"):
-                        new_email = hit["email"]
-                    if new_name:
-                        break
+            if not new_name:
+                for k in keys:
+                    hit = ycloud_map.get(k)
+                    if hit:
+                        if hit.get("name") and not _is_phone_like_name(hit["name"]):
+                            new_name = hit["name"]
+                            source = "ycloud"
+                        if not new_email and hit.get("email"):
+                            new_email = hit["email"]
+                        if new_name:
+                            break
 
             # Priority 2: Previously received non-phone sender_name inside inbox_messages (e.g. 'Drew')
             if not new_name and _is_phone_like_name(cur_name):
@@ -685,11 +701,11 @@ async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 30) 
                     if not new_email and matched[0].get("customer_email"):
                         new_email = str(matched[0]["customer_email"]).strip().lower()
 
-            # Only update if we found a real name (and either current name is phone-like or YCloud has a newer name)
+            # Only update if we found a real name (and either current name is phone-like or phone_book/YCloud has a real name)
             should_update_name = bool(
                 new_name
                 and new_name != cur_name
-                and (_is_phone_like_name(cur_name) or source == "ycloud")
+                and (_is_phone_like_name(cur_name) or source in {"phone_book", "ycloud"})
             )
             should_update_email = bool(new_email and new_email != cur_email)
 
