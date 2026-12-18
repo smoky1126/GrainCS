@@ -81,6 +81,25 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   })
 
+  const importCatalogMut = useMutation({
+    mutationFn: api.importProductCatalog,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-products'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success(`已從「${res.filename}」匯入 ${res.imported} 項產品至 AI 產品目錄！`)
+    },
+    onError: (err) => toast.error(`匯入產品目錄失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
+  const delProdMut = useMutation({
+    mutationFn: api.deleteProduct,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['inbox-products'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.info('已移除產品目錄項目')
+    },
+  })
+
   const saveKbMut = useMutation({
     mutationFn: () =>
       api.saveKbEntry({
@@ -203,7 +222,7 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
         <div className="px-6 py-3 border-b border-[#E7E1D8]/80 bg-[#FAF8F5] flex flex-wrap items-center gap-1.5 shrink-0">
           {[
             { id: 'kb' as const, label: `快捷回覆與 FAQ (${meta?.counts.kb_entries ?? 0})` },
-            { id: 'products' as const, label: `Shopify 產品 (${meta?.counts.shopify_products ?? 0})` },
+            { id: 'products' as const, label: `產品目錄 (${meta?.counts.shopify_products ?? 0})` },
             { id: 'style' as const, label: `客服語氣範本 (${meta?.counts.style_samples ?? 0})` },
           ].map((t) => (
             <button
@@ -333,50 +352,92 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
                 <input
                   value={prodSearch}
                   onChange={(e) => setProdSearch(e.target.value)}
-                  placeholder="搜尋 Shopify 產品名稱、成分或標籤…"
-                  className="flex-1 rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs focus:bg-white focus:border-amber-500 focus:outline-none"
+                  placeholder="搜尋麵包、蛋糕、成分或價格…"
+                  className="flex-1 min-w-[160px] rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs focus:bg-white focus:border-amber-500 focus:outline-none"
                 />
+                <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-800 hover:bg-[#FAF8F5] cursor-pointer shrink-0">
+                  <Upload className="h-3.5 w-3.5 text-amber-700" />
+                  <span>{importCatalogMut.isPending ? 'AI 解析目錄中…' : '匯入目錄 (PDF/CSV)'}</span>
+                  <input
+                    type="file"
+                    accept=".pdf,.csv,.xlsx"
+                    className="hidden"
+                    disabled={importCatalogMut.isPending}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0]
+                      if (f) importCatalogMut.mutate(f)
+                      e.target.value = ''
+                    }}
+                  />
+                </label>
                 <button
                   type="button"
                   disabled={syncProdMut.isPending}
                   onClick={() => syncProdMut.mutate()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 shrink-0"
                 >
                   <ShoppingBag className="h-3.5 w-3.5" />
-                  {syncProdMut.isPending ? '同步中…' : '立即同步產品'}
+                  {syncProdMut.isPending ? '同步中…' : '同步 Shopify'}
                 </button>
               </div>
 
               {(prodData?.products || []).length === 0 ? (
                 <EmptyState
                   icon={<ShoppingBag className="h-5 w-5" />}
-                  title="尚未同步 Shopify 產品"
-                  description="按上方按鈕即可同步所有上架中的網店產品與價格給 AI 參考。"
+                  title="尚未建立產品目錄"
+                  description="可按「匯入目錄 (PDF/CSV)」上載門市麵包目錄，或按「同步 Shopify」載入網店產品。"
                 />
               ) : (
                 <div className="space-y-2">
-                  {(prodData?.products || []).map((p) => (
-                    <div key={p.shopify_product_id} className="rounded-2xl border border-[#E7E1D8] p-3 flex gap-3 text-xs">
-                      {p.image_url && (
-                        <img
-                          src={p.image_url}
-                          alt={p.title}
-                          className="h-14 w-14 rounded-xl object-cover shrink-0 border border-[#E7E1D8]"
-                        />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-bold text-stone-900 truncate">{p.title}</span>
-                          <span className="font-bold text-amber-800 shrink-0 tabular-nums">
-                            {p.price_range}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-stone-500 line-clamp-2 mt-0.5 leading-relaxed">
-                          {p.body_text}
+                  {(prodData?.products || []).map((p) => {
+                    const isCatalog = p.shopify_product_id.startsWith('catalog_')
+                    return (
+                      <div key={p.shopify_product_id} className="rounded-2xl border border-[#E7E1D8] p-3 flex gap-3 text-xs">
+                        {p.image_url && (
+                          <img
+                            src={p.image_url}
+                            alt={p.title}
+                            className="h-14 w-14 rounded-xl object-cover shrink-0 border border-[#E7E1D8]"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {p.product_type && (
+                                <span className="rounded-md bg-[#F2EADF] px-1.5 py-0.2 text-[10px] font-bold text-stone-700 shrink-0">
+                                  {p.product_type}
+                                </span>
+                              )}
+                              <span className="font-bold text-stone-900 truncate">{p.title}</span>
+                              {isCatalog && (
+                                <span className="rounded-full bg-amber-50 border border-amber-200 px-1.5 py-0.2 text-[10px] font-semibold text-amber-800 shrink-0">
+                                  目錄
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="font-bold text-amber-800 tabular-nums">
+                                {p.price_range}
+                              </span>
+                              {isCatalog && (
+                                <button
+                                  type="button"
+                                  onClick={() => delProdMut.mutate(p.shopify_product_id)}
+                                  aria-label="移除目錄項目"
+                                  className="rounded-lg p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="text-[11px] text-stone-500 line-clamp-2 mt-0.5 leading-relaxed">
+                            {p.body_text}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </>

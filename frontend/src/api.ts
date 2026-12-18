@@ -486,6 +486,27 @@ export const api = {
   syncShopifyProducts: () =>
     apiFetch<{ synced: number; status: string }>('/api/inbox/products/sync', { method: 'POST' }),
 
+  importProductCatalog: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const headers = new Headers()
+    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
+    const res = await fetch('/api/inbox/products/import-catalog', {
+      method: 'POST',
+      headers,
+      body: fd,
+    })
+    if (!res.ok) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`)
+    }
+    return res.json() as Promise<{ imported: number; engine: string; filename: string; status: string }>
+  },
+
+  deleteProduct: (productId: string) =>
+    apiFetch<{ deleted: string }>(`/api/inbox/products/${encodeURIComponent(productId)}`, {
+      method: 'DELETE',
+    }),
+
   listStyleSamples: (channel = 'all') =>
     apiFetch<{
       samples: StyleSampleRecord[]

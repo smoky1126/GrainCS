@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import csv
 import email
 import email.header
 import email.utils
+import hashlib
 import html
+import io
 import json
 import mailbox
 import re
@@ -15,6 +19,7 @@ from typing import Any
 
 from backend.config import AppSettings
 from backend.db import get_conn, log_audit, log_sync, utc_now_iso
+from backend.services.gemini_client import gemini_is_configured, generate_gemini_content
 from backend.services.google_sync import (
     get_spreadsheet_metadata,
     google_service_account_ready,
@@ -142,6 +147,181 @@ def list_shopify_products(q: str = "", limit: int = 100) -> list[dict[str, Any]]
             d["variants"] = []
         out.append(d)
     return out
+
+
+def delete_product(product_id: str, actor_email: str = "") -> None:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM shopify_products WHERE shopify_product_id = ?", (product_id,))
+        if cur.rowcount == 0:
+            raise KeyError("找不到此產品項目")
+        log_audit(
+            conn,
+            actor_email=actor_email,
+            action="catalog_product_delete",
+            target_type="shopify_product",
+            target_id=product_id,
+        )
+
+
+def _parse_catalog_tabular_rows(headers: list[str], rows: list[list[Any]]) -> list[dict[str, str]]:
+    h_low = [str(h or "").strip().lower() for h in headers]
+
+    def _find_col(kws: tuple[str, ...]) -> int | None:
+        for i, h in enumerate(h_low):
+            if any(k in h for k in kws):
+                return i
+        return None
+
+    idx_cat = _find_col(("category", "類別", "分類", "type"))
+    idx_name = _find_col(("name", "title", "產品", "名稱", "麵包", "品名", "item"))
+    idx_desc = _find_col(("description", "desc", "簡介", "描述", "介紹", "成分", "notes"))
+    idx_price = _find_col(("price", "價錢", "售價", "價格", "hk$"))
+
+    items: list[dict[str, str]] = []
+    for row in rows:
+        vals = [str(c or "").strip() for c in row]
+        if not any(vals):
+            continue
+        title = vals[idx_name] if (idx_name is not None and idx_name < len(vals)) else (vals[1] if len(vals) > 1 else vals[0])
+        if not title:
+            continue
+        cat = vals[idx_cat] if (idx_cat is not None and idx_cat < len(vals)) else "產品目錄"
+        desc = vals[idx_desc] if (idx_desc is not None and idx_desc < len(vals)) else ""
+        price = vals[idx_price] if (idx_price is not None and idx_price < len(vals)) else ""
+        items.append(
+            {
+                "category": cat[:60],
+                "title": re.sub(r"\s+", " ", title)[:160],
+                "price": price[:40],
+                "description": re.sub(r"\s+", " ", desc)[:1000],
+            }
+        )
+    return items
+
+
+async def import_product_catalog(
+    *,
+    content: bytes,
+    filename: str,
+    settings: AppSettings,
+    actor_email: str = "",
+) -> dict[str, Any]:
+    """Import an in-store product catalog (.pdf via Gemini Vision/PDF, or .xlsx / .csv) into
+    `shopify_products` (with status='catalog') so AI Co-Pilot knows every in-store bread,
+    ingredient description, and HK$ price alongside live Shopify products.
+    """
+    fname = (filename or "catalog").strip()
+    fname_low = fname.lower()
+    items: list[dict[str, str]] = []
+    engine = "parser"
+
+    if fname_low.endswith(".pdf") or content[:4] == b"%PDF":
+        if not gemini_is_configured(settings):
+            raise RuntimeError("解析 PDF 目錄需要啟用 Vertex AI 或設定 GEMINI_API_KEY（或改以上載 .csv / .xlsx）")
+        b64 = base64.b64encode(content).decode("ascii")
+        prompt = (
+            "請從這份麵包／烘焙產品目錄 PDF 中，完整提取每一行產品資料，並只回傳嚴格 JSON 陣列（不要輸出任何 markdown 或說明文字）。\n"
+            "每個項目格式：\n"
+            '{"category":"類別（例：酥類／比高／軟包／歐包／吐司／法包）","title":"中文名稱 / English Name","price":"HK$25","description":"完整產品描述及成分"}\n'
+            "請確保列出 PDF 內所有頁面的全部產品，不要遺漏，也不要合併半個／原個或不同片數的款式。"
+        )
+        raw, engine = await generate_gemini_content(
+            settings,
+            parts=[
+                {"text": prompt},
+                {"inlineData": {"mimeType": "application/pdf", "data": b64}},
+            ],
+            response_mime_type="application/json",
+            temperature=0.0,
+            timeout=90.0,
+        )
+        parsed = json.loads(raw)
+        raw_list = parsed if isinstance(parsed, list) else (parsed.get("items") or parsed.get("products") or [])
+        for it in raw_list:
+            if not isinstance(it, dict):
+                continue
+            title = re.sub(r"\s+", " ", str(it.get("title") or it.get("name") or "").strip())
+            if not title:
+                continue
+            items.append(
+                {
+                    "category": str(it.get("category") or "產品目錄").strip()[:60],
+                    "title": title[:160],
+                    "price": str(it.get("price") or "").strip()[:40],
+                    "description": re.sub(r"\s+", " ", str(it.get("description") or "").strip())[:1000],
+                }
+            )
+    elif fname_low.endswith(".xlsx"):
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
+        for ws in wb.worksheets:
+            all_rows = [list(r) for r in ws.iter_rows(values_only=True)]
+            if len(all_rows) >= 2:
+                items.extend(_parse_catalog_tabular_rows([str(c or "") for c in all_rows[0]], all_rows[1:]))
+    else:
+        text = content.decode("utf-8-sig", errors="replace")
+        rows_raw = list(csv.reader(io.StringIO(text)))
+        if len(rows_raw) >= 2:
+            items = _parse_catalog_tabular_rows(rows_raw[0], rows_raw[1:])
+
+    if not items:
+        raise ValueError("未能從檔案中解析出任何產品資料，請確認檔案包含產品名稱與價錢欄位")
+
+    now = utc_now_iso()
+    imported = 0
+    with get_conn() as conn:
+        for it in items:
+            key_hash = hashlib.sha1(f"{it['category']}|{it['title']}".lower().encode("utf-8")).hexdigest()[:12]
+            pid = f"catalog_{key_hash}"
+            price_str = it["price"]
+            if price_str and not price_str.upper().startswith("HK$"):
+                if re.match(r"^\d+(\.\d+)?$", price_str):
+                    price_str = f"HK${price_str}"
+            conn.execute(
+                """
+                INSERT INTO shopify_products (
+                    shopify_product_id, handle, title, product_type, tags, body_text,
+                    variants_json, price_range, image_url, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, '', 'catalog', ?)
+                ON CONFLICT(shopify_product_id) DO UPDATE SET
+                    title = excluded.title,
+                    product_type = excluded.product_type,
+                    tags = excluded.tags,
+                    body_text = excluded.body_text,
+                    price_range = excluded.price_range,
+                    status = 'catalog',
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    pid,
+                    pid,
+                    it["title"],
+                    it["category"],
+                    f"目錄,{it['category']},{fname}",
+                    it["description"],
+                    price_str,
+                    now,
+                ),
+            )
+            imported += 1
+
+        log_audit(
+            conn,
+            actor_email=actor_email,
+            action="catalog_products_imported",
+            target_type="shopify_products",
+            target_id=fname,
+            after={"imported": imported, "engine": engine},
+        )
+        log_sync(conn, "catalog_products_import", "ok", imported, f"Imported {imported} catalog items from {fname}")
+
+    return {
+        "imported": imported,
+        "engine": engine,
+        "filename": fname,
+        "status": "ok",
+    }
 
 
 async def sync_cs_quick_reply_sheet(settings: AppSettings) -> dict[str, Any]:

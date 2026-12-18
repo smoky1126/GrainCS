@@ -242,6 +242,27 @@ def test_kb_and_style_samples_crud_and_rbac(isolated_db):
     r_del = client.delete(f"/api/inbox/kb/{eid}", headers={"X-Dev-Role": "cs"})
     assert r_del.status_code == 200
 
+    # In-store product catalog CSV upload -> searchable by AI Co-Pilot & deletable
+    sample_csv = (
+        "Category,Name,Product description,Price\n"
+        "Pastry,Classic Croissant,25-layer butter croissant made with French butter,HK$25.00\n"
+        "Bagel,Plain Bagel,Hand-rolled rye bagel with chewy crust,HK$19.00\n"
+    ).encode("utf-8")
+    r_cat = client.post(
+        "/api/inbox/products/import-catalog",
+        headers={"X-Dev-Role": "cs"},
+        files={"file": ("bread_catalog.csv", sample_csv, "text/csv")},
+    )
+    assert r_cat.status_code == 200
+    assert r_cat.json()["imported"] == 2
+    prods = client.get("/api/inbox/products?q=Croissant").json()["products"]
+    assert len(prods) == 1
+    assert prods[0]["price_range"] == "HK$25.00"
+    assert client.delete(
+        f"/api/inbox/products/{prods[0]['shopify_product_id']}",
+        headers={"X-Dev-Role": "cs"},
+    ).status_code == 200
+
 
 def test_gmail_junk_and_marketing_filter(isolated_db):
     _seed_unpaid_order()

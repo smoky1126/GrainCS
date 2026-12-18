@@ -46,7 +46,9 @@ from backend.services.inbox_service import (
 from backend.services.kb_service import (
     add_style_sample,
     delete_kb_entry,
+    delete_product,
     delete_style_sample,
+    import_product_catalog,
     import_style_samples_from_mbox,
     learn_style_from_whatsapp_threads,
     list_kb_entries,
@@ -618,6 +620,40 @@ async def sync_products_endpoint(
         return await sync_shopify_products(get_settings())
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"同步 Shopify 產品目錄失敗：{exc}") from exc
+
+
+@router.post("/products/import-catalog")
+async def import_product_catalog_endpoint(
+    file: UploadFile = File(...),
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Import an in-store Bread / Cake Product Catalog (.pdf, .xlsx, or .csv) into the AI product brain."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上載檔案為空")
+    try:
+        return await import_product_catalog(
+            content=content,
+            filename=file.filename or "catalog.pdf",
+            settings=get_settings(),
+            actor_email=user.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"匯入產品目錄失敗：{exc}") from exc
+
+
+@router.delete("/products/{product_id}")
+def delete_product_endpoint(
+    product_id: str,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    try:
+        delete_product(product_id, user.email)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"deleted": product_id}
 
 
 @router.post("/whatsapp/learn-style")
