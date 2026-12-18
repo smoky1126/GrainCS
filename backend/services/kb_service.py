@@ -121,7 +121,7 @@ async def sync_shopify_products(settings: AppSettings) -> dict[str, Any]:
     return {"synced": count, "status": "ok"}
 
 
-def list_shopify_products(q: str = "", limit: int = 100) -> list[dict[str, Any]]:
+def list_shopify_products(q: str = "", limit: int = 500) -> list[dict[str, Any]]:
     with get_conn() as conn:
         if q.strip():
             like = f"%{q.strip()}%"
@@ -131,12 +131,12 @@ def list_shopify_products(q: str = "", limit: int = 100) -> list[dict[str, Any]]
                 WHERE title LIKE ? OR product_type LIKE ? OR tags LIKE ? OR body_text LIKE ? OR variants_json LIKE ?
                 ORDER BY title ASC LIMIT ?
                 """,
-                (like, like, like, like, like, min(limit, 250)),
+                (like, like, like, like, like, min(limit, 600)),
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT * FROM shopify_products ORDER BY product_type ASC, title ASC LIMIT ?",
-                (min(limit, 250),),
+                (min(limit, 600),),
             ).fetchall()
     out = []
     for r in rows:
@@ -1063,13 +1063,15 @@ def search_relevant_context(
     *,
     channel: str = "",
     kb_limit: int = 8,
-    prod_limit: int = 6,
+    prod_limit: int = 14,
     style_limit: int = 6,
 ) -> dict[str, Any]:
-    """Rank relevant KB entries, Shopify products, and channel-specific real CS style samples
-    so WhatsApp drafts learn ONLY from WhatsApp replies and Gmail drafts learn ONLY from Gmail replies.
+    """Rank relevant KB entries, Shopify + catalog products, and channel-specific real CS style samples.
+    Gives exact product-name matches massive priority so specific bread/item inquiries (e.g. 杏仁牛角)
+    never get crowded out by generic verbose cake descriptions.
     """
     raw = query_text.strip().lower()
+    raw_compact = re.sub(r"\s+", "", raw)
     # Extract alphanumeric tokens + 2-char CJK n-grams
     ascii_tokens = set(re.findall(r"[a-z0-9]{2,}", raw))
     cjk_chars = "".join(re.findall(r"[\u4e00-\u9fff]+", raw))
@@ -1082,19 +1084,28 @@ def search_relevant_context(
         low = haystack.lower()
         return sum(1 for t in tokens if t in low)
 
+    def _score_product(p: dict[str, Any]) -> int:
+        title = str(p.get("title") or "").strip()
+        title_low = title.lower()
+        score = 6 * _score(title_low) + 2 * _score(f"{p.get('product_type', '')} {p.get('tags', '')}") + _score(str(p.get("body_text") or ""))
+        # Exact match on any Chinese or English segment of the product title (e.g. "杏仁牛角" or "almond croissant")
+        for seg in re.split(r"[/｜|()（）\n]+", title_low):
+            clean_seg = seg.strip()
+            compact_seg = re.sub(r"\s+", "", clean_seg)
+            if len(compact_seg) >= 2 and (clean_seg in raw or compact_seg in raw_compact):
+                score += 100
+        return score
+
     all_kb = list_kb_entries(enabled_only=True)
     scored_kb = sorted(
         all_kb,
-        key=lambda e: _score(f"{e['category']} {e['title']} {e['content_zh']} {e['content_en']} {e['tags']}"),
+        key=lambda e: 4 * _score(f"{e['category']} {e['title']}") + _score(f"{e['content_zh']} {e['content_en']} {e['tags']}"),
         reverse=True,
     )
     top_kb = scored_kb[:kb_limit]
 
-    all_prods = list_shopify_products(limit=250)
-    scored_prods = [
-        (p, _score(f"{p['title']} {p['product_type']} {p['tags']} {p['body_text']}"))
-        for p in all_prods
-    ]
+    all_prods = list_shopify_products(limit=600)
+    scored_prods = [(p, _score_product(p)) for p in all_prods]
     matched_prods = [p for p, sc in sorted(scored_prods, key=lambda x: x[1], reverse=True) if sc > 0][:prod_limit]
 
     # Strict channel-separated style samples, ranked by topical Q&A relevance to the customer's inquiry

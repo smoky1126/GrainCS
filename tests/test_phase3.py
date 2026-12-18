@@ -258,6 +258,26 @@ def test_kb_and_style_samples_crud_and_rbac(isolated_db):
     prods = client.get("/api/inbox/products?q=Croissant").json()["products"]
     assert len(prods) == 1
     assert prods[0]["price_range"] == "HK$25.00"
+
+    # Regression test: exact bread title match MUST beat verbose birthday cake descriptions in AI product retrieval!
+    multi_csv = (
+        "Category,Name,Product description,Price\n"
+        "酥類,杏仁牛角 / Almond Croissant (A.O.P),25層牛角酥加入杏仁醬及杏仁片烘焗,HK$29.00\n"
+        + "".join(
+            f"蛋糕,生日蛋糕款式{i},星期六預訂生日蛋糕口味多款可選自取或送貨歡迎預訂生日蛋糕,HK$380.00\n"
+            for i in range(1, 10)
+        )
+    ).encode("utf-8")
+    assert client.post(
+        "/api/inbox/products/import-catalog",
+        headers={"X-Dev-Role": "cs"},
+        files={"file": ("catalog_rank.csv", multi_csv, "text/csv")},
+    ).status_code == 200
+    ranked_ctx = search_relevant_context("請問杏仁牛角幾錢？星期六可唔可以預訂生日蛋糕？", channel="whatsapp")
+    assert ranked_ctx["products"]
+    assert "杏仁牛角" in ranked_ctx["products"][0]["title"]
+    assert ranked_ctx["products"][0]["price_range"] == "HK$29.00"
+
     assert client.delete(
         f"/api/inbox/products/{prods[0]['shopify_product_id']}",
         headers={"X-Dev-Role": "cs"},

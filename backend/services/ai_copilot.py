@@ -61,7 +61,7 @@ def _build_grounded_prompt(
     matched_orders: list[dict[str, Any]],
     extra_note: str = "",
 ) -> tuple[str, dict[str, Any]]:
-    ctx = search_relevant_context(customer_text, channel=channel, kb_limit=8, prod_limit=6, style_limit=6)
+    ctx = search_relevant_context(customer_text, channel=channel, kb_limit=8, prod_limit=14, style_limit=6)
     tone_rule = TONE_INSTRUCTIONS.get(tone, TONE_INSTRUCTIONS["standard"])
     ch_low = (channel or "gmail").strip().lower()
     channel_rule = CHANNEL_STYLE_RULES["gmail"] if ch_low == "gmail" else CHANNEL_STYLE_RULES["whatsapp"]
