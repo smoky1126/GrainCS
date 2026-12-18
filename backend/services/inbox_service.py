@@ -410,8 +410,9 @@ def record_outbound_message(
     external_message_id: str = "",
     ai_draft_used: bool = False,
     resolve_thread: bool = False,
+    created_at: str | None = None,
 ) -> dict[str, Any]:
-    now = utc_now_iso()
+    now = created_at or utc_now_iso()
     preview = re.sub(r"\s+", " ", body_text.strip())[:140]
     with get_conn() as conn:
         cur = conn.execute(
@@ -436,10 +437,14 @@ def record_outbound_message(
         conn.execute(
             """
             UPDATE inbox_threads
-            SET status = ?, unread_count = 0, last_message_preview = ?, last_message_at = ?, updated_at = ?
+            SET status = CASE WHEN ? >= last_message_at THEN ? ELSE status END,
+                unread_count = CASE WHEN ? >= last_message_at THEN 0 ELSE unread_count END,
+                last_message_preview = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_preview END,
+                last_message_at = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_at END,
+                updated_at = ?
             WHERE id = ?
             """,
-            (next_status, f"你：{preview}", now, now, thread_id),
+            (now, next_status, now, now, f"你：{preview}", now, now, utc_now_iso(), thread_id),
         )
         log_audit(
             conn,

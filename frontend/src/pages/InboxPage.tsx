@@ -86,6 +86,8 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
         q: searchQ,
         sort: sortOrder,
       }),
+    refetchInterval: 8_000,
+    refetchIntervalInBackground: false,
   })
 
   const activeThreadId = selectedId ?? listData?.threads[0]?.id ?? null
@@ -100,6 +102,8 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
     queryKey: ['inbox-thread', activeThreadId],
     queryFn: () => api.getInboxThread(activeThreadId!),
     enabled: Boolean(activeThreadId),
+    refetchInterval: 8_000,
+    refetchIntervalInBackground: false,
   })
 
   const { data: kbQuickData } = useQuery({

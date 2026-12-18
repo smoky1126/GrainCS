@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -38,6 +39,31 @@ def _normalize_e164(raw: str) -> str:
     if len(digits) == 8 and digits[0] in {"4", "5", "6", "7", "8", "9"}:
         digits = "852" + digits
     return f"+{digits}"
+
+
+def _normalize_iso_ts(raw: Any) -> str | None:
+    """Normalize YCloud ISO/epoch timestamps (e.g. '2026-12-18T05:34:42.000Z') to UTC '+00:00' format."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts > 1e12:
+            ts /= 1000.0
+        if ts <= 0:
+            return None
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return _normalize_iso_ts(int(s))
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except ValueError:
+        return None
 
 
 def verify_ycloud_signature(
@@ -173,6 +199,7 @@ def _record_phone_echo(
         external_message_id=external_message_id,
         ai_draft_used=False,
         resolve_thread=False,
+        created_at=now,
     )
 
     if learn_style and len(body_text.strip()) >= 25:
@@ -213,12 +240,12 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                 customer_phone=normalize_hk_phone(digits),
                 customer_handle=_normalize_e164(digits),
                 attachments=atts,
-                created_at=str(msg.get("sendTime") or "") or None,
+                created_at=_normalize_iso_ts(msg.get("sendTime") or payload.get("createTime")),
             )
             if not res.get("duplicate"):
                 ingested += 1
 
-    elif ev_type in {"whatsapp.smb.message.echoes", "smb_message_echoes"}:
+    elif ev_type in {"whatsapp.smb.message.echoes", "smb_message_echoes", "whatsapp.smb.message.created"}:
         # Handle either single whatsappMessage or list of message_echoes
         items: list[dict[str, Any]] = []
         if isinstance(payload.get("whatsappMessage"), dict):
@@ -236,7 +263,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                 customer_name="",
                 external_message_id=str(msg.get("wamid") or msg.get("id") or ""),
                 body_text=body,
-                created_at=str(msg.get("sendTime") or msg.get("createTime") or "") or None,
+                created_at=_normalize_iso_ts(msg.get("sendTime") or msg.get("createTime") or payload.get("createTime")),
                 learn_style=False,
             )
             if r.get("recorded"):
@@ -244,6 +271,50 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
 
     elif ev_type == "whatsapp.smb.history":
         own_digits = re.sub(r"\D", "", settings.ycloud_whatsapp_from or "")
+
+        # Variant A: YCloud v2 per-message history event (whatsappInboundMessage / whatsappMessage)
+        if isinstance(payload.get("whatsappInboundMessage"), dict):
+            in_msg = payload["whatsappInboundMessage"]
+            digits = re.sub(r"\D", "", str(in_msg.get("from") or ""))
+            if digits:
+                profile_name = str((in_msg.get("customerProfile") or {}).get("name") or "").strip()
+                body, atts = _extract_ycloud_msg_body_and_attachments(in_msg)
+                if body:
+                    res = upsert_inbound_message(
+                        channel="whatsapp",
+                        external_thread_id=f"wa_{digits}",
+                        external_message_id=str(in_msg.get("wamid") or in_msg.get("id") or ""),
+                        sender_name=profile_name or normalize_hk_phone(digits),
+                        sender_address=_normalize_e164(digits),
+                        body_text=body,
+                        mailbox_tag="WhatsApp",
+                        customer_phone=normalize_hk_phone(digits),
+                        customer_handle=_normalize_e164(digits),
+                        attachments=atts,
+                        created_at=_normalize_iso_ts(in_msg.get("sendTime") or in_msg.get("createTime")),
+                    )
+                    if not res.get("duplicate"):
+                        ingested += 1
+
+        if isinstance(payload.get("whatsappMessage"), dict):
+            out_msg = payload["whatsappMessage"]
+            to_digits = re.sub(r"\D", "", str(out_msg.get("to") or ""))
+            body, _ = _extract_ycloud_msg_body_and_attachments(out_msg)
+            if to_digits and body:
+                r = _record_phone_echo(
+                    customer_wa_id=to_digits,
+                    customer_name="",
+                    external_message_id=str(out_msg.get("wamid") or out_msg.get("id") or ""),
+                    body_text=body,
+                    created_at=_normalize_iso_ts(out_msg.get("sendTime") or out_msg.get("createTime")),
+                    learn_style=(history_learned < 25),
+                )
+                if r.get("recorded"):
+                    echoes += 1
+                    if len(body) >= 25 and history_learned < 25:
+                        history_learned += 1
+
+        # Variant B: Grouped threads payload (whatsappSmbHistory.threads)
         hist = payload.get("whatsappSmbHistory") or payload.get("history") or {}
         threads = hist.get("threads") or (hist if isinstance(hist, list) else [])
         for th in threads:
@@ -256,6 +327,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                 body, atts = _extract_ycloud_msg_body_and_attachments(msg)
                 if not body:
                     continue
+                msg_ts = _normalize_iso_ts(msg.get("sendTime") or msg.get("timestamp") or msg.get("createTime"))
                 is_outbound = bool(own_digits and m_from == own_digits) or str(msg.get("direction") or "").lower() == "outbound"
                 if is_outbound:
                     target_peer = m_to or re.sub(r"\D", "", peer_id)
@@ -264,6 +336,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                         customer_name="",
                         external_message_id=str(msg.get("id") or msg.get("wamid") or ""),
                         body_text=body,
+                        created_at=msg_ts,
                         learn_style=(history_learned < 25),
                     )
                     if r.get("recorded"):
@@ -284,6 +357,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                             customer_phone=normalize_hk_phone(sender_digits),
                             customer_handle=_normalize_e164(sender_digits),
                             attachments=atts,
+                            created_at=msg_ts,
                         )
                         if not res.get("duplicate"):
                             ingested += 1
