@@ -1,20 +1,24 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BarChart3,
   CalendarX2,
+  ChevronDown,
+  ChevronUp,
   CloudUpload,
   Download,
   Flame,
   Play,
   Plus,
   RefreshCw,
+  Search,
   Settings2,
   Trash2,
   Upload,
   X,
 } from 'lucide-react'
 import { api } from '../api'
+import { EmptyState, PageHeader, useToast } from '../components/ui'
 import type { ForecastRule, ForecastShopResult } from '../types'
 
 const WEEKDAY_COLS = [
@@ -27,6 +31,12 @@ const WEEKDAY_COLS = [
   { key: 'sun', label: '日', full: 'Sun (星期日)' },
 ]
 
+const CATEGORY_LABELS: Record<string, string> = {
+  BREAD: '麵包',
+  PASTRY: '甜品',
+  GROCERY: '雜貨',
+}
+
 function ruleTypeLabel(t: ForecastRule['rule_type']) {
   if (t === 'combo_split') return '套裝拆件'
   if (t === 'name_merge') return '盒裝折算'
@@ -35,6 +45,7 @@ function ruleTypeLabel(t: ForecastRule['rule_type']) {
 
 export function ForecastPage() {
   const qc = useQueryClient()
+  const toast = useToast()
   const { data: meta } = useQuery({
     queryKey: ['forecast-meta'],
     queryFn: api.getForecastMeta,
@@ -58,6 +69,7 @@ export function ForecastPage() {
   const [sellOutBuffer, setSellOutBuffer] = useState<number>(15)
   const [forceRefresh, setForceRefresh] = useState<boolean>(false)
   const [showCompare, setShowCompare] = useState<boolean>(true)
+  const [controlsOpen, setControlsOpen] = useState<boolean>(true)
 
   const [results, setResults] = useState<ForecastShopResult[]>([])
   const [activeShopTab, setActiveShopTab] = useState<string>('')
@@ -75,7 +87,15 @@ export function ForecastPage() {
   const [uploadShop, setUploadShop] = useState('JD')
   const [uploadYear, setUploadYear] = useState<number>(() => new Date().getFullYear())
   const [uploadMonth, setUploadMonth] = useState<number>(() => new Date().getMonth() + 1)
-  const [statusMsg, setStatusMsg] = useState<string>('')
+
+  useEffect(() => {
+    if (!rulesOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRulesOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [rulesOpen])
 
   const runMut = useMutation({
     mutationFn: api.runForecast,
@@ -83,6 +103,7 @@ export function ForecastPage() {
       setResults(res.results)
       if (res.results.length > 0) {
         setActiveShopTab(res.results[0].shop_code)
+        setControlsOpen(false)
       }
       setActiveDayTab('SUMMARY')
       qc.invalidateQueries({ queryKey: ['forecast-meta'] })
@@ -90,11 +111,12 @@ export function ForecastPage() {
         .map((r) => (r.error ? String(r.error) : ''))
         .filter(Boolean)
       if (syncErrs.length > 0) {
-        setStatusMsg(`部分月份未能由 Drive 同步：${syncErrs[0]}（如已有本地快取或 Excel 匯入則照常計算）`)
+        toast.info(`部分月份未能由 Drive 同步：${syncErrs[0]}（已改用本地快取計算）`)
       } else {
-        setStatusMsg('')
+        toast.success(`已完成 ${res.results.length} 間分店的生產建議計算`)
       }
     },
+    onError: (err) => toast.error(`計算失敗：${err instanceof Error ? err.message : String(err)}`),
   })
 
   const saveRuleMut = useMutation({
@@ -104,19 +126,25 @@ export function ForecastPage() {
       setNewRuleSource('')
       setNewRuleTargets('')
       setNewRuleNote('')
+      toast.success('已儲存組合拆件規則')
     },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   })
 
   const deleteRuleMut = useMutation({
     mutationFn: api.deleteForecastRule,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['forecast-meta'] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['forecast-meta'] })
+      toast.info('已移除預測規則')
+    },
   })
 
   const driveExportMut = useMutation({
     mutationFn: api.exportForecastToDrive,
     onSuccess: (res) => {
-      setStatusMsg(`已儲存至 Google Drive：${res.file.name}`)
+      toast.success(`已儲存至 Google Drive：${res.file.name}`)
     },
+    onError: (err) => toast.error(`上傳至 Drive 失敗：${err instanceof Error ? err.message : String(err)}`),
   })
 
   const importMut = useMutation({
@@ -124,10 +152,11 @@ export function ForecastPage() {
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['forecast-meta'] })
       setUploadOpen(false)
-      setStatusMsg(
-        `已成功匯入 ${res.imported.shop_code} ${res.imported.year}年${res.imported.month}月（共 ${res.imported.days_cached} 天快取）`,
+      toast.success(
+        `已匯入 ${res.imported.shop_code} ${res.imported.year}年${res.imported.month}月（共 ${res.imported.days_cached} 天）`,
       )
     },
+    onError: (err) => toast.error(`匯入 Excel 失敗：${err instanceof Error ? err.message : String(err)}`),
   })
 
   const toggleShop = (code: string) => {
@@ -188,8 +217,9 @@ export function ForecastPage() {
       a.download = `${shopCode}_Weekly_${category}_Production_Guide.xlsx`
       a.click()
       URL.revokeObjectURL(url)
+      toast.success(`已下載 ${shopCode} 生產預測表 (.xlsx)`)
     } catch (err) {
-      setStatusMsg(`匯出 Excel 失敗：${err instanceof Error ? err.message : String(err)}`)
+      toast.error(`匯出 Excel 失敗：${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -200,51 +230,46 @@ export function ForecastPage() {
     return row.product_id.toLowerCase().includes(q) || row.product_name.toLowerCase().includes(q)
   })
 
-  return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="rounded-3xl border border-[#E7E1D8] bg-white p-6 shadow-[0_2px_10px_rgba(28,25,23,0.03)]">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-100/80 px-3 py-1 text-[11px] font-bold text-amber-900">
-              <BarChart3 className="h-3.5 w-3.5" />
-              升級版 prod_cal · 本地 SQLite 毫秒運算
-            </div>
-            <h1 className="mt-2 text-2xl font-bold tracking-tight text-stone-900">
-              生產預測工作室
-            </h1>
-            <p className="mt-1 text-sm text-stone-500">
-              零程式碼一鍵計算 5 店多月生產建議，內建組合拆件規則並即時對比現時《分店熟包落貨表》差異。
-            </p>
-          </div>
+  const monthsLabel = months.map((m) => `${m.year}/${m.month}`).join('、')
 
-          <div className="flex flex-wrap items-center gap-2">
+  return (
+    <div className="space-y-5">
+      {/* Compact Editorial Header */}
+      <PageHeader
+        title="生產預測工作室"
+        subtitle="一鍵計算 5 店多月每週生產建議，自動套用組合拆件規則並對比現時落貨表差異"
+        actions={
+          <>
             <button
               type="button"
               onClick={() => setUploadOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5]"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] transition-colors"
             >
               <Upload className="h-3.5 w-3.5 text-amber-700" />
               匯入月報 Excel
             </button>
             <button
               type="button"
-              onClick={() => setRulesOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5]"
+              onClick={() => setRulesOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] transition-colors tabular-nums"
             >
               <Settings2 className="h-3.5 w-3.5 text-amber-700" />
               組合拆件規則 ({meta?.rules.length ?? 0})
             </button>
-          </div>
-        </div>
-      </div>
+          </>
+        }
+      />
 
-      {/* Optional Excel Importer Drawer */}
+      {/* Optional Excel Importer Panel */}
       {uploadOpen && (
-        <div className="rounded-2xl border border-amber-200 bg-amber-50/40 p-5 space-y-3">
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/45 p-4 sm:p-5 space-y-3 animate-fade-in">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-stone-900">匯入本地月報 (.xlsx) 至 SQLite 銷售快取</h3>
-            <button type="button" onClick={() => setUploadOpen(false)} className="text-stone-400 hover:text-stone-700">
+            <h3 className="text-sm font-bold text-stone-900">匯入本地月報 (.xlsx) 至銷售快取</h3>
+            <button
+              type="button"
+              onClick={() => setUploadOpen(false)}
+              className="rounded-lg p-1 text-stone-400 hover:text-stone-700"
+            >
               <X className="h-4 w-4" />
             </button>
           </div>
@@ -285,7 +310,7 @@ export function ForecastPage() {
                 type="number"
                 value={uploadYear}
                 onChange={(e) => setUploadYear(Number(e.target.value))}
-                className="w-24 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold tabular-nums"
+                className="no-spinner w-24 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold tabular-nums"
               />
             </div>
             <div>
@@ -296,7 +321,7 @@ export function ForecastPage() {
                 max={12}
                 value={uploadMonth}
                 onChange={(e) => setUploadMonth(Number(e.target.value))}
-                className="w-20 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold tabular-nums"
+                className="no-spinner w-20 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold tabular-nums"
               />
             </div>
             <div className="flex-1 min-w-[200px]">
@@ -314,260 +339,304 @@ export function ForecastPage() {
         </div>
       )}
 
-      {/* Control Panel */}
-      <div className="rounded-3xl border border-[#E7E1D8] bg-white p-6 space-y-5 shadow-[0_1px_4px_rgba(28,25,23,0.03)]">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Left: Shops + Category + Months */}
-          <div className="space-y-4">
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <label className="text-xs font-bold text-stone-700">1. 選擇分店</label>
-                <button
-                  type="button"
-                  onClick={() => setSelectedShops(['TKS', 'JD', 'TW', 'HKU', 'WC'])}
-                  className="text-[11px] font-semibold text-amber-700 hover:underline"
-                >
-                  全選 5 店
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {(meta?.shops || [
-                  { code: 'TKS', label: '太古 TKS' },
-                  { code: 'JD', label: '佐敦 JD' },
-                  { code: 'TW', label: '荃灣 TW' },
-                  { code: 'HKU', label: '西環 HKU' },
-                  { code: 'WC', label: '灣仔 WC' },
-                ]).map((shop) => {
-                  const active = selectedShops.includes(shop.code)
-                  return (
-                    <button
-                      key={shop.code}
-                      type="button"
-                      onClick={() => toggleShop(shop.code)}
-                      className={`rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all ${
-                        active
-                          ? 'border-amber-600 bg-amber-50 text-amber-900 shadow-2xs'
-                          : 'border-[#E7E1D8] bg-white text-stone-600 hover:bg-[#FAF8F5]'
-                      }`}
-                    >
-                      {shop.label}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
+      {/* Collapsible Parameter Control Panel */}
+      <div className="rounded-2xl border border-[#E7E1D8] bg-white overflow-hidden shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
+        {/* Compact Summary Header (always visible) */}
+        <div className="px-5 py-3 bg-[#FAF8F5]/80 flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setControlsOpen((v) => !v)}
+            className="flex flex-wrap items-center gap-2 text-left text-xs font-semibold text-stone-700 hover:text-stone-900"
+          >
+            <span className="font-bold text-stone-900">預測參數設定</span>
+            <span className="text-stone-300">·</span>
+            <span className="tabular-nums text-stone-600">
+              {selectedShops.join(' / ')} · {CATEGORY_LABELS[category] || category} · {monthsLabel} · 緩衝 +{bufferPct}% / 完售 +{sellOutBuffer}%
+              {excludeDates.length > 0 ? ` · 排除 ${excludeDates.length} 項` : ''}
+            </span>
+            {controlsOpen ? (
+              <ChevronUp className="h-4 w-4 text-stone-400" />
+            ) : (
+              <ChevronDown className="h-4 w-4 text-stone-400" />
+            )}
+          </button>
 
-            <div>
-              <label className="block text-xs font-bold text-stone-700 mb-2">2. 產品類別</label>
-              <div className="inline-flex rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] p-1">
-                {[
-                  { code: 'BREAD', label: '麵包 (BREAD)' },
-                  { code: 'PASTRY', label: '甜品 (PASTRY)' },
-                  { code: 'GROCERY', label: '雜貨 (GROCERY)' },
-                ].map((cat) => (
-                  <button
-                    key={cat.code}
-                    type="button"
-                    onClick={() => setCategory(cat.code)}
-                    className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                      category === cat.code
-                        ? 'bg-white text-stone-900 shadow-xs'
-                        : 'text-stone-500 hover:text-stone-800'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-stone-700 mb-2">3. 分析月份（可跨多月平均）</label>
-              <div className="flex flex-wrap items-center gap-2 mb-2">
-                {months.map((m) => (
-                  <span
-                    key={`${m.year}-${m.month}`}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-[#F3ECE1] px-3 py-1 text-xs font-bold text-stone-800 tabular-nums"
-                  >
-                    {m.year} 年 {m.month} 月
-                    {months.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setMonths((prev) => prev.filter((x) => !(x.year === m.year && x.month === m.month)))
-                        }
-                        className="text-stone-500 hover:text-rose-600"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    )}
-                  </span>
-                ))}
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number"
-                  value={addYear}
-                  onChange={(e) => setAddYear(Number(e.target.value))}
-                  className="w-24 rounded-xl border border-[#E7E1D8] px-3 py-1.5 text-xs font-semibold tabular-nums"
-                />
-                <select
-                  value={addMonth}
-                  onChange={(e) => setAddMonth(Number(e.target.value))}
-                  className="rounded-xl border border-[#E7E1D8] px-3 py-1.5 text-xs font-semibold"
-                >
-                  {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                    <option key={m} value={m}>
-                      {m} 月
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={handleAddMonth}
-                  className="inline-flex items-center gap-1 rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  加入月份
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Right: Exclusions + Buffers */}
-          <div className="space-y-4">
-            <div>
-              <label className="block text-xs font-bold text-stone-700 mb-2 flex items-center gap-1.5">
-                <CalendarX2 className="h-3.5 w-3.5 text-amber-700" />
-                4. 排除異常日期 / 假期範圍（例如颱風、公眾假期）
-              </label>
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="date"
-                  value={excStart}
-                  onChange={(e) => setExcStart(e.target.value)}
-                  className="rounded-xl border border-[#E7E1D8] px-3 py-1.5 text-xs font-semibold tabular-nums"
-                />
-                <span className="text-xs text-stone-400">至 (可選)</span>
-                <input
-                  type="date"
-                  value={excEnd}
-                  onChange={(e) => setExcEnd(e.target.value)}
-                  className="rounded-xl border border-[#E7E1D8] px-3 py-1.5 text-xs font-semibold tabular-nums"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddExclude}
-                  disabled={!excStart}
-                  className="rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
-                >
-                  加入排除
-                </button>
-              </div>
-              {excludeDates.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 mt-2">
-                  {excludeDates.map((d) => (
-                    <span
-                      key={d}
-                      className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800 tabular-nums"
-                    >
-                      {d}
-                      <button
-                        type="button"
-                        onClick={() => setExcludeDates((prev) => prev.filter((x) => x !== d))}
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5]/60 p-3.5">
-                <div className="flex items-center justify-between text-xs font-semibold text-stone-700">
-                  <span>一般緩衝值</span>
-                  <span className="font-bold text-amber-800 tabular-nums">+{bufferPct}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={30}
-                  step={1}
-                  value={bufferPct}
-                  onChange={(e) => setBufferPct(Number(e.target.value))}
-                  className="mt-2 w-full accent-amber-700"
-                />
-              </div>
-
-              <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5]/60 p-3.5">
-                <div className="flex items-center justify-between text-xs font-semibold text-stone-700">
-                  <span>完售積極緩衝</span>
-                  <span className="font-bold text-orange-700 tabular-nums">+{sellOutBuffer}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={40}
-                  step={1}
-                  value={sellOutBuffer}
-                  onChange={(e) => setSellOutBuffer(Number(e.target.value))}
-                  className="mt-2 w-full accent-orange-600"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <label className="inline-flex items-center gap-2 text-xs text-stone-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={forceRefresh}
-                  onChange={(e) => setForceRefresh(e.target.checked)}
-                  className="rounded accent-amber-700"
-                />
-                強制從 Google Drive 重新抓最新數字
-              </label>
-
+          {!controlsOpen && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setControlsOpen(true)}
+                className="rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5]"
+              >
+                調整參數
+              </button>
               <button
                 type="button"
                 disabled={runMut.isPending}
                 onClick={handleRun}
-                className="inline-flex items-center gap-2 rounded-xl bg-amber-700 px-5 py-2.5 text-sm font-bold text-white shadow-xs hover:bg-amber-800 disabled:opacity-50 transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
               >
-                {runMut.isPending ? (
-                  <RefreshCw className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Play className="h-4 w-4" />
-                )}
-                {runMut.isPending ? '計算中…' : '立即計算生產建議'}
+                <RefreshCw className={`h-3.5 w-3.5 ${runMut.isPending ? 'animate-spin' : ''}`} />
+                重新計算
               </button>
             </div>
-          </div>
+          )}
         </div>
 
-        {statusMsg && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs font-medium text-amber-950">
-            {statusMsg}
+        {controlsOpen && (
+          <div className="p-5 sm:p-6 border-t border-[#E7E1D8]/80 grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Left: Shops + Category + Months */}
+            <div className="space-y-4">
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-xs font-bold text-stone-700">1. 選擇分店</label>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedShops(['TKS', 'JD', 'TW', 'HKU', 'WC'])}
+                    className="text-[11px] font-semibold text-amber-800 hover:underline"
+                  >
+                    全選 5 店
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(meta?.shops || [
+                    { code: 'TKS', label: '太古 TKS' },
+                    { code: 'JD', label: '佐敦 JD' },
+                    { code: 'TW', label: '荃灣 TW' },
+                    { code: 'HKU', label: '西環 HKU' },
+                    { code: 'WC', label: '灣仔 WC' },
+                  ]).map((shop) => {
+                    const active = selectedShops.includes(shop.code)
+                    return (
+                      <button
+                        key={shop.code}
+                        type="button"
+                        onClick={() => toggleShop(shop.code)}
+                        className={`rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all ${
+                          active
+                            ? 'border-amber-600 bg-amber-50 text-amber-900 shadow-2xs'
+                            : 'border-[#E7E1D8] bg-white text-stone-600 hover:bg-[#FAF8F5]'
+                        }`}
+                      >
+                        {shop.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-stone-700 mb-2">2. 產品類別</label>
+                <div className="inline-flex rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] p-1">
+                  {[
+                    { code: 'BREAD', label: '麵包' },
+                    { code: 'PASTRY', label: '甜品' },
+                    { code: 'GROCERY', label: '雜貨' },
+                  ].map((cat) => (
+                    <button
+                      key={cat.code}
+                      type="button"
+                      onClick={() => setCategory(cat.code)}
+                      className={`rounded-lg px-4 py-1.5 text-xs font-semibold transition-colors ${
+                        category === cat.code
+                          ? 'bg-white text-stone-900 shadow-2xs'
+                          : 'text-stone-500 hover:text-stone-800'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-stone-700 mb-2">3. 分析月份（可跨多月平均）</label>
+                <div className="flex flex-wrap items-center gap-2 mb-2">
+                  {months.map((m) => (
+                    <span
+                      key={`${m.year}-${m.month}`}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-[#F2EADF] px-3 py-1 text-xs font-bold text-stone-800 tabular-nums"
+                    >
+                      {m.year} 年 {m.month} 月
+                      {months.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMonths((prev) => prev.filter((x) => !(x.year === m.year && x.month === m.month)))
+                          }
+                          className="text-stone-500 hover:text-rose-600"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    value={addYear}
+                    onChange={(e) => setAddYear(Number(e.target.value))}
+                    className="no-spinner w-24 rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold tabular-nums focus:bg-white focus:border-amber-500 focus:outline-none"
+                  />
+                  <select
+                    value={addMonth}
+                    onChange={(e) => setAddMonth(Number(e.target.value))}
+                    className="rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold focus:bg-white focus:border-amber-500 focus:outline-none"
+                  >
+                    {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                      <option key={m} value={m}>
+                        {m} 月
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleAddMonth}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    加入月份
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Right: Exclusions + Buffers + Run */}
+            <div className="space-y-4">
+              <div>
+                <label className="text-xs font-bold text-stone-700 mb-2 flex items-center gap-1.5">
+                  <CalendarX2 className="h-3.5 w-3.5 text-amber-700" />
+                  4. 排除異常日期 / 假期範圍（例如颱風、公眾假期）
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="date"
+                    value={excStart}
+                    onChange={(e) => setExcStart(e.target.value)}
+                    className="rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold tabular-nums focus:bg-white focus:border-amber-500 focus:outline-none"
+                  />
+                  <span className="text-xs text-stone-400">至（選填）</span>
+                  <input
+                    type="date"
+                    value={excEnd}
+                    onChange={(e) => setExcEnd(e.target.value)}
+                    className="rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold tabular-nums focus:bg-white focus:border-amber-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddExclude}
+                    disabled={!excStart}
+                    className="rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-40"
+                  >
+                    加入排除
+                  </button>
+                </div>
+                {excludeDates.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-2">
+                    {excludeDates.map((d) => (
+                      <span
+                        key={d}
+                        className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800 tabular-nums"
+                      >
+                        {d}
+                        <button
+                          type="button"
+                          onClick={() => setExcludeDates((prev) => prev.filter((x) => x !== d))}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3.5">
+                <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5]/75 p-3.5">
+                  <div className="flex items-center justify-between text-xs font-semibold text-stone-700">
+                    <span>一般緩衝值</span>
+                    <span className="font-bold text-amber-800 tabular-nums">+{bufferPct}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={30}
+                    step={1}
+                    value={bufferPct}
+                    onChange={(e) => setBufferPct(Number(e.target.value))}
+                    className="mt-2 w-full accent-amber-700"
+                  />
+                </div>
+
+                <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5]/75 p-3.5">
+                  <div className="flex items-center justify-between text-xs font-semibold text-stone-700">
+                    <span>完售積極緩衝</span>
+                    <span className="font-bold text-orange-700 tabular-nums">+{sellOutBuffer}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={40}
+                    step={1}
+                    value={sellOutBuffer}
+                    onChange={(e) => setSellOutBuffer(Number(e.target.value))}
+                    className="mt-2 w-full accent-orange-600"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="inline-flex items-center gap-2 text-xs text-stone-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={forceRefresh}
+                    onChange={(e) => setForceRefresh(e.target.checked)}
+                    className="rounded accent-amber-700"
+                  />
+                  強制從 Google Drive 重新抓取最新數字
+                </label>
+
+                <button
+                  type="button"
+                  disabled={runMut.isPending}
+                  onClick={handleRun}
+                  className="inline-flex items-center gap-2 rounded-xl bg-amber-700 px-5 py-2.5 text-xs sm:text-sm font-semibold text-white shadow-xs hover:bg-amber-800 disabled:opacity-50 transition-colors"
+                >
+                  {runMut.isPending ? (
+                    <RefreshCw className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Play className="h-4 w-4" />
+                  )}
+                  {runMut.isPending ? '計算中…' : '立即計算生產建議'}
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
 
       {/* Results Area */}
-      {activeResult && (
-        <div className="rounded-3xl border border-[#E7E1D8] bg-white overflow-hidden shadow-[0_1px_4px_rgba(28,25,23,0.03)]">
+      {!activeResult ? (
+        <EmptyState
+          icon={<BarChart3 className="h-5 w-5" />}
+          title="選擇分店與月份後，按「立即計算生產建議」"
+          description="系統會自動結合過往日均銷量、完售情況與組合拆件規則，生成每週 7 日生產建議並對比現時落貨表。"
+        />
+      ) : (
+        <div className="rounded-2xl border border-[#E7E1D8] bg-white overflow-hidden shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
           {/* Shop Tabs + Export Toolbar */}
-          <div className="px-6 py-4 border-b border-[#E7E1D8] bg-[#FAF8F5]/70 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="px-5 py-3.5 border-b border-[#E7E1D8] bg-[#FAF8F5]/75 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-1.5">
               {results.map((r) => (
                 <button
                   key={r.shop_code}
                   type="button"
                   onClick={() => setActiveShopTab(r.shop_code)}
-                  className={`rounded-xl px-3.5 py-2 text-xs font-bold transition-colors ${
+                  className={`rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors tabular-nums ${
                     activeResult.shop_code === r.shop_code
                       ? 'bg-stone-900 text-white'
-                      : 'bg-white border border-[#E7E1D8] text-stone-600 hover:bg-stone-50'
+                      : 'bg-white border border-[#E7E1D8] text-stone-600 hover:bg-[#F2EADF]'
                   }`}
                 >
                   {r.shop_label} ({r.days_count} 天)
@@ -587,15 +656,6 @@ export function ForecastPage() {
                   對比現時落貨表差異
                 </label>
               )}
-              <button
-                type="button"
-                disabled={activeResult.days_count === 0}
-                onClick={() => handleDownloadExcel(activeResult.shop_code)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-40"
-              >
-                <Download className="h-3.5 w-3.5" />
-                匯出 Excel (.xlsx)
-              </button>
               {meta?.drive_upload_ready && (
                 <button
                   type="button"
@@ -611,25 +671,34 @@ export function ForecastPage() {
                       save_to_drive: true,
                     })
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:border-amber-300 hover:bg-[#FAF8F5] disabled:opacity-40 transition-colors"
                 >
-                  <CloudUpload className="h-3.5 w-3.5" />
+                  <CloudUpload className="h-3.5 w-3.5 text-amber-700" />
                   存至 Drive
                 </button>
               )}
+              <button
+                type="button"
+                disabled={activeResult.days_count === 0}
+                onClick={() => handleDownloadExcel(activeResult.shop_code)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-40 shadow-xs transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" />
+                匯出 Excel (.xlsx)
+              </button>
             </div>
           </div>
 
-          {/* Sub-tabs: Weekly Summary vs Mon..Sun + Search */}
-          <div className="px-6 py-3 border-b border-[#E7E1D8] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5">
+          {/* Sub-tabs: Weekly Summary vs Mon..Sun + Legend + Search */}
+          <div className="px-5 py-3 border-b border-[#E7E1D8] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 onClick={() => setActiveDayTab('SUMMARY')}
-                className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                   activeDayTab === 'SUMMARY'
-                    ? 'bg-[#F3ECE1] text-stone-900'
-                    : 'text-stone-500 hover:bg-stone-100'
+                    ? 'bg-[#F2EADF] text-stone-900'
+                    : 'text-stone-500 hover:bg-[#FAF8F5]'
                 }`}
               >
                 每週總表
@@ -639,10 +708,10 @@ export function ForecastPage() {
                   key={w.full}
                   type="button"
                   onClick={() => setActiveDayTab(w.full)}
-                  className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
+                  className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors ${
                     activeDayTab === w.full
-                      ? 'bg-[#F3ECE1] text-stone-900'
-                      : 'text-stone-500 hover:bg-stone-100'
+                      ? 'bg-[#F2EADF] text-stone-900'
+                      : 'text-stone-500 hover:bg-[#FAF8F5]'
                   }`}
                 >
                   星期{w.label}
@@ -650,54 +719,71 @@ export function ForecastPage() {
               ))}
             </div>
 
-            <div className="flex items-center gap-3 text-xs text-stone-500">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-stone-500">
+              {activeDayTab === 'SUMMARY' && category === 'BREAD' && showCompare && (
+                <div className="inline-flex items-center gap-2 text-[11px]">
+                  <span className="font-semibold text-amber-700">+N 建議加量</span>
+                  <span className="text-stone-300">/</span>
+                  <span className="font-semibold text-sky-600">-N 建議減量</span>
+                </div>
+              )}
               {activeResult.days_count > 0 && (
-                <span className="tabular-nums">
-                  有效樣本：{activeResult.date_min} ～ {activeResult.date_max}（共 {activeResult.days_count} 天）
+                <span className="tabular-nums text-[11px] text-stone-400">
+                  樣本：{activeResult.date_min} ～ {activeResult.date_max}（{activeResult.days_count} 天）
                 </span>
               )}
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="篩選 SKU / 名稱…"
-                className="rounded-xl border border-[#E7E1D8] px-3 py-1.5 text-xs text-stone-800 focus:outline-none focus:border-amber-500"
-              />
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-stone-400" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="篩選 SKU / 名稱…"
+                  className="rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] pl-8 pr-3 py-1.5 text-xs text-stone-800 focus:bg-white focus:outline-none focus:border-amber-500"
+                />
+              </div>
             </div>
           </div>
 
           {activeResult.days_count === 0 ? (
-            <div className="py-16 text-center text-sm text-stone-400">
-              此月份與分店暫無有效銷售資料（請確認已分享出貨 Google Sheet 或按右上角「匯入月報 Excel」）。
+            <div className="p-6">
+              <EmptyState
+                icon={<BarChart3 className="h-5 w-5" />}
+                title="此月份與分店暫無有效銷售資料"
+                description="請確認出貨 Google Sheet 權限，或按右上角「匯入月報 Excel」手動匯入。"
+                className="border-0 bg-transparent"
+              />
             </div>
           ) : activeDayTab === 'SUMMARY' ? (
-            <div className="overflow-x-auto">
+            <div className="max-h-[62vh] overflow-auto">
               <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5]/60 text-stone-500 font-semibold">
-                    <th className="py-3 px-4 w-24">SKU</th>
-                    <th className="py-3 px-4 min-w-[170px]">項目</th>
+                <thead className="sticky top-0 z-20">
+                  <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5] text-stone-500 font-semibold">
+                    <th className="sticky left-0 z-30 bg-[#FAF8F5] py-3 px-4 w-24">SKU</th>
+                    <th className="sticky left-24 z-30 bg-[#FAF8F5] py-3 px-4 min-w-[175px] border-r border-[#E7E1D8]/70">
+                      項目
+                    </th>
                     {WEEKDAY_COLS.map((w) => (
-                      <th key={w.key} className="py-3 px-3 text-center">
+                      <th key={w.key} className="py-3 px-3 text-center min-w-[64px]">
                         星期{w.label}
                       </th>
                     ))}
-                    <th className="py-3 px-4 text-right">週總量</th>
+                    <th className="py-3 px-4 text-right min-w-[76px]">週總量</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E7E1D8]/60">
                   {filteredSummary.map((row) => (
-                    <tr key={`${row.product_id}-${row.product_name}`} className="hover:bg-[#FAF8F5]/60">
-                      <td className="py-2.5 px-4 font-mono font-semibold text-stone-600">
+                    <tr key={`${row.product_id}-${row.product_name}`} className="group hover:bg-[#FAF8F5]">
+                      <td className="sticky left-0 z-10 bg-white group-hover:bg-[#FAF8F5] py-2.5 px-4 font-mono font-semibold text-stone-600">
                         {row.product_id}
                       </td>
-                      <td className="py-2.5 px-4 font-semibold text-stone-900">
+                      <td className="sticky left-24 z-10 bg-white group-hover:bg-[#FAF8F5] py-2.5 px-4 font-semibold text-stone-900 border-r border-[#E7E1D8]/70">
                         <div className="flex items-center gap-1.5">
-                          <span>{row.product_name}</span>
+                          <span className="truncate max-w-[165px]">{row.product_name}</span>
                           {row.sell_out_days_count >= 3 && (
                             <span
                               title={`一週有 ${row.sell_out_days_count} 天平均售罄，已套用 +${sellOutBuffer}% 積極緩衝`}
-                              className="inline-flex items-center gap-0.5 rounded-full bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-800"
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-800"
                             >
                               <Flame className="h-2.5 w-2.5" />
                               常完售
@@ -737,10 +823,10 @@ export function ForecastPage() {
               </table>
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="max-h-[62vh] overflow-auto">
               <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5]/60 text-stone-500 font-semibold">
+                <thead className="sticky top-0 z-10">
+                  <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5] text-stone-500 font-semibold">
                     <th className="py-3 px-4">SKU</th>
                     <th className="py-3 px-4">項目</th>
                     <th className="py-3 px-4 text-right">每日總生產均值</th>
@@ -760,7 +846,7 @@ export function ForecastPage() {
                       )
                     })
                     .map((row) => (
-                      <tr key={`${row.product_id}-${row.product_name}`} className="hover:bg-[#FAF8F5]/60">
+                      <tr key={`${row.product_id}-${row.product_name}`} className="hover:bg-[#FAF8F5]">
                         <td className="py-2.5 px-4 font-mono font-semibold text-stone-600">
                           {row.product_id}
                         </td>
@@ -796,24 +882,32 @@ export function ForecastPage() {
         </div>
       )}
 
-      {/* Rules Manager Modal */}
+      {/* Rules Manager Modal (Esc closable) */}
       {rulesOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/35 backdrop-blur-[2px] p-4 animate-fade-in"
           onClick={() => setRulesOpen(false)}
         >
           <div
-            className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-3xl border border-[#E7E1D8] bg-white p-6 shadow-xl space-y-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="組合與拆件規則管理"
+            className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-2xl border border-[#E7E1D8] bg-white p-5 sm:p-6 shadow-2xl space-y-4 animate-scale-in"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-base font-bold text-stone-900">組合與拆件規則管理</h3>
-                <p className="text-xs text-stone-500">
-                  以後新增組合套裝或盒裝折算只需在此新增，無須修改 Python 程式碼。
+                <p className="text-xs text-stone-500 mt-0.5">
+                  新增組合套裝或盒裝折算規則後，計算預測時會自動套用。
                 </p>
               </div>
-              <button type="button" onClick={() => setRulesOpen(false)} className="text-stone-400 hover:text-stone-800">
+              <button
+                type="button"
+                onClick={() => setRulesOpen(false)}
+                aria-label="關閉 (Esc)"
+                className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -822,8 +916,8 @@ export function ForecastPage() {
               {(meta?.rules || []).map((rule) => (
                 <div key={rule.id} className="flex items-center justify-between gap-3 px-4 py-3 bg-white text-xs">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="rounded-md bg-[#F3ECE1] px-2 py-0.5 text-[10px] font-bold text-stone-800">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-md bg-[#F2EADF] px-2 py-0.5 text-[10px] font-bold text-stone-800">
                         {ruleTypeLabel(rule.rule_type)}
                       </span>
                       <span className="font-mono font-bold text-stone-900">{rule.source_match}</span>
@@ -858,7 +952,8 @@ export function ForecastPage() {
                     <button
                       type="button"
                       onClick={() => deleteRuleMut.mutate(rule.id)}
-                      className="p-1 text-stone-400 hover:text-rose-600"
+                      aria-label="刪除規則"
+                      className="rounded-lg p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -907,7 +1002,7 @@ export function ForecastPage() {
                 <input
                   value={newRuleTargets}
                   onChange={(e) => setNewRuleTargets(e.target.value)}
-                  placeholder="目標 SKU (逗號分隔, 例: C021,C032)"
+                  placeholder="目標 SKU（逗號分隔，例：C021,C032）"
                   className="rounded-xl border border-[#E7E1D8] bg-white px-2.5 py-1.5 text-xs sm:col-span-2"
                 />
               </div>
@@ -918,7 +1013,7 @@ export function ForecastPage() {
                   value={newRuleMult}
                   onChange={(e) => setNewRuleMult(e.target.value)}
                   placeholder="倍率"
-                  className="w-20 rounded-xl border border-[#E7E1D8] bg-white px-2.5 py-1.5 text-xs tabular-nums"
+                  className="no-spinner w-20 rounded-xl border border-[#E7E1D8] bg-white px-2.5 py-1.5 text-xs tabular-nums"
                 />
                 <input
                   value={newRuleNote}

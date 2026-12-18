@@ -1,0 +1,455 @@
+import { useEffect, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  BookOpen,
+  RefreshCw,
+  ShoppingBag,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react'
+import { api } from '../../api'
+import { EmptyState, useToast } from '../ui'
+import type { InboxMetaResponse } from '../../types'
+
+interface InboxKbDrawerProps {
+  open: boolean
+  meta?: InboxMetaResponse
+  onClose: () => void
+}
+
+export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
+  const qc = useQueryClient()
+  const toast = useToast()
+  const [kbTab, setKbTab] = useState<'kb' | 'products' | 'style'>('kb')
+  const [kbSearch, setKbSearch] = useState('')
+  const [kbTitle, setKbTitle] = useState('')
+  const [kbCat, setKbCat] = useState('常見問題')
+  const [kbZh, setKbZh] = useState('')
+  const [kbEn, setKbEn] = useState('')
+  const [prodSearch, setProdSearch] = useState('')
+  const [styleReply, setStyleReply] = useState('')
+  const [styleStaff, setStyleStaff] = useState('')
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, onClose])
+
+  const { data: kbData } = useQuery({
+    queryKey: ['inbox-kb', kbSearch],
+    queryFn: () => api.listKbEntries(kbSearch),
+    enabled: open && kbTab === 'kb',
+  })
+
+  const { data: prodData } = useQuery({
+    queryKey: ['inbox-products', prodSearch],
+    queryFn: () => api.listShopifyProducts(prodSearch),
+    enabled: open && kbTab === 'products',
+  })
+
+  const { data: styleData } = useQuery({
+    queryKey: ['inbox-styles'],
+    queryFn: api.listStyleSamples,
+    enabled: open && kbTab === 'style',
+  })
+
+  const syncKbMut = useMutation({
+    mutationFn: api.syncKbSheet,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-kb'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success(`已同步 CS Quick Reply 試算表：共 ${res.synced} 條範本`)
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  })
+
+  const syncProdMut = useMutation({
+    mutationFn: api.syncShopifyProducts,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-products'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success(`已同步 Shopify 產品目錄：共 ${res.synced} 項產品`)
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  })
+
+  const saveKbMut = useMutation({
+    mutationFn: () =>
+      api.saveKbEntry({
+        category: kbCat,
+        title: kbTitle,
+        content_zh: kbZh,
+        content_en: kbEn,
+      }),
+    onSuccess: () => {
+      setKbTitle('')
+      setKbZh('')
+      setKbEn('')
+      qc.invalidateQueries({ queryKey: ['inbox-kb'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success('已新增知識庫條目')
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  })
+
+  const delKbMut = useMutation({
+    mutationFn: api.deleteKbEntry,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['inbox-kb'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.info('已移除知識庫條目')
+    },
+  })
+
+  const addStyleMut = useMutation({
+    mutationFn: () =>
+      api.addStyleSample({
+        staff_reply: styleReply,
+        staff_name: styleStaff || 'CS',
+      }),
+    onSuccess: () => {
+      setStyleReply('')
+      setStyleStaff('')
+      qc.invalidateQueries({ queryKey: ['inbox-styles'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success('已新增客服語氣範本')
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  })
+
+  const delStyleMut = useMutation({
+    mutationFn: api.deleteStyleSample,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['inbox-styles'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.info('已移除語氣範本')
+    },
+  })
+
+  const learnStyleMut = useMutation({
+    mutationFn: api.learnGmailStyle,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-styles'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success(`已從 Gmail 已寄出郵件學習 ${res.learned} 條真實語氣範本`)
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  })
+
+  const importMboxMut = useMutation({
+    mutationFn: api.importStyleMbox,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-styles'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success(`已從 Google Groups 匯出檔（掃描 ${res.scanned} 封）學習 ${res.imported} 條真實回覆`)
+    },
+    onError: (err) => toast.error(`匯入 .mbox 失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
+  if (!open) return null
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-stone-950/35 backdrop-blur-[2px] animate-fade-in"
+      onClick={onClose}
+    >
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label="AI 知識庫、產品目錄與客服語氣"
+        className="w-full max-w-2xl bg-white h-full flex flex-col border-l border-[#E7E1D8] shadow-2xl animate-slide-in-right"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-[#E7E1D8] flex items-center justify-between gap-3 shrink-0">
+          <div>
+            <h3 className="text-base font-bold text-stone-900">AI 知識庫、Shopify 產品與客服語氣</h3>
+            <p className="text-xs text-stone-500 mt-0.5">
+              所有啟用中的資料都會自動作為 AI 生成回覆草稿的參考依據
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="關閉 (Esc)"
+            className="rounded-xl p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Tab Strip */}
+        <div className="px-6 py-3 border-b border-[#E7E1D8]/80 bg-[#FAF8F5] flex flex-wrap items-center gap-1.5 shrink-0">
+          {[
+            { id: 'kb' as const, label: `快捷回覆與 FAQ (${meta?.counts.kb_entries ?? 0})` },
+            { id: 'products' as const, label: `Shopify 產品 (${meta?.counts.shopify_products ?? 0})` },
+            { id: 'style' as const, label: `客服語氣範本 (${meta?.counts.style_samples ?? 0})` },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setKbTab(t.id)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors tabular-nums ${
+                kbTab === t.id
+                  ? 'bg-stone-900 text-white'
+                  : 'bg-white border border-[#E7E1D8] text-stone-600 hover:bg-[#F2EADF]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Tab Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-4">
+          {kbTab === 'kb' && (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={kbSearch}
+                  onChange={(e) => setKbSearch(e.target.value)}
+                  placeholder="搜尋快捷回覆或關鍵字…"
+                  className="flex-1 rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs focus:bg-white focus:border-amber-500 focus:outline-none"
+                />
+                {meta?.cs_quick_reply_sheet_ready && (
+                  <button
+                    type="button"
+                    disabled={syncKbMut.isPending}
+                    onClick={() => syncKbMut.mutate()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 transition-colors"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncKbMut.isPending ? 'animate-spin' : ''}`} />
+                    同步 CS Quick Reply 試算表
+                  </button>
+                )}
+              </div>
+
+              <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5] p-4 space-y-2.5">
+                <div className="text-xs font-bold text-stone-800">新增店舖知識 / 快捷回覆</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    value={kbCat}
+                    onChange={(e) => setKbCat(e.target.value)}
+                    placeholder="分類（例：分店地址）"
+                    className="rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
+                  />
+                  <input
+                    value={kbTitle}
+                    onChange={(e) => setKbTitle(e.target.value)}
+                    placeholder="標題（例：五間分店地址及營業時間）"
+                    className="sm:col-span-2 rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <textarea
+                  rows={2}
+                  value={kbZh}
+                  onChange={(e) => setKbZh(e.target.value)}
+                  placeholder="中文內容 / 快捷回覆正文"
+                  className="w-full rounded-xl border border-[#E7E1D8] bg-white p-2.5 text-xs focus:border-amber-500 focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={kbEn}
+                    onChange={(e) => setKbEn(e.target.value)}
+                    placeholder="英文版本（選填）"
+                    className="flex-1 rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!kbTitle.trim() || saveKbMut.isPending}
+                    onClick={() => saveKbMut.mutate()}
+                    className="rounded-xl bg-amber-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-40"
+                  >
+                    儲存條目
+                  </button>
+                </div>
+              </div>
+
+              {(kbData?.entries || []).length === 0 ? (
+                <EmptyState
+                  icon={<BookOpen className="h-5 w-5" />}
+                  title="暫無知識庫條目"
+                  description="可按上方按鈕同步 CS Quick Reply 試算表，或手動新增常見回覆。"
+                />
+              ) : (
+                <div className="space-y-2">
+                  {(kbData?.entries || []).map((e) => (
+                    <div key={e.id} className="rounded-2xl border border-[#E7E1D8] p-3.5 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="rounded-md bg-[#F2EADF] px-2 py-0.5 text-[10px] font-bold text-stone-800">
+                            {e.category}
+                          </span>
+                          <span className="font-bold text-stone-900 truncate">{e.title}</span>
+                          {e.source === 'google_sheet' && (
+                            <span className="rounded-full bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 text-[10px] text-emerald-700 font-semibold">
+                              Sheet 同步
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => delKbMut.mutate(e.id)}
+                          aria-label="刪除條目"
+                          className="rounded-lg p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600 shrink-0"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="text-stone-600 whitespace-pre-wrap leading-relaxed">
+                        {e.content_zh || e.content_en}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          {kbTab === 'products' && (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={prodSearch}
+                  onChange={(e) => setProdSearch(e.target.value)}
+                  placeholder="搜尋 Shopify 產品名稱、成分或標籤…"
+                  className="flex-1 rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs focus:bg-white focus:border-amber-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={syncProdMut.isPending}
+                  onClick={() => syncProdMut.mutate()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+                >
+                  <ShoppingBag className="h-3.5 w-3.5" />
+                  {syncProdMut.isPending ? '同步中…' : '立即同步產品'}
+                </button>
+              </div>
+
+              {(prodData?.products || []).length === 0 ? (
+                <EmptyState
+                  icon={<ShoppingBag className="h-5 w-5" />}
+                  title="尚未同步 Shopify 產品"
+                  description="按上方按鈕即可同步所有上架中的網店產品與價格給 AI 參考。"
+                />
+              ) : (
+                <div className="space-y-2">
+                  {(prodData?.products || []).map((p) => (
+                    <div key={p.shopify_product_id} className="rounded-2xl border border-[#E7E1D8] p-3 flex gap-3 text-xs">
+                      {p.image_url && (
+                        <img
+                          src={p.image_url}
+                          alt={p.title}
+                          className="h-14 w-14 rounded-xl object-cover shrink-0 border border-[#E7E1D8]"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-stone-900 truncate">{p.title}</span>
+                          <span className="font-bold text-amber-800 shrink-0 tabular-nums">
+                            {p.price_range}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-stone-500 line-clamp-2 mt-0.5 leading-relaxed">
+                          {p.body_text}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          {kbTab === 'style' && (
+            <>
+              <div className="rounded-2xl border border-amber-200/90 bg-amber-50/55 p-4 text-xs space-y-2.5">
+                <div className="text-amber-950 font-medium leading-relaxed">
+                  讓 AI 優先模仿過往資深客服同事的真實語氣與做法：可先匯入 Google Groups 歷史紀錄作基準，日後同事回覆時亦可勾選累積最新範本。
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs font-semibold text-stone-800 hover:bg-[#FAF8F5] cursor-pointer">
+                    <Upload className="h-3.5 w-3.5 text-amber-700" />
+                    <span>{importMboxMut.isPending ? '解析中…' : '匯入 Google Groups (.mbox)'}</span>
+                    <input
+                      type="file"
+                      accept=".mbox,.eml,.txt"
+                      className="hidden"
+                      disabled={importMboxMut.isPending}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0]
+                        if (f) importMboxMut.mutate(f)
+                        e.target.value = ''
+                      }}
+                    />
+                  </label>
+                  {meta?.channels.gmail_connected && (
+                    <button
+                      type="button"
+                      disabled={learnStyleMut.isPending}
+                      onClick={() => learnStyleMut.mutate()}
+                      className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 shrink-0"
+                    >
+                      {learnStyleMut.isPending ? '學習中…' : '從 Gmail 已寄出學習（近 3 年）'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5] p-4 space-y-2.5">
+                <div className="text-xs font-bold text-stone-800">手動新增優秀過往回覆作語氣參考</div>
+                <input
+                  value={styleStaff}
+                  onChange={(e) => setStyleStaff(e.target.value)}
+                  placeholder="同事名稱（選填，例：CS 同事）"
+                  className="w-full rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
+                />
+                <textarea
+                  rows={3}
+                  value={styleReply}
+                  onChange={(e) => setStyleReply(e.target.value)}
+                  placeholder="貼上一則平時最滿意的真實客人回覆（AI 會優先模仿這個語氣與禮貌格式）"
+                  className="w-full rounded-xl border border-[#E7E1D8] bg-white p-2.5 text-xs focus:border-amber-500 focus:outline-none"
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={!styleReply.trim() || addStyleMut.isPending}
+                    onClick={() => addStyleMut.mutate()}
+                    className="rounded-xl bg-amber-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-40"
+                  >
+                    加入語氣庫
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {(styleData?.samples || []).map((s) => (
+                  <div key={s.id} className="rounded-2xl border border-[#E7E1D8] p-3.5 text-xs space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-stone-400">
+                      <span className="font-bold text-stone-700">{s.staff_name || 'CS Team'}</span>
+                      <button
+                        type="button"
+                        onClick={() => delStyleMut.mutate(s.id)}
+                        aria-label="刪除語氣範本"
+                        className="rounded-lg p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="text-stone-700 whitespace-pre-wrap leading-relaxed">{s.staff_reply}</div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      </aside>
+    </div>
+  )
+}

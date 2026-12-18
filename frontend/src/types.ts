@@ -590,3 +590,12 @@ export interface AuditLogRecord {
   after_json: string
   created_at: string
 }
+
+export interface SyncLogRecord {
+  id: number
+  job_name: string
+  status: string
+  records_processed: number
+  detail: string
+  created_at: string
+}

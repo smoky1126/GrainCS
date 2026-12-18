@@ -2,20 +2,27 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
+  AlertTriangle,
+  Cake,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
   Flame,
   Loader2,
+  Mail,
+  MapPin,
   PencilLine,
+  Phone,
   RotateCcw,
   Save,
   Sheet,
   ShieldCheck,
+  User,
   X,
 } from 'lucide-react'
 import { api, shopBadgeClasses } from '../api'
+import { useToast } from './ui'
 import type { ShopMeta, UserRole } from '../types'
 
 interface OrderDrawerProps {
@@ -39,6 +46,7 @@ const FIELD_LABELS_ZH: Record<string, string> = {
 
 export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerProps) {
   const qc = useQueryClient()
+  const toast = useToast()
   const [pickupDate, setPickupDate] = useState('')
   const [timeSlot, setTimeSlot] = useState('')
   const [shopLabel, setShopLabel] = useState('')
@@ -48,8 +56,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
   const [fulfillmentStatus, setFulfillmentStatus] = useState('unfulfilled')
   const [internalNote, setInternalNote] = useState('')
   const [dispatchShop, setDispatchShop] = useState('')
-  const [statusMsg, setStatusMsg] = useState<{ text: string; tone: 'ok' | 'info' } | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [copiedSummary, setCopiedSummary] = useState(false)
 
   const canEditCs = userRole === 'admin' || userRole === 'cs'
 
@@ -58,6 +65,17 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
     queryFn: () => api.getOrderDetail(orderId!),
     enabled: Boolean(orderId),
   })
+
+  useEffect(() => {
+    if (!orderId) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [orderId, onClose])
 
   useEffect(() => {
     if (data?.order) {
@@ -71,31 +89,30 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       setFulfillmentStatus(o.fulfillment_status || 'unfulfilled')
       setInternalNote(o.internal_note || '')
       setDispatchShop(o.dispatch_shop || '')
-      setStatusMsg(null)
-      setCopied(false)
+      setCopiedSummary(false)
     }
   }, [data?.order])
 
   const patchMut = useMutation({
     mutationFn: (payload: Parameters<typeof api.patchOrder>[1]) => api.patchOrder(orderId!, payload),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       qc.invalidateQueries({ queryKey: ['orders'] })
       qc.invalidateQueries({ queryKey: ['dashboard'] })
       qc.invalidateQueries({ queryKey: ['order-detail', orderId] })
-      if (res.sheet_sync?.synced) {
-        setStatusMsg({
-          text: `✓ 已儲存並即時同步至 AppSheet 試算表 (第 ${res.sheet_sync.row} 列)`,
-          tone: 'ok',
-        })
+      if (vars.clear_overrides) {
+        toast.info('已解除人工鎖定，下次同步將跟隨 Shopify 資料')
+      } else if (res.sheet_sync?.synced) {
+        toast.success(`已儲存並同步至 AppSheet 試算表（第 ${res.sheet_sync.row} 列）`)
       } else if (res.sheet_sync?.status === 'pending_google_config') {
-        setStatusMsg({
-          text: '✓ 已儲存並鎖定修正（連線 Google Service Account 後將自動同步至 AppSheet）',
-          tone: 'info',
-        })
+        toast.info('已儲存並鎖定修正（尚未連接 Google Service Account）')
+      } else if (vars.kitchen_checked !== undefined && Object.keys(vars).length === 1) {
+        toast.success(vars.kitchen_checked ? '已標記廚房備貨完成' : '已取消備貨標記')
       } else {
-        setStatusMsg({ text: '✓ 已儲存變更', tone: 'ok' })
+        toast.success('已儲存訂單變更')
       }
-      setTimeout(() => setStatusMsg(null), 4000)
+    },
+    onError: (err) => {
+      toast.error(`儲存失敗：${err instanceof Error ? err.message : String(err)}`)
     },
   })
 
@@ -105,14 +122,14 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       qc.invalidateQueries({ queryKey: ['orders'] })
       qc.invalidateQueries({ queryKey: ['dashboard'] })
       qc.invalidateQueries({ queryKey: ['order-detail', orderId] })
-      setStatusMsg({
-        text:
-          decision === 'accept_shopify'
-            ? '✓ 已套用 Shopify 最新資料並解除該欄鎖定'
-            : '✓ 已保留 CS 人工修正並忽略 Shopify 差異',
-        tone: 'ok',
-      })
-      setTimeout(() => setStatusMsg(null), 4000)
+      toast.success(
+        decision === 'accept_shopify'
+          ? '已套用 Shopify 最新資料並解除該欄鎖定'
+          : '已保留 CS 人工修正並忽略 Shopify 差異',
+      )
+    },
+    onError: (err) => {
+      toast.error(`處理衝突失敗：${err instanceof Error ? err.message : String(err)}`)
     },
   })
 
@@ -128,6 +145,29 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       .map((s) => s.label.replace('自取', '送貨')),
   ]
 
+  const isDirty = Boolean(
+    order &&
+      (pickupDate !== (order.pickup_date || '') ||
+        timeSlot !== (order.time_slot || '') ||
+        shopLabel !== (order.shop_label || '') ||
+        birthdayPlate !== (order.birthday_plate || '') ||
+        customerNote !== (order.customer_note || '') ||
+        paymentStatus !== (order.payment_status || 'PAID') ||
+        fulfillmentStatus !== (order.fulfillment_status || 'unfulfilled') ||
+        internalNote !== (order.internal_note || '') ||
+        dispatchShop !== (order.dispatch_shop || '')),
+  )
+
+  const hasCustomerInfo = Boolean(
+    order &&
+      (order.customer_name || order.customer_phone || order.customer_email || order.delivery_address),
+  )
+
+  const copyText = (text: string, label: string) => {
+    navigator.clipboard?.writeText(text)
+    toast.success(`已複製${label}`)
+  }
+
   const handleCopySummary = () => {
     if (!order) return
     const lines = [
@@ -138,8 +178,9 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       order.customer_note ? `備註：${order.customer_note}` : '',
     ].filter(Boolean)
     navigator.clipboard?.writeText(lines.join('\n'))
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1800)
+    setCopiedSummary(true)
+    toast.success('已複製訂單摘要，可直接貼上 WhatsApp')
+    window.setTimeout(() => setCopiedSummary(false), 1800)
   }
 
   const handleSaveCorrection = (syncToSheet: boolean) => {
@@ -168,11 +209,16 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-stone-950/35 backdrop-blur-[2px] animate-fade-in">
       <div className="fixed inset-0" onClick={onClose} />
-      <aside className="relative z-10 flex h-full w-full max-w-xl flex-col bg-[#F7F4EF] shadow-2xl border-l border-[#E7E1D8] animate-slide-in-right">
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label={order ? `訂單 ${order.order_name}` : '訂單詳情'}
+        className="relative z-10 flex h-full w-full max-w-xl flex-col bg-[#FAF8F5] shadow-2xl border-l border-[#E7E1D8] animate-slide-in-right"
+      >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#E7E1D8] bg-white px-5 py-4">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-xl font-bold text-stone-900 tabular-nums">
+        <div className="flex items-center justify-between gap-3 border-b border-[#E7E1D8] bg-white px-5 py-4 shrink-0">
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <h2 className="text-lg sm:text-xl font-bold text-stone-900 tabular-nums">
               {order?.order_name || '載入中…'}
             </h2>
             {order && (
@@ -185,40 +231,41 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
               </span>
             )}
             {order?.is_large_order && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-orange-100 px-2.5 py-0.5 text-xs font-bold text-orange-800">
-                <Flame className="h-3.5 w-3.5" /> 大單 ({order.total_units})
+              <span className="inline-flex items-center gap-1 rounded-full bg-orange-100 px-2 py-0.5 text-[11px] font-bold text-orange-800 tabular-nums">
+                <Flame className="h-3 w-3" /> 大單 ({order.total_units})
               </span>
             )}
             {order?.has_manual_override && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-bold text-sky-800">
-                <ShieldCheck className="h-3.5 w-3.5" /> CS 已鎖定修正
+              <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 border border-sky-200 px-2 py-0.5 text-[11px] font-bold text-sky-700">
+                <ShieldCheck className="h-3 w-3" /> CS 已鎖定
               </span>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 transition-colors"
-            aria-label="關閉"
+            className="rounded-xl p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 transition-colors shrink-0"
+            aria-label="關閉 (Esc)"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        {/* Body */}
+        {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
           {isLoading || !order ? (
             <div className="flex items-center justify-center py-20 text-stone-500 gap-2">
-              <Loader2 className="h-5 w-5 animate-spin text-amber-600" />
-              <span>讀取訂單詳情…</span>
+              <Loader2 className="h-5 w-5 animate-spin text-amber-700" />
+              <span className="text-xs font-medium">正在讀取訂單詳情…</span>
             </div>
           ) : (
             <>
               {/* Side-by-Side Shopify Conflict Resolver (Trigger #4) */}
               {canEditCs && conflictEntries.length > 0 && (
                 <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-3">
-                  <div className="text-xs font-bold text-amber-950">
-                    ⚡ 偵測到門市/客人在 Shopify 修改了 CS 已鎖定的欄位
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                    <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+                    偵測到 Shopify 更新了 CS 已鎖定的欄位
                   </div>
                   <div className="space-y-2 text-xs">
                     {conflictEntries.map(([field, pair]) => (
@@ -248,7 +295,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                       type="button"
                       disabled={resolveMut.isPending}
                       onClick={() => resolveMut.mutate('accept_shopify')}
-                      className="rounded-xl bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
+                      className="rounded-xl bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
                     >
                       套用 Shopify 最新資料
                     </button>
@@ -256,7 +303,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                       type="button"
                       disabled={resolveMut.isPending}
                       onClick={() => resolveMut.mutate('keep_cs')}
-                      className="rounded-xl border border-amber-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100/60"
+                      className="rounded-xl border border-amber-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100/60 disabled:opacity-50"
                     >
                       保留 CS 修正
                     </button>
@@ -270,19 +317,20 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                   <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
                   <div>
                     <div className="font-bold">待 CS 核對項目</div>
-                    <div className="mt-0.5">{order.needs_check_reasons}</div>
+                    <div className="mt-0.5 leading-relaxed">{order.needs_check_reasons}</div>
                   </div>
                 </div>
               )}
 
-              {/* Quick Actions */}
+              {/* Quick Actions Strip */}
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  disabled={patchMut.isPending}
                   onClick={() => patchMut.mutate({ kitchen_checked: !order.kitchen_checked })}
                   className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all ${
                     order.kitchen_checked
-                      ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs'
+                      ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-2xs'
                       : 'bg-white border border-[#E7E1D8] text-stone-700 hover:border-emerald-400 hover:text-emerald-700'
                   }`}
                 >
@@ -297,7 +345,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                   onClick={handleCopySummary}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:border-amber-400 hover:text-amber-800 transition-colors"
                 >
-                  {copied ? (
+                  {copiedSummary ? (
                     <>
                       <Check className="h-3.5 w-3.5 text-emerald-600" />
                       已複製摘要
@@ -305,12 +353,12 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                   ) : (
                     <>
                       <Copy className="h-3.5 w-3.5" />
-                      複製給 WhatsApp
+                      複製摘要
                     </>
                   )}
                 </button>
 
-                {data?.shopify_admin_url && (
+                {data?.shopify_admin_url && canEditCs && (
                   <a
                     href={data.shopify_admin_url}
                     target="_blank"
@@ -318,34 +366,92 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                     className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:border-amber-400 hover:text-amber-800 transition-colors"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    Shopify / Zapiet 核對
+                    在 Shopify 開啟
                   </a>
                 )}
               </div>
 
+              {/* Customer & Delivery Contact Card */}
+              {hasCustomerInfo && (
+                <div className="rounded-2xl border border-[#E7E1D8] bg-white px-4 py-3 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                      {order.customer_name && (
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-stone-900">
+                          <User className="h-3.5 w-3.5 text-stone-400" />
+                          {order.customer_name}
+                        </span>
+                      )}
+                      {order.customer_phone && (
+                        <span className="inline-flex items-center gap-1.5">
+                          <Phone className="h-3.5 w-3.5 text-stone-400" />
+                          <a
+                            href={`tel:${order.customer_phone.replace(/\s+/g, '')}`}
+                            className="font-semibold text-amber-800 hover:underline tabular-nums"
+                          >
+                            {order.customer_phone}
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => copyText(order.customer_phone, '客人電話')}
+                            className="rounded p-0.5 text-stone-400 hover:bg-[#FAF8F5] hover:text-stone-700"
+                            title="複製電話"
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                        </span>
+                      )}
+                      {order.customer_email && (
+                        <span className="inline-flex items-center gap-1.5 text-stone-500">
+                          <Mail className="h-3.5 w-3.5 text-stone-400" />
+                          <span className="truncate max-w-[200px]">{order.customer_email}</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {order.delivery_address && (
+                    <div className="flex items-start justify-between gap-2 border-t border-[#E7E1D8]/60 pt-2 text-stone-600">
+                      <span className="inline-flex items-start gap-1.5 leading-relaxed">
+                        <MapPin className="h-3.5 w-3.5 text-amber-700 shrink-0 mt-0.5" />
+                        <span>{order.delivery_address}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(order.delivery_address, '送貨地址')}
+                        className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-[#E7E1D8] bg-[#FAF8F5] px-2 py-0.5 text-[11px] font-medium text-stone-600 hover:text-stone-900"
+                      >
+                        <Copy className="h-3 w-3" /> 複製地址
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Line Items Table */}
               <div className="rounded-2xl border border-[#E7E1D8] bg-white overflow-hidden">
-                <div className="border-b border-stone-100 bg-[#FAF8F5] px-4 py-2.5 flex items-center justify-between">
+                <div className="border-b border-[#E7E1D8]/80 bg-[#FAF8F5] px-4 py-2.5 flex items-center justify-between">
                   <span className="text-xs font-bold text-stone-700">訂購項目明細</span>
                   <span className="text-xs font-semibold text-stone-500 tabular-nums">
                     {order.item_count} 款 · 共 {order.total_units} 件
                   </span>
                 </div>
                 <table className="w-full text-sm">
-                  <tbody className="divide-y divide-stone-100">
+                  <tbody className="divide-y divide-[#E7E1D8]/60">
                     {data.items.map((it) => (
-                      <tr key={it.id} className="hover:bg-stone-50/50">
+                      <tr key={it.id} className="hover:bg-[#FAF8F5]/60">
                         <td className="px-4 py-2.5 font-mono text-xs text-stone-400 w-20">
                           {it.sku || '—'}
                         </td>
                         <td className="px-2 py-2.5">
-                          <div className="font-semibold text-stone-900">{it.title_zh || it.title_en}</div>
+                          <div className="text-[13px] font-semibold text-stone-900">
+                            {it.title_zh || it.title_en}
+                          </div>
                           {it.title_en && it.title_en !== it.title_zh && (
-                            <div className="text-xs text-stone-400">{it.title_en}</div>
+                            <div className="text-[11px] text-stone-400">{it.title_en}</div>
                           )}
                         </td>
                         <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          <span className="inline-flex rounded-lg bg-[#FAF8F5] border border-stone-200 px-2 py-0.5 text-xs font-bold text-stone-900 tabular-nums">
+                          <span className="inline-flex rounded-lg bg-[#FAF8F5] border border-[#E7E1D8] px-2 py-0.5 text-xs font-bold text-stone-900 tabular-nums">
                             × {it.quantity}
                           </span>
                         </td>
@@ -355,42 +461,31 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                 </table>
               </div>
 
-              {/* CS Direct Correction & Sync to AppSheet Panel */}
+              {/* CS Direct Correction Form */}
               {canEditCs ? (
-                <div className="rounded-2xl border border-[#E7E1D8] bg-white p-4 space-y-3.5 shadow-[0_1px_3px_rgba(28,25,23,0.03)]">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="rounded-2xl border border-[#E7E1D8] bg-white p-4 space-y-3.5 shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
+                  <div className="flex items-start justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-bold text-stone-900 flex items-center gap-1.5">
                         <PencilLine className="h-4 w-4 text-amber-700" />
-                        核對 / 修正訂單資料（同步至 AppSheet）
+                        核對與修正訂單資料
                       </h3>
                       <p className="text-[11px] text-stone-400 mt-0.5">
-                        取代手動改 Google Sheet — 修正後自動鎖定；若門市再改 Shopify 會彈出比對提示
+                        修改後會自動鎖定，避免被 Shopify 自動同步覆蓋；可一鍵同步至 AppSheet 試算表
                       </p>
                     </div>
                     {order.has_manual_override && (
                       <button
                         type="button"
+                        disabled={patchMut.isPending}
                         onClick={() => patchMut.mutate({ clear_overrides: true })}
-                        className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 text-[11px] font-semibold text-stone-500 hover:text-stone-800 hover:bg-stone-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E7E1D8] px-2 py-1 text-[11px] font-semibold text-stone-500 hover:text-stone-800 hover:bg-[#FAF8F5] shrink-0"
                         title="解除人工鎖定，允許下次 Shopify 同步重新覆蓋"
                       >
                         <RotateCcw className="h-3 w-3" /> 解除鎖定
                       </button>
                     )}
                   </div>
-
-                  {statusMsg && (
-                    <div
-                      className={`rounded-xl px-3 py-2 text-xs font-semibold ${
-                        statusMsg.tone === 'ok'
-                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                          : 'bg-sky-50 text-sky-800 border border-sky-200'
-                      }`}
-                    >
-                      {statusMsg.text}
-                    </div>
-                  )}
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
@@ -406,13 +501,13 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                     </div>
                     <div>
                       <label className="block text-[11px] font-semibold text-stone-500 mb-1">
-                        時段 (選填)
+                        時段（選填）
                       </label>
                       <input
                         type="text"
                         value={timeSlot}
                         onChange={(e) => setTimeSlot(e.target.value)}
-                        placeholder="例如 13:30-14:30"
+                        placeholder="例：13:30-14:30"
                         className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-sm text-stone-800 tabular-nums focus:border-amber-500 focus:bg-white focus:outline-none"
                       />
                     </div>
@@ -448,31 +543,32 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                         onChange={(e) => setPaymentStatus(e.target.value)}
                         className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-sm font-medium text-stone-800 focus:border-amber-500 focus:bg-white focus:outline-none"
                       >
-                        <option value="PAID">PAID（已付款）</option>
-                        <option value="PENDING">PENDING（未付款）</option>
-                        <option value="REFUNDED">REFUNDED（已退款）</option>
+                        <option value="PAID">已付款 (PAID)</option>
+                        <option value="PENDING">未付款 (PENDING)</option>
+                        <option value="REFUNDED">已退款 (REFUNDED)</option>
                       </select>
                     </div>
 
                     <div>
                       <label className="block text-[11px] font-semibold text-stone-500 mb-1">
-                        出貨 / Hold 狀態
+                        出貨 / 暫緩狀態
                       </label>
                       <select
                         value={fulfillmentStatus}
                         onChange={(e) => setFulfillmentStatus(e.target.value)}
                         className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-sm font-medium text-stone-800 focus:border-amber-500 focus:bg-white focus:outline-none"
                       >
-                        <option value="unfulfilled">unfulfilled（待取貨/出貨）</option>
-                        <option value="fulfilled">fulfilled（已完成）</option>
-                        <option value="On Hold">On Hold（暫緩生產）</option>
+                        <option value="unfulfilled">待取貨 / 待送貨</option>
+                        <option value="fulfilled">已完成</option>
+                        <option value="On Hold">暫緩生產 (On Hold)</option>
                       </select>
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-amber-800 mb-1">
-                      🎂 生日牌內容
+                    <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 mb-1">
+                      <Cake className="h-3.5 w-3.5" />
+                      生日牌內容
                     </label>
                     <textarea
                       rows={2}
@@ -485,7 +581,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
 
                   <div>
                     <label className="block text-[11px] font-semibold text-stone-500 mb-1">
-                      訂單備註（會顯示於 AppSheet 卡片）
+                      訂單備註（顯示於廚房及 AppSheet 卡片）
                     </label>
                     <textarea
                       rows={2}
@@ -497,43 +593,25 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
 
                   <div>
                     <label className="block text-[11px] font-semibold text-stone-500 mb-1">
-                      CS 內部備註（只供 CS 查看，例如 Lalamove 報價）
+                      CS 內部備註（只供客服內部查閱，例如 Lalamove 報價）
                     </label>
                     <input
                       type="text"
                       value={internalNote}
                       onChange={(e) => setInternalNote(e.target.value)}
-                      placeholder="例如：Lalamove $85 · 客人已確認改時間"
+                      placeholder="例：Lalamove $85 · 客人已確認改時間"
                       className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-sm text-stone-800 focus:border-amber-500 focus:bg-white focus:outline-none"
                     />
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={patchMut.isPending}
-                      onClick={() => handleSaveCorrection(true)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-4 py-2.5 text-xs font-semibold text-white shadow-xs hover:bg-amber-800 disabled:opacity-60 transition-colors"
-                    >
-                      <Sheet className="h-3.5 w-3.5" />
-                      儲存並同步至 AppSheet
-                    </button>
-                    <button
-                      type="button"
-                      disabled={patchMut.isPending}
-                      onClick={() => handleSaveCorrection(false)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-60 transition-colors"
-                    >
-                      <Save className="h-3.5 w-3.5" />
-                      僅本地儲存
-                    </button>
                   </div>
                 </div>
               ) : (
                 <>
                   {order.birthday_plate && (
-                    <div className="rounded-2xl border border-amber-300 border-l-4 border-l-amber-500 bg-amber-50 p-4">
-                      <div className="text-xs font-bold text-amber-800 mb-1">🎂 生日牌內容</div>
+                    <div className="rounded-2xl border border-amber-300 border-l-4 border-l-amber-600 bg-amber-50 p-4">
+                      <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-800 mb-1">
+                        <Cake className="h-3.5 w-3.5" />
+                        生日牌內容
+                      </div>
                       <p className="text-base font-bold text-stone-900 whitespace-pre-wrap">
                         {order.birthday_plate}
                       </p>
@@ -548,16 +626,16 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                 </>
               )}
 
-              {/* Downstream Sync Preview (AppSheet Bridge) */}
+              {/* Collapsed Technical Sync Preview */}
               {canEditCs && (
-                <details className="rounded-2xl border border-[#E7E1D8] bg-white p-4 text-xs">
+                <details className="rounded-2xl border border-[#E7E1D8] bg-white px-4 py-3 text-xs">
                   <summary className="cursor-pointer font-semibold text-stone-500 hover:text-stone-800 select-none">
-                    查看 AppSheet 同步預覽 (Zapiet Sync 11 欄)
+                    進階：檢視試算表同步欄位
                   </summary>
-                  <div className="mt-3 rounded-xl bg-[#FAF8F5] p-3 border border-stone-100">
-                    <div className="font-bold text-stone-700 flex items-center gap-1.5 mb-1">
+                  <div className="mt-3 rounded-xl bg-[#FAF8F5] p-3 border border-[#E7E1D8]/70">
+                    <div className="font-semibold text-stone-700 flex items-center gap-1.5 mb-1">
                       <Sheet className="h-3.5 w-3.5 text-emerald-600" />
-                      AppSheet 同步列 (Zapiet Sync)
+                      同步資料預覽
                     </div>
                     <div className="font-mono text-[11px] text-stone-600 break-all">
                       {JSON.stringify(data.zapiet_sync_row_preview)}
@@ -568,6 +646,51 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
             </>
           )}
         </div>
+
+        {/* Sticky Footer Save Bar for CS/Admin */}
+        {canEditCs && order && (
+          <div className="border-t border-[#E7E1D8] bg-white px-5 py-3.5 shrink-0 flex flex-wrap items-center justify-between gap-2 shadow-[0_-4px_16px_rgba(28,25,23,0.04)]">
+            <div className="text-[11px] font-medium">
+              {isDirty ? (
+                <span className="inline-flex items-center gap-1.5 text-amber-800 font-semibold">
+                  <span className="h-2 w-2 rounded-full bg-amber-600" />
+                  尚有未儲存修改
+                </span>
+              ) : order.sheet_synced_at ? (
+                <span className="text-stone-400 tabular-nums">
+                  已同步 Sheet · {order.sheet_synced_at.replace('T', ' ').slice(5, 16)}
+                </span>
+              ) : (
+                <span className="text-stone-400">按 Esc 可關閉視窗</span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={patchMut.isPending}
+                onClick={() => handleSaveCorrection(false)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
+              >
+                <Save className="h-3.5 w-3.5" />
+                僅本地儲存
+              </button>
+              <button
+                type="button"
+                disabled={patchMut.isPending}
+                onClick={() => handleSaveCorrection(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-amber-800 disabled:opacity-50 transition-colors"
+              >
+                {patchMut.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sheet className="h-3.5 w-3.5" />
+                )}
+                儲存並同步至 Sheet
+              </button>
+            </div>
+          </div>
+        )}
       </aside>
     </div>
   )

@@ -22,6 +22,7 @@ import type {
   ShopifyProductRecord,
   SkuRecord,
   StyleSampleRecord,
+  SyncLogRecord,
   UserRole,
 } from './types'
 
@@ -140,6 +141,8 @@ export const api = {
     }),
 
   listAuditLogs: () => apiFetch<{ logs: AuditLogRecord[] }>('/api/settings/audit'),
+
+  listSyncLogs: () => apiFetch<{ logs: SyncLogRecord[] }>('/api/settings/sync-logs'),
 
   // ---------- Phase 2: Module 3 (M18 Daily Exporter) ----------
   getM18Matrix: (targetDate: string, refresh = false) => {
