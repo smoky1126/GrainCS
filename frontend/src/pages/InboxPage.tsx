@@ -122,10 +122,14 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
       if (res.status === 'ok') {
         const purgedPart =
           res.purged_existing && res.purged_existing > 0
-            ? `，並自動清理 ${res.purged_existing} 封舊系統/供應商郵件`
+            ? `，清理 ${res.purged_existing} 封系統郵件`
+            : ''
+        const resolvedPart =
+          res.auto_resolved && res.auto_resolved > 0
+            ? `，將 ${res.auto_resolved} 封已回覆／逾 3 個月郵件移至「已解決」`
             : ''
         toast.success(
-          `Gmail 同步完成：新增 ${res.synced} 封客人查詢（略過 ${res.skipped_junk ?? 0} 封非客人郵件${purgedPart}）`,
+          `Gmail 同步完成：新增 ${res.synced} 封查詢（略過 ${res.skipped_junk ?? 0} 封非客人${purgedPart}${resolvedPart}）`,
         )
       } else {
         toast.info(res.detail || '尚未連線 Gmail 帳號')

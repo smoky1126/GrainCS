@@ -14,7 +14,7 @@ import html
 import json
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.header import Header
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -24,13 +24,15 @@ from urllib.parse import urlencode
 import httpx
 
 from backend.config import ROOT, AppSettings
-from backend.db import get_conn, log_sync
+from backend.db import get_conn, log_sync, utc_now_iso
 from backend.services.inbox_service import (
     CONSUMER_EMAIL_DOMAINS,
+    auto_resolve_stale_open_threads,
     detect_payment_proof,
     find_matching_orders,
     load_blocked_sender_patterns,
     parse_shopify_contact_form,
+    record_outbound_message,
     upsert_inbound_message,
 )
 from backend.services.kb_service import add_style_sample
@@ -844,6 +846,138 @@ def _gmail_internal_date_iso(raw_ms: Any) -> str | None:
         return None
 
 
+def _is_older_than_days(iso_ts: str | None, days: int = 90) -> bool:
+    if not iso_ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt) > timedelta(days=days)
+    except ValueError:
+        return False
+
+
+def _strip_quoted_reply(body: str) -> str:
+    lines: list[str] = []
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if s.startswith(">") or re.match(r"^On .+ wrote:$", s) or re.match(r"^-{3,}\s*Original Message", s, re.I):
+            break
+        lines.append(line)
+    return "\n".join(lines).strip() or (body or "").strip()
+
+
+async def _sync_gmail_thread_replies_and_solved_state(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    settings: AppSettings,
+) -> int:
+    """Inspect open Gmail threads against Gmail's live thread state:
+    - Import any SENT / staff replies made directly in Gmail web/mobile as outbound messages
+    - Auto-mark threads as 'resolved' (已解決) if staff sent the latest message OR the thread
+      was archived in Gmail (no INBOX label) OR is older than 90 days.
+    """
+    own_domains = {
+        m.strip().lower().split("@", 1)[1]
+        for m in settings.gmail_cs_mailboxes
+        if "@" in m
+    }
+    staff_emails = {e.strip().lower() for e in settings.users.keys()}
+    cs_set = {m.strip().lower() for m in settings.gmail_cs_mailboxes if m.strip()}
+
+    with get_conn() as conn:
+        open_threads = conn.execute(
+            """
+            SELECT id, external_thread_id, customer_email
+            FROM inbox_threads
+            WHERE channel = 'gmail'
+              AND status = 'open'
+              AND external_thread_id != ''
+              AND external_thread_id NOT LIKE 'manual_%'
+            ORDER BY last_message_at DESC
+            LIMIT 45
+            """
+        ).fetchall()
+
+    resolved_count = 0
+    for th in open_threads:
+        tid = int(th["id"])
+        ext_tid = str(th["external_thread_id"])
+        tr = await client.get(
+            f"https://gmail.googleapis.com/gmail/v1/users/me/threads/{ext_tid}",
+            headers=headers,
+            params={"format": "full"},
+        )
+        if tr.status_code != 200:
+            continue
+        t_msgs = tr.json().get("messages") or []
+        if not t_msgs:
+            continue
+
+        has_inbox = False
+        latest_ts = ""
+        latest_is_staff = False
+
+        for m in t_msgs:
+            mid = str(m.get("id") or "")
+            labels = set(m.get("labelIds") or [])
+            if "DRAFT" in labels or "TRASH" in labels or "SPAM" in labels:
+                continue
+            if "INBOX" in labels:
+                has_inbox = True
+
+            payload = m.get("payload") or {}
+            hmap = _header_map(payload)
+            s_name, s_addr = resolve_real_gmail_sender(hmap, settings.gmail_cs_mailboxes)
+            s_low = (s_addr or "").strip().lower()
+            m_iso = _gmail_internal_date_iso(m.get("internalDate")) or utc_now_iso()
+
+            is_staff_sent = bool(
+                "SENT" in labels
+                or (s_low in staff_emails)
+                or (
+                    s_low
+                    and s_low not in cs_set
+                    and any(s_low.endswith(f"@{d}") for d in own_domains)
+                )
+            )
+            if is_staff_sent and mid:
+                raw_body, _ = _extract_body_and_attachments(payload, mid)
+                clean_reply = _strip_quoted_reply(raw_body or str(m.get("snippet") or ""))
+                if clean_reply:
+                    record_outbound_message(
+                        thread_id=tid,
+                        body_text=clean_reply[:4000],
+                        actor_email=s_low or "cs@gmail",
+                        actor_name=s_name or "CS (Gmail)",
+                        external_message_id=mid,
+                        ai_draft_used=False,
+                        resolve_thread=True,
+                        created_at=m_iso,
+                        log_audit_entry=False,
+                    )
+
+            if m_iso >= latest_ts:
+                latest_ts = m_iso
+                latest_is_staff = is_staff_sent
+
+        if latest_is_staff or (not has_inbox) or _is_older_than_days(latest_ts, days=90):
+            with get_conn() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE inbox_threads
+                    SET status = 'resolved', unread_count = 0, updated_at = ?
+                    WHERE id = ? AND status != 'resolved'
+                    """,
+                    (utc_now_iso(), tid),
+                )
+                if cur.rowcount:
+                    resolved_count += 1
+
+    return resolved_count
+
+
 async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dict[str, Any]:
     """Pull recent customer emails delivered to configured group mailboxes (e.g. cs@ / hello@) into SQLite."""
     if not gmail_connected(settings):
@@ -953,6 +1087,8 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dic
                     skipped_junk += 1
                     continue
 
+                msg_iso = _gmail_internal_date_iso(msg.get("internalDate"))
+                is_stale_or_archived = _is_older_than_days(msg_iso, days=90) or ("INBOX" not in label_ids)
                 res = upsert_inbound_message(
                     channel="gmail",
                     external_thread_id=str(msg.get("threadId") or mid),
@@ -964,7 +1100,9 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dic
                     mailbox_tag=mailbox_tag,
                     customer_email=sender_addr,
                     attachments=attachments,
-                    created_at=_gmail_internal_date_iso(msg.get("internalDate")),
+                    created_at=msg_iso,
+                    initial_status="resolved" if is_stale_or_archived else "open",
+                    initial_unread=0 if is_stale_or_archived else 1,
                 )
                 if not res.get("duplicate"):
                     ingested += 1
@@ -1028,6 +1166,11 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dic
                         (tid, tid, tid, tid),
                     )
 
+        # Sync Gmail SENT replies & archive status -> move already-replied/archived threads to 已解決
+        auto_resolved_gmail = await _sync_gmail_thread_replies_and_solved_state(client, headers, settings)
+
+    stale_resolved = auto_resolve_stale_open_threads(max_age_days=90)
+    total_auto_resolved = auto_resolved_gmail + stale_resolved
     purged_existing = int(purge_res.get("purged") or 0)
     with get_conn() as conn:
         log_sync(
@@ -1035,7 +1178,7 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dic
             "gmail_inbox_sync",
             "ok",
             ingested,
-            f"Ingested {ingested} customer emails (filtered {skipped_junk} vendor/system, purged {purged_existing} old non-customer)",
+            f"Ingested {ingested} customer emails (filtered {skipped_junk} vendor/system, purged {purged_existing} old non-customer, auto-resolved {total_auto_resolved})",
         )
 
     return {
@@ -1043,6 +1186,7 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dic
         "skipped_junk": skipped_junk,
         "skipped_existing": skipped_existing,
         "purged_existing": purged_existing,
+        "auto_resolved": total_auto_resolved,
         "checked": total_checked,
         "status": "ok",
     }

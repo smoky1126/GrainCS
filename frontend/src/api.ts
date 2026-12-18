@@ -374,6 +374,7 @@ export const api = {
       synced: number
       skipped_junk?: number
       purged_existing?: number
+      auto_resolved?: number
       status: string
       detail?: string
     }>('/api/inbox/gmail/sync', {

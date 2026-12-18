@@ -738,10 +738,18 @@ def record_outbound_message(
     ai_draft_used: bool = False,
     resolve_thread: bool = False,
     created_at: str | None = None,
+    log_audit_entry: bool = True,
 ) -> dict[str, Any]:
     now = created_at or utc_now_iso()
     preview = re.sub(r"\s+", " ", body_text.strip())[:140]
     with get_conn() as conn:
+        if external_message_id:
+            dup = conn.execute(
+                "SELECT * FROM inbox_messages WHERE thread_id = ? AND external_message_id = ?",
+                (thread_id, external_message_id),
+            ).fetchone()
+            if dup:
+                return dict(dup)
         cur = conn.execute(
             """
             INSERT INTO inbox_messages (
@@ -773,16 +781,36 @@ def record_outbound_message(
             """,
             (now, next_status, now, now, f"你：{preview}", now, now, utc_now_iso(), thread_id),
         )
-        log_audit(
-            conn,
-            actor_email=actor_email,
-            action="inbox_reply_sent",
-            target_type="inbox_thread",
-            target_id=str(thread_id),
-            after={"ai_draft_used": ai_draft_used, "status": next_status},
-        )
+        if log_audit_entry:
+            log_audit(
+                conn,
+                actor_email=actor_email,
+                action="inbox_reply_sent",
+                target_type="inbox_thread",
+                target_id=str(thread_id),
+                after={"ai_draft_used": ai_draft_used, "status": next_status},
+            )
         row = conn.execute("SELECT * FROM inbox_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row)
+
+
+def auto_resolve_stale_open_threads(max_age_days: int = 90) -> int:
+    """Move any 'open' (未回覆) thread older than `max_age_days` (default 90 days / 3 months)
+    to 'resolved' (已解決) with unread_count = 0 so the active queue stays focused on recent inquiries.
+    Threads are never deleted — they remain searchable under 已解決 and 全部.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat(timespec="seconds")
+    now = utc_now_iso()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE inbox_threads
+            SET status = 'resolved', unread_count = 0, updated_at = ?
+            WHERE status = 'open' AND last_message_at != '' AND last_message_at < ?
+            """,
+            (now, cutoff),
+        )
+    return int(cur.rowcount or 0)
 
 
 def _within_24h_window(last_inbound_at: str) -> bool:
@@ -806,6 +834,9 @@ def list_threads(
     sort: str = "desc",
     limit: int = 150,
 ) -> dict[str, Any]:
+    # Keep 未回覆 focused on the last 3 months (90 days); older open threads move to 已解決
+    auto_resolve_stale_open_threads(max_age_days=90)
+
     clauses = ["1=1"]
     params: list[Any] = []
     if channel.strip() and channel != "all":

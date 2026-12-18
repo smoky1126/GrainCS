@@ -563,6 +563,23 @@ def test_inbox_chronological_sort_and_out_of_order_ingest(isolated_db):
     asc_ids = [t["id"] for t in client.get("/api/inbox/threads?sort=asc").json()["threads"]]
     assert asc_ids == [t_older["thread_id"], t_multi["thread_id"]]
 
+    # Threads older than 90 days (3 months) automatically move from 'open' (未回覆) to 'resolved' (已解決)
+    t_stale = upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_stale_1",
+        external_message_id="gm_stale_m1",
+        sender_name="Old Customer",
+        sender_address="old@example.com",
+        subject="Old inquiry",
+        body_text="Question from 6 months ago",
+        created_at="2026-06-01T03:00:00+00:00",
+    )
+    open_ids = [t["id"] for t in client.get("/api/inbox/threads?status=open").json()["threads"]]
+    resolved_ids = [t["id"] for t in client.get("/api/inbox/threads?status=resolved").json()["threads"]]
+    assert t_stale["thread_id"] not in open_ids
+    assert t_stale["thread_id"] in resolved_ids
+    assert t_multi["thread_id"] in open_ids
+
 
 def test_google_groups_mbox_baseline_importer(isolated_db):
     # Use domain matching company.toml / company.example.toml users
