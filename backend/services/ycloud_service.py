@@ -14,7 +14,7 @@ import hashlib
 import hmac
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -137,6 +137,26 @@ def _extract_ycloud_msg_body_and_attachments(msg: dict[str, Any]) -> tuple[str, 
     return f"[{mtype} 訊息]", atts
 
 
+def _is_older_than_days(iso_ts: str | None, days: int = 7) -> bool:
+    if not iso_ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt) > timedelta(days=days)
+    except ValueError:
+        return False
+
+
+def _whatsapp_style_sample_count() -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM inbox_style_samples WHERE channel = 'whatsapp'"
+        ).fetchone()
+    return int(row["c"] or 0) if row else 0
+
+
 def _record_phone_echo(
     *,
     customer_wa_id: str,
@@ -145,6 +165,7 @@ def _record_phone_echo(
     body_text: str,
     created_at: str | None = None,
     learn_style: bool = False,
+    resolve_if_old: bool = False,
 ) -> dict[str, Any]:
     """Ensure thread exists for customer_wa_id and append a phone-sent outbound echo idempotently."""
     clean_digits = re.sub(r"\D", "", customer_wa_id or "")
@@ -153,6 +174,7 @@ def _record_phone_echo(
     ext_thread = f"wa_{clean_digits}"
     phone_disp = normalize_hk_phone(clean_digits)
     now = created_at or utc_now_iso()
+    is_old = resolve_if_old and _is_older_than_days(now, days=7)
 
     with get_conn() as conn:
         row = conn.execute(
@@ -167,13 +189,14 @@ def _record_phone_echo(
                     customer_name, customer_email, customer_phone, customer_handle,
                     status, is_payment_proof, matched_order_id, unread_count,
                     last_message_preview, last_message_at, last_inbound_at, created_at, updated_at
-                ) VALUES ('whatsapp', ?, 'WhatsApp', '', ?, '', ?, ?, 'pending', 0, '', 0, ?, ?, '', ?, ?)
+                ) VALUES ('whatsapp', ?, 'WhatsApp', '', ?, '', ?, ?, ?, 0, '', 0, ?, ?, '', ?, ?)
                 """,
                 (
                     ext_thread,
                     customer_name or phone_disp,
                     phone_disp,
                     _normalize_e164(clean_digits),
+                    "resolved" if is_old else "pending",
                     f"手機回覆：{body_text[:120]}",
                     now,
                     now,
@@ -198,7 +221,7 @@ def _record_phone_echo(
         actor_name="WhatsApp 手機 App",
         external_message_id=external_message_id,
         ai_draft_used=False,
-        resolve_thread=False,
+        resolve_thread=is_old,
         created_at=now,
     )
 
@@ -271,6 +294,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
 
     elif ev_type == "whatsapp.smb.history":
         own_digits = re.sub(r"\D", "", settings.ycloud_whatsapp_from or "")
+        existing_wa_samples = _whatsapp_style_sample_count()
 
         # Variant A: YCloud v2 per-message history event (whatsappInboundMessage / whatsappMessage)
         if isinstance(payload.get("whatsappInboundMessage"), dict):
@@ -279,6 +303,8 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
             if digits:
                 profile_name = str((in_msg.get("customerProfile") or {}).get("name") or "").strip()
                 body, atts = _extract_ycloud_msg_body_and_attachments(in_msg)
+                msg_ts = _normalize_iso_ts(in_msg.get("sendTime") or in_msg.get("createTime"))
+                is_old = _is_older_than_days(msg_ts, days=7)
                 if body:
                     res = upsert_inbound_message(
                         channel="whatsapp",
@@ -291,7 +317,9 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                         customer_phone=normalize_hk_phone(digits),
                         customer_handle=_normalize_e164(digits),
                         attachments=atts,
-                        created_at=_normalize_iso_ts(in_msg.get("sendTime") or in_msg.get("createTime")),
+                        created_at=msg_ts,
+                        initial_status="resolved" if is_old else "open",
+                        initial_unread=0 if is_old else 1,
                     )
                     if not res.get("duplicate"):
                         ingested += 1
@@ -300,18 +328,21 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
             out_msg = payload["whatsappMessage"]
             to_digits = re.sub(r"\D", "", str(out_msg.get("to") or ""))
             body, _ = _extract_ycloud_msg_body_and_attachments(out_msg)
+            msg_ts = _normalize_iso_ts(out_msg.get("sendTime") or out_msg.get("createTime"))
             if to_digits and body:
+                can_learn = (existing_wa_samples + history_learned) < 35
                 r = _record_phone_echo(
                     customer_wa_id=to_digits,
                     customer_name="",
                     external_message_id=str(out_msg.get("wamid") or out_msg.get("id") or ""),
                     body_text=body,
-                    created_at=_normalize_iso_ts(out_msg.get("sendTime") or out_msg.get("createTime")),
-                    learn_style=(history_learned < 25),
+                    created_at=msg_ts,
+                    learn_style=can_learn,
+                    resolve_if_old=True,
                 )
                 if r.get("recorded"):
                     echoes += 1
-                    if len(body) >= 25 and history_learned < 25:
+                    if can_learn and len(body) >= 25:
                         history_learned += 1
 
         # Variant B: Grouped threads payload (whatsappSmbHistory.threads)
@@ -328,20 +359,23 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                 if not body:
                     continue
                 msg_ts = _normalize_iso_ts(msg.get("sendTime") or msg.get("timestamp") or msg.get("createTime"))
+                is_old = _is_older_than_days(msg_ts, days=7)
                 is_outbound = bool(own_digits and m_from == own_digits) or str(msg.get("direction") or "").lower() == "outbound"
                 if is_outbound:
                     target_peer = m_to or re.sub(r"\D", "", peer_id)
+                    can_learn = (existing_wa_samples + history_learned) < 35
                     r = _record_phone_echo(
                         customer_wa_id=target_peer,
                         customer_name="",
                         external_message_id=str(msg.get("id") or msg.get("wamid") or ""),
                         body_text=body,
                         created_at=msg_ts,
-                        learn_style=(history_learned < 25),
+                        learn_style=can_learn,
+                        resolve_if_old=True,
                     )
                     if r.get("recorded"):
                         echoes += 1
-                        if len(body) >= 25 and history_learned < 25:
+                        if can_learn and len(body) >= 25:
                             history_learned += 1
                 else:
                     sender_digits = m_from or re.sub(r"\D", "", peer_id)
@@ -358,6 +392,8 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                             customer_handle=_normalize_e164(sender_digits),
                             attachments=atts,
                             created_at=msg_ts,
+                            initial_status="resolved" if is_old else "open",
+                            initial_unread=0 if is_old else 1,
                         )
                         if not res.get("duplicate"):
                             ingested += 1

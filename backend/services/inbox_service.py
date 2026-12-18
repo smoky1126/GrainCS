@@ -238,10 +238,14 @@ def upsert_inbound_message(
     customer_handle: str = "",
     attachments: list[dict[str, Any]] | None = None,
     created_at: str | None = None,
+    initial_status: str = "open",
+    initial_unread: int = 1,
 ) -> dict[str, Any]:
     """Idempotently ingest an inbound message into inbox_threads + inbox_messages."""
     now = created_at or utc_now_iso()
     atts = attachments or []
+    init_status = initial_status if initial_status in {"open", "pending", "resolved"} else "open"
+    init_unread = max(0, int(initial_unread))
 
     # Parse Shopify contact form automatically for Gmail
     final_name = (sender_name or "").strip()
@@ -306,10 +310,10 @@ def upsert_inbound_message(
                     customer_email = CASE WHEN ? != '' THEN ? ELSE customer_email END,
                     customer_phone = CASE WHEN ? != '' THEN ? ELSE customer_phone END,
                     customer_handle = CASE WHEN ? != '' THEN ? ELSE customer_handle END,
-                    status = CASE WHEN status = 'resolved' AND ? >= last_message_at THEN 'open' ELSE status END,
+                    status = CASE WHEN status = 'resolved' AND ? >= last_message_at AND ? = 'open' THEN 'open' ELSE status END,
                     is_payment_proof = CASE WHEN ? = 1 THEN 1 ELSE is_payment_proof END,
                     matched_order_id = CASE WHEN ? != '' THEN ? ELSE matched_order_id END,
-                    unread_count = unread_count + 1,
+                    unread_count = CASE WHEN ? >= last_message_at THEN unread_count + ? ELSE unread_count END,
                     last_message_preview = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_preview END,
                     last_message_at = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_at END,
                     last_inbound_at = CASE WHEN ? >= last_inbound_at THEN ? ELSE last_inbound_at END,
@@ -330,9 +334,12 @@ def upsert_inbound_message(
                     customer_handle,
                     customer_handle,
                     now,
+                    init_status,
                     1 if is_proof else 0,
                     matched_order_id,
                     matched_order_id,
+                    now,
+                    init_unread,
                     now,
                     preview,
                     now,
@@ -351,7 +358,7 @@ def upsert_inbound_message(
                     customer_name, customer_email, customer_phone, customer_handle,
                     status, is_payment_proof, matched_order_id, unread_count,
                     last_message_preview, last_message_at, last_inbound_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     channel,
@@ -362,8 +369,10 @@ def upsert_inbound_message(
                     final_email,
                     final_phone,
                     customer_handle,
+                    init_status,
                     1 if is_proof else 0,
                     matched_order_id,
+                    init_unread,
                     preview,
                     now,
                     now,

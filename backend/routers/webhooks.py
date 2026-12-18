@@ -149,12 +149,14 @@ async def ycloud_whatsapp_webhook(
         raise HTTPException(status_code=400, detail="Malformed JSON payload") from exc
 
     res = ingest_ycloud_webhook_payload(payload, settings)
-    with get_conn() as conn:
-        log_sync(
-            conn,
-            f"webhook:ycloud:{res['event_type']}",
-            "ok",
-            res["ingested"] + res["echoes"],
-            f"in={res['ingested']} echo={res['echoes']} learned={res['history_learned']}",
-        )
+    # Avoid flooding sync_log with hundreds of individual smb.history backfill events
+    if res["event_type"] != "whatsapp.smb.history" or res["history_learned"] > 0:
+        with get_conn() as conn:
+            log_sync(
+                conn,
+                f"webhook:ycloud:{res['event_type']}",
+                "ok",
+                res["ingested"] + res["echoes"],
+                f"in={res['ingested']} echo={res['echoes']} learned={res['history_learned']}",
+            )
     return {"ok": True, **res}
