@@ -11,7 +11,12 @@ from pydantic import BaseModel
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
 from backend.config import get_settings
 from backend.db import get_conn, log_audit, utc_now_iso
-from backend.services.ai_copilot import analyze_payment_proof_image, generate_reply_draft
+from backend.services.ai_copilot import (
+    analyze_payment_proof_image,
+    batch_prepare_open_drafts,
+    generate_reply_draft,
+    prepare_thread_ai_draft,
+)
 from backend.services.gemini_client import gemini_display_label, gemini_is_configured
 from backend.services.gmail_service import (
     build_gmail_auth_url,
@@ -43,6 +48,7 @@ from backend.services.kb_service import (
     delete_kb_entry,
     delete_style_sample,
     import_style_samples_from_mbox,
+    learn_style_from_whatsapp_threads,
     list_kb_entries,
     list_shopify_products,
     list_style_samples,
@@ -282,27 +288,24 @@ async def ai_draft_for_thread(
 ) -> dict[str, Any]:
     settings = get_settings()
     try:
-        detail = get_thread_detail(thread_id, mark_read=False)
+        return await prepare_thread_ai_draft(
+            settings=settings,
+            thread_id=thread_id,
+            tone=body.tone,
+            extra_note=body.extra_note,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    thread = detail["thread"]
-    convo_lines = []
-    if thread.get("subject"):
-        convo_lines.append(f"主旨: {thread['subject']}")
-    for m in detail["messages"][-8:]:
-        role = "客人" if m["direction"] == "in" else "客服"
-        convo_lines.append(f"[{role}] {m['body_text']}")
 
-    return await generate_reply_draft(
-        settings=settings,
-        customer_text="\n".join(convo_lines),
-        channel=thread["channel"],
-        tone=body.tone,
-        customer_name=thread.get("customer_name") or "",
-        matched_orders=detail["matched_orders"],
-        extra_note=body.extra_note,
-    )
+@router.post("/threads/pre-draft")
+async def pre_draft_open_threads_endpoint(
+    channel: str = Query(default="all"),
+    limit: int = Query(default=12, ge=1, le=25),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Batch pre-generate ready-to-review AI reply drafts for open (未回覆) threads (human-check before send)."""
+    return await batch_prepare_open_drafts(get_settings(), channel=channel, limit=limit)
 
 
 class ScratchpadDraftPayload(BaseModel):
@@ -617,9 +620,30 @@ async def sync_products_endpoint(
         raise HTTPException(status_code=502, detail=f"同步 Shopify 產品目錄失敗：{exc}") from exc
 
 
+@router.post("/whatsapp/learn-style")
+def trigger_whatsapp_learn_style(
+    max_samples: int = Query(default=40, ge=5, le=80),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Learn authentic WhatsApp CS tone separately from synced WhatsApp Q&A conversations."""
+    return learn_style_from_whatsapp_threads(max_samples=max_samples)
+
+
 @router.get("/style-samples")
-def get_style_samples_endpoint(_user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
-    return {"samples": list_style_samples()}
+def get_style_samples_endpoint(
+    channel: str = Query(default="all"),
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    wa_count = len(list_style_samples(channel="whatsapp", limit=150))
+    gm_count = len(list_style_samples(channel="gmail", limit=150))
+    return {
+        "samples": list_style_samples(channel="" if channel == "all" else channel, limit=100),
+        "counts": {
+            "all": wa_count + gm_count,
+            "whatsapp": wa_count,
+            "gmail": gm_count,
+        },
+    }
 
 
 class StyleSamplePayload(BaseModel):

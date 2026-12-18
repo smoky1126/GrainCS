@@ -456,6 +456,8 @@ export interface InboxThread {
   last_message_preview: string
   last_message_at: string
   last_inbound_at: string
+  ai_draft?: string
+  ai_draft_at?: string
   within_24h: boolean
 }
 

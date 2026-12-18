@@ -253,6 +253,9 @@ CREATE TABLE IF NOT EXISTS inbox_threads (
     last_message_preview TEXT NOT NULL DEFAULT '',
     last_message_at TEXT NOT NULL,
     last_inbound_at TEXT NOT NULL DEFAULT '',
+    ai_draft TEXT NOT NULL DEFAULT '',
+    ai_draft_at TEXT NOT NULL DEFAULT '',
+    ai_draft_meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(channel, external_thread_id)
@@ -332,6 +335,16 @@ def init_db(db_path: Path | None = None) -> None:
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {col_name} {ddl}")
+        inbox_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(inbox_threads)").fetchall()
+        }
+        for col_name, ddl in (
+            ("ai_draft", "TEXT NOT NULL DEFAULT ''"),
+            ("ai_draft_at", "TEXT NOT NULL DEFAULT ''"),
+            ("ai_draft_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col_name not in inbox_cols:
+                conn.execute(f"ALTER TABLE inbox_threads ADD COLUMN {col_name} {ddl}")
         conn.commit()
     finally:
         conn.close()

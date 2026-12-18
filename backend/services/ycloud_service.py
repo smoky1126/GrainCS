@@ -303,6 +303,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
     ingested = 0
     echoes = 0
     history_learned = 0
+    live_thread_ids: list[int] = []
 
     if ev_type == "whatsapp.inbound_message.received":
         msg = payload.get("whatsappInboundMessage") or {}
@@ -328,6 +329,8 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
             )
             if not res.get("duplicate"):
                 ingested += 1
+                if res.get("thread_id"):
+                    live_thread_ids.append(int(res["thread_id"]))
 
     elif ev_type in {"whatsapp.smb.message.echoes", "smb_message_echoes", "whatsapp.smb.message.created"}:
         # Handle either single whatsappMessage or list of message_echoes
@@ -498,6 +501,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
         "ingested": ingested,
         "echoes": echoes,
         "history_learned": history_learned,
+        "live_thread_ids": live_thread_ids,
     }
 
 

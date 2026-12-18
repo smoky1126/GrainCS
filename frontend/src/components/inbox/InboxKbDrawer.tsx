@@ -28,6 +28,9 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
   const [kbZh, setKbZh] = useState('')
   const [kbEn, setKbEn] = useState('')
   const [prodSearch, setProdSearch] = useState('')
+  const [styleChannelFilter, setStyleChannelFilter] = useState<'all' | 'whatsapp' | 'gmail'>('all')
+  const [styleChannel, setStyleChannel] = useState<'whatsapp' | 'gmail'>('whatsapp')
+  const [styleSnippet, setStyleSnippet] = useState('')
   const [styleReply, setStyleReply] = useState('')
   const [styleStaff, setStyleStaff] = useState('')
 
@@ -53,8 +56,8 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
   })
 
   const { data: styleData } = useQuery({
-    queryKey: ['inbox-styles'],
-    queryFn: api.listStyleSamples,
+    queryKey: ['inbox-styles', styleChannelFilter],
+    queryFn: () => api.listStyleSamples(styleChannelFilter),
     enabled: open && kbTab === 'style',
   })
 
@@ -109,15 +112,18 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
   const addStyleMut = useMutation({
     mutationFn: () =>
       api.addStyleSample({
+        channel: styleChannel,
+        customer_snippet: styleSnippet,
         staff_reply: styleReply,
         staff_name: styleStaff || 'CS',
       }),
     onSuccess: () => {
+      setStyleSnippet('')
       setStyleReply('')
       setStyleStaff('')
       qc.invalidateQueries({ queryKey: ['inbox-styles'] })
       qc.invalidateQueries({ queryKey: ['inbox-meta'] })
-      toast.success('已新增客服語氣範本')
+      toast.success(`已新增 ${styleChannel === 'whatsapp' ? 'WhatsApp' : 'Gmail'} 客服語氣範本`)
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   })
@@ -136,7 +142,17 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['inbox-styles'] })
       qc.invalidateQueries({ queryKey: ['inbox-meta'] })
-      toast.success(`已從 Gmail 已寄出郵件學習 ${res.learned} 條真實語氣範本`)
+      toast.success(`已從 Gmail 已寄出郵件學習 ${res.learned} 條電郵語氣範本`)
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  })
+
+  const learnWaStyleMut = useMutation({
+    mutationFn: api.learnWhatsappStyle,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-styles'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      toast.success(`已掃描 ${res.scanned_threads} 個 WhatsApp 對話，學習 ${res.learned} 條真實 WhatsApp 語氣範本`)
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   })
@@ -370,9 +386,27 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
             <>
               <div className="rounded-2xl border border-amber-200/90 bg-amber-50/55 p-4 text-xs space-y-2.5">
                 <div className="text-amber-950 font-medium leading-relaxed">
-                  讓 AI 優先模仿過往資深客服同事的真實語氣與做法：可先匯入 Google Groups 歷史紀錄作基準，日後同事回覆時亦可勾選累積最新範本。
+                  <strong>WhatsApp 與 Gmail 語氣分開學習：</strong>草擬 WhatsApp 回覆時只會參考 WhatsApp 真實語氣（親切精簡、不加電郵署名）；草擬 Gmail 時只會參考 Gmail 電郵語氣（正式稱呼與結尾）。
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={learnWaStyleMut.isPending}
+                    onClick={() => learnWaStyleMut.mutate()}
+                    className="rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 shrink-0"
+                  >
+                    {learnWaStyleMut.isPending ? '學習中…' : '從 WhatsApp 對話學習'}
+                  </button>
+                  {meta?.channels.gmail_connected && (
+                    <button
+                      type="button"
+                      disabled={learnStyleMut.isPending}
+                      onClick={() => learnStyleMut.mutate()}
+                      className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 shrink-0"
+                    >
+                      {learnStyleMut.isPending ? '學習中…' : '從 Gmail 已寄出學習'}
+                    </button>
+                  )}
                   <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs font-semibold text-stone-800 hover:bg-[#FAF8F5] cursor-pointer">
                     <Upload className="h-3.5 w-3.5 text-amber-700" />
                     <span>{importMboxMut.isPending ? '解析中…' : '匯入 Google Groups (.mbox)'}</span>
@@ -388,32 +422,52 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
                       }}
                     />
                   </label>
-                  {meta?.channels.gmail_connected && (
-                    <button
-                      type="button"
-                      disabled={learnStyleMut.isPending}
-                      onClick={() => learnStyleMut.mutate()}
-                      className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 shrink-0"
-                    >
-                      {learnStyleMut.isPending ? '學習中…' : '從 Gmail 已寄出學習（近 3 年）'}
-                    </button>
-                  )}
                 </div>
               </div>
 
               <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5] p-4 space-y-2.5">
-                <div className="text-xs font-bold text-stone-800">手動新增優秀過往回覆作語氣參考</div>
-                <input
-                  value={styleStaff}
-                  onChange={(e) => setStyleStaff(e.target.value)}
-                  placeholder="同事名稱（選填，例：CS 同事）"
-                  className="w-full rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-stone-800">手動新增優秀過往回覆作語氣參考</div>
+                  <div className="inline-flex rounded-xl border border-[#E7E1D8] bg-white p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setStyleChannel('whatsapp')}
+                      className={`rounded-lg px-2.5 py-1 transition-colors ${
+                        styleChannel === 'whatsapp' ? 'bg-emerald-700 text-white' : 'text-stone-600'
+                      }`}
+                    >
+                      WhatsApp 語氣
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStyleChannel('gmail')}
+                      className={`rounded-lg px-2.5 py-1 transition-colors ${
+                        styleChannel === 'gmail' ? 'bg-amber-700 text-white' : 'text-stone-600'
+                      }`}
+                    >
+                      Gmail 電郵語氣
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    value={styleSnippet}
+                    onChange={(e) => setStyleSnippet(e.target.value)}
+                    placeholder="客人問咩（選填，例：問生日牌收費／轉取貨時間）"
+                    className="rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
+                  />
+                  <input
+                    value={styleStaff}
+                    onChange={(e) => setStyleStaff(e.target.value)}
+                    placeholder="同事名稱（選填，例：CS 同事）"
+                    className="rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
                 <textarea
                   rows={3}
                   value={styleReply}
                   onChange={(e) => setStyleReply(e.target.value)}
-                  placeholder="貼上一則平時最滿意的真實客人回覆（AI 會優先模仿這個語氣與禮貌格式）"
+                  placeholder="貼上一則平時最滿意的真實客人回覆（AI 會按渠道優先模仿這個語氣與格式）"
                   className="w-full rounded-xl border border-[#E7E1D8] bg-white p-2.5 text-xs focus:border-amber-500 focus:outline-none"
                 />
                 <div className="flex justify-end">
@@ -423,28 +477,67 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
                     onClick={() => addStyleMut.mutate()}
                     className="rounded-xl bg-amber-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-40"
                   >
-                    加入語氣庫
+                    加入 {styleChannel === 'whatsapp' ? 'WhatsApp' : 'Gmail'} 語氣庫
                   </button>
                 </div>
               </div>
 
-              <div className="space-y-2">
-                {(styleData?.samples || []).map((s) => (
-                  <div key={s.id} className="rounded-2xl border border-[#E7E1D8] p-3.5 text-xs space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-stone-400">
-                      <span className="font-bold text-stone-700">{s.staff_name || 'CS Team'}</span>
-                      <button
-                        type="button"
-                        onClick={() => delStyleMut.mutate(s.id)}
-                        aria-label="刪除語氣範本"
-                        className="rounded-lg p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                    <div className="text-stone-700 whitespace-pre-wrap leading-relaxed">{s.staff_reply}</div>
-                  </div>
+              {/* Channel Filter Pills for Saved Style Samples */}
+              <div className="flex items-center gap-1.5">
+                {[
+                  { id: 'all' as const, label: `全部 (${styleData?.counts?.all ?? styleData?.samples.length ?? 0})` },
+                  { id: 'whatsapp' as const, label: `WhatsApp (${styleData?.counts?.whatsapp ?? 0})` },
+                  { id: 'gmail' as const, label: `Gmail (${styleData?.counts?.gmail ?? 0})` },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setStyleChannelFilter(f.id)}
+                    className={`rounded-xl px-3 py-1 text-[11px] font-semibold transition-colors tabular-nums ${
+                      styleChannelFilter === f.id
+                        ? 'bg-stone-900 text-white'
+                        : 'bg-white border border-[#E7E1D8] text-stone-600 hover:bg-[#FAF8F5]'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
                 ))}
+              </div>
+
+              <div className="space-y-2">
+                {(styleData?.samples || []).map((s) => {
+                  const isWa = (s.channel || '').toLowerCase() === 'whatsapp'
+                  return (
+                    <div key={s.id} className="rounded-2xl border border-[#E7E1D8] p-3.5 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-stone-400 gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`rounded-md border px-1.5 py-0.2 text-[10px] font-bold shrink-0 ${
+                              isWa
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-rose-50 text-rose-700 border-rose-200'
+                            }`}
+                          >
+                            {isWa ? 'WhatsApp' : 'Gmail'}
+                          </span>
+                          <span className="font-bold text-stone-700 truncate">{s.staff_name || 'CS Team'}</span>
+                          {s.customer_snippet && (
+                            <span className="text-[10px] text-stone-400 truncate">· 問：{s.customer_snippet}</span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => delStyleMut.mutate(s.id)}
+                          aria-label="刪除語氣範本"
+                          className="rounded-lg p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600 shrink-0"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="text-stone-700 whitespace-pre-wrap leading-relaxed">{s.staff_reply}</div>
+                    </div>
+                  )
+                })}
               </div>
             </>
           )}

@@ -108,6 +108,16 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
     refetchIntervalInBackground: false,
   })
 
+  // Auto-load pre-generated AI draft into composer (human-check before send!) when opening an unanswered thread
+  useEffect(() => {
+    const th = detail?.thread
+    if (!th || !th.ai_draft || th.status !== 'open') return
+    if (draftsByThread[th.id] !== undefined) return
+    setDraftsByThread((prev) => ({ ...prev, [th.id]: th.ai_draft || '' }))
+    setAiUsed(true)
+    setAiBanner('AI 已預先草擬回覆（請核對內容後按「傳送」，系統絕不會未經確認自動發出）')
+  }, [detail?.thread, draftsByThread])
+
   const { data: kbQuickData } = useQuery({
     queryKey: ['inbox-kb', ''],
     queryFn: () => api.listKbEntries(''),
@@ -200,6 +210,22 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
       )
     },
     onError: (err) => toast.error(`匯入通訊錄失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
+  const preDraftMut = useMutation({
+    mutationFn: () => api.preDraftOpenThreads(channelFilter),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      if (activeThreadId) {
+        qc.invalidateQueries({ queryKey: ['inbox-thread', activeThreadId] })
+      }
+      if (res.drafted > 0) {
+        toast.success(`已為 ${res.drafted} 個未回覆對話預先草擬回覆（點開即可核對一鍵傳送）`)
+      } else {
+        toast.info('目前所有未回覆對話均已備妥草稿，或暫無未回覆查詢')
+      }
+    },
+    onError: (err) => toast.error(`預擬草稿失敗：${err instanceof Error ? err.message : String(err)}`),
   })
 
   const disconnectGmailMut = useMutation({
@@ -452,6 +478,17 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
             >
               <BookOpen className="h-3.5 w-3.5 text-amber-700" />
               知識庫 ({(meta?.counts.kb_entries ?? 0) + (meta?.counts.shopify_products ?? 0)})
+            </button>
+
+            <button
+              type="button"
+              disabled={preDraftMut.isPending}
+              onClick={() => preDraftMut.mutate()}
+              title="一鍵為目前未回覆的客人查詢預先草擬 AI 回覆（人手核對後才傳送）"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 transition-colors"
+            >
+              <Sparkles className={`h-3.5 w-3.5 text-amber-700 ${preDraftMut.isPending ? 'animate-spin' : ''}`} />
+              {preDraftMut.isPending ? '預擬中…' : '預擬未回覆草稿'}
             </button>
 
             <button

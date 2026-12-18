@@ -631,6 +631,8 @@ def upsert_inbound_message(
                     last_message_preview = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_preview END,
                     last_message_at = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_at END,
                     last_inbound_at = CASE WHEN ? >= last_inbound_at THEN ? ELSE last_inbound_at END,
+                    ai_draft = CASE WHEN ? >= last_message_at THEN '' ELSE ai_draft END,
+                    ai_draft_at = CASE WHEN ? >= last_message_at THEN '' ELSE ai_draft_at END,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -656,6 +658,8 @@ def upsert_inbound_message(
                     init_unread,
                     now,
                     next_preview,
+                    now,
+                    now,
                     now,
                     now,
                     now,
@@ -776,10 +780,12 @@ def record_outbound_message(
                 unread_count = CASE WHEN ? >= last_message_at THEN 0 ELSE unread_count END,
                 last_message_preview = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_preview END,
                 last_message_at = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_at END,
+                ai_draft = CASE WHEN ? >= last_message_at THEN '' ELSE ai_draft END,
+                ai_draft_at = CASE WHEN ? >= last_message_at THEN '' ELSE ai_draft_at END,
                 updated_at = ?
             WHERE id = ?
             """,
-            (now, next_status, now, now, f"你：{preview}", now, now, utc_now_iso(), thread_id),
+            (now, next_status, now, now, f"你：{preview}", now, now, now, now, utc_now_iso(), thread_id),
         )
         if log_audit_entry:
             log_audit(
@@ -792,6 +798,26 @@ def record_outbound_message(
             )
         row = conn.execute("SELECT * FROM inbox_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row)
+
+
+def save_thread_ai_draft(thread_id: int, draft: str, meta: dict[str, Any] | None = None) -> None:
+    """Persist a pre-generated AI reply draft on a thread for human review before sending."""
+    now = utc_now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE inbox_threads
+            SET ai_draft = ?, ai_draft_at = ?, ai_draft_meta_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                (draft or "").strip(),
+                now if (draft or "").strip() else "",
+                json.dumps(meta or {}, ensure_ascii=False),
+                now,
+                thread_id,
+            ),
+        )
 
 
 def auto_resolve_stale_open_threads(max_age_days: int = 90) -> int:

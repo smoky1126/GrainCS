@@ -426,6 +426,17 @@ export const api = {
   learnGmailStyle: () =>
     apiFetch<{ learned: number; status: string }>('/api/inbox/gmail/learn-style', { method: 'POST' }),
 
+  learnWhatsappStyle: () =>
+    apiFetch<{ learned: number; scanned_threads: number; status: string }>('/api/inbox/whatsapp/learn-style', {
+      method: 'POST',
+    }),
+
+  preDraftOpenThreads: (channel = 'all') =>
+    apiFetch<{ drafted: number; failed: number; checked: number; status: string }>(
+      `/api/inbox/threads/pre-draft?channel=${encodeURIComponent(channel)}`,
+      { method: 'POST' },
+    ),
+
   getGmailAuthUrl: () => apiFetch<{ auth_url: string }>('/api/inbox/gmail/auth-url'),
 
   createManualThread: (payload: {
@@ -475,7 +486,11 @@ export const api = {
   syncShopifyProducts: () =>
     apiFetch<{ synced: number; status: string }>('/api/inbox/products/sync', { method: 'POST' }),
 
-  listStyleSamples: () => apiFetch<{ samples: StyleSampleRecord[] }>('/api/inbox/style-samples'),
+  listStyleSamples: (channel = 'all') =>
+    apiFetch<{
+      samples: StyleSampleRecord[]
+      counts?: { all: number; whatsapp: number; gmail: number }
+    }>(`/api/inbox/style-samples?channel=${encodeURIComponent(channel)}`),
 
   addStyleSample: (payload: {
     channel?: string

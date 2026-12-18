@@ -32,7 +32,12 @@ from backend.services.inbox_service import (
     parse_shopify_contact_form,
     upsert_inbound_message,
 )
-from backend.services.kb_service import import_style_samples_from_mbox, list_style_samples
+from backend.services.kb_service import (
+    add_style_sample,
+    import_style_samples_from_mbox,
+    list_style_samples,
+    search_relevant_context,
+)
 
 
 @pytest.fixture()
@@ -832,3 +837,29 @@ def test_ycloud_coexistence_webhook_echo_history_and_continuous_learning(isolate
     )
     det_fut = client.get(f"/api/inbox/threads/{t_future['thread_id']}").json()["thread"]
     assert det_fut["customer_name"] == "陳大文"
+
+    # 9. Channel-separated AI style learning (WhatsApp vs Gmail) & pre-draft human-check queue
+    add_style_sample(
+        channel="gmail",
+        customer_snippet="Corporate bulk inquiry",
+        staff_reply="Dear Customer, Thank you for your email inquiry. Best regards, CS Team.",
+        staff_name="CS Email",
+        language="en",
+    )
+    r_learn_wa = client.post("/api/inbox/whatsapp/learn-style")
+    assert r_learn_wa.status_code == 200
+    assert r_learn_wa.json()["learned"] >= 1
+
+    wa_ctx = search_relevant_context("訂單確認", channel="whatsapp")
+    gm_ctx = search_relevant_context("Corporate bulk inquiry", channel="gmail")
+    assert wa_ctx["style_samples"]
+    assert all(s["channel"] == "whatsapp" for s in wa_ctx["style_samples"])
+    assert gm_ctx["style_samples"]
+    assert all(s["channel"] in {"gmail", "google_groups_mbox"} for s in gm_ctx["style_samples"])
+
+    # Pre-draft prepares a draft on open unanswered threads without auto-sending
+    r_pre = client.post("/api/inbox/threads/pre-draft?channel=whatsapp")
+    assert r_pre.status_code == 200
+    assert r_pre.json()["drafted"] >= 1
+    det_drafted = client.get(f"/api/inbox/threads/{t_future['thread_id']}").json()["thread"]
+    assert len(det_drafted.get("ai_draft") or "") > 10

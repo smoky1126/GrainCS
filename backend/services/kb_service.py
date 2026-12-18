@@ -375,13 +375,133 @@ def delete_kb_entry(entry_id: int, actor_email: str) -> None:
         )
 
 
-def list_style_samples(limit: int = 20) -> list[dict[str, Any]]:
+def _style_channel_family(channel: str) -> str:
+    ch = (channel or "").strip().lower()
+    if ch in {"gmail", "email", "google_groups_mbox"}:
+        return "gmail"
+    if ch in {"whatsapp", "instagram", "messenger"}:
+        return "whatsapp"
+    return ""
+
+
+def list_style_samples(channel: str = "", limit: int = 80) -> list[dict[str, Any]]:
+    fam = _style_channel_family(channel)
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM inbox_style_samples WHERE enabled = 1 ORDER BY id DESC LIMIT ?",
-            (min(limit, 50),),
-        ).fetchall()
+        if fam == "gmail":
+            rows = conn.execute(
+                """
+                SELECT * FROM inbox_style_samples
+                WHERE enabled = 1 AND LOWER(channel) IN ('gmail', 'email', 'google_groups_mbox')
+                ORDER BY id DESC LIMIT ?
+                """,
+                (min(limit, 150),),
+            ).fetchall()
+        elif fam == "whatsapp":
+            rows = conn.execute(
+                """
+                SELECT * FROM inbox_style_samples
+                WHERE enabled = 1 AND LOWER(channel) IN ('whatsapp', 'instagram', 'messenger')
+                ORDER BY id DESC LIMIT ?
+                """,
+                (min(limit, 150),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM inbox_style_samples WHERE enabled = 1 ORDER BY id DESC LIMIT ?",
+                (min(limit, 150),),
+            ).fetchall()
     return [dict(r) for r in rows]
+
+
+def learn_style_from_whatsapp_threads(max_samples: int = 40) -> dict[str, Any]:
+    """Mine real Customer Question -> Staff Reply Q&A pairs from synced WhatsApp conversations
+    in SQLite and store them strictly under channel='whatsapp' (separate from Gmail email tone).
+    """
+    learned = 0
+    scanned_threads = 0
+
+    with get_conn() as conn:
+        existing_rows = conn.execute(
+            "SELECT staff_reply FROM inbox_style_samples WHERE LOWER(channel) = 'whatsapp'"
+        ).fetchall()
+        seen_keys = {
+            re.sub(r"\s+", "", str(r["staff_reply"] or "")[:70]).lower()
+            for r in existing_rows
+        }
+
+        wa_threads = conn.execute(
+            """
+            SELECT id FROM inbox_threads
+            WHERE channel = 'whatsapp'
+              AND EXISTS (
+                  SELECT 1 FROM inbox_messages m
+                  WHERE m.thread_id = inbox_threads.id AND m.direction = 'out'
+              )
+            ORDER BY last_message_at DESC
+            LIMIT 200
+            """
+        ).fetchall()
+
+        candidates: list[dict[str, str]] = []
+        for th in wa_threads:
+            if len(candidates) >= max_samples:
+                break
+            scanned_threads += 1
+            msgs = conn.execute(
+                """
+                SELECT direction, sender_name, body_text
+                FROM inbox_messages
+                WHERE thread_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (int(th["id"]),),
+            ).fetchall()
+
+            last_customer_q = ""
+            for m in msgs:
+                body = str(m["body_text"] or "").strip()
+                if not body or body.startswith("[") and body.endswith("]"):
+                    continue
+                if "unsupported" in body.lower() or "暫不支援預覽" in body:
+                    continue
+                if m["direction"] == "in":
+                    last_customer_q = body
+                elif m["direction"] == "out":
+                    # Skip trivial 1-word acknowledgements; keep substantive CS replies
+                    if len(body) < 18:
+                        continue
+                    dedup_key = re.sub(r"\s+", "", body[:70]).lower()
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", body))
+                    candidates.append(
+                        {
+                            "customer_snippet": (last_customer_q or "WhatsApp 客人查詢")[:220],
+                            "staff_reply": body[:800],
+                            "staff_name": str(m["sender_name"] or "WhatsApp CS")[:60],
+                            "language": "zh" if has_cjk else "en",
+                        }
+                    )
+                    if len(candidates) >= max_samples:
+                        break
+
+    for item in candidates:
+        add_style_sample(
+            channel="whatsapp",
+            customer_snippet=item["customer_snippet"],
+            staff_reply=item["staff_reply"],
+            staff_name=item["staff_name"],
+            language=item["language"],
+        )
+        learned += 1
+
+    return {
+        "learned": learned,
+        "scanned_threads": scanned_threads,
+        "channel": "whatsapp",
+        "status": "ok",
+    }
 
 
 def add_style_sample(
@@ -573,8 +693,17 @@ def import_style_samples_from_mbox(
     }
 
 
-def search_relevant_context(query_text: str, kb_limit: int = 8, prod_limit: int = 6) -> dict[str, Any]:
-    """Rank relevant KB entries and Shopify products for a customer inquiry to keep AI prompts tight & accurate."""
+def search_relevant_context(
+    query_text: str,
+    *,
+    channel: str = "",
+    kb_limit: int = 8,
+    prod_limit: int = 6,
+    style_limit: int = 6,
+) -> dict[str, Any]:
+    """Rank relevant KB entries, Shopify products, and channel-specific real CS style samples
+    so WhatsApp drafts learn ONLY from WhatsApp replies and Gmail drafts learn ONLY from Gmail replies.
+    """
     raw = query_text.strip().lower()
     # Extract alphanumeric tokens + 2-char CJK n-grams
     ascii_tokens = set(re.findall(r"[a-z0-9]{2,}", raw))
@@ -594,7 +723,6 @@ def search_relevant_context(query_text: str, kb_limit: int = 8, prod_limit: int 
         key=lambda e: _score(f"{e['category']} {e['title']} {e['content_zh']} {e['content_en']} {e['tags']}"),
         reverse=True,
     )
-    # Always include store/general info plus top matching templates
     top_kb = scored_kb[:kb_limit]
 
     all_prods = list_shopify_products(limit=250)
@@ -604,8 +732,20 @@ def search_relevant_context(query_text: str, kb_limit: int = 8, prod_limit: int 
     ]
     matched_prods = [p for p, sc in sorted(scored_prods, key=lambda x: x[1], reverse=True) if sc > 0][:prod_limit]
 
+    # Strict channel-separated style samples, ranked by topical Q&A relevance to the customer's inquiry
+    channel_styles = list_style_samples(channel=channel, limit=120)
+    if channel_styles:
+        scored_styles = sorted(
+            channel_styles,
+            key=lambda s: (_score(f"{s.get('customer_snippet', '')} {s.get('staff_reply', '')}"), int(s.get("id") or 0)),
+            reverse=True,
+        )
+        top_styles = scored_styles[:style_limit]
+    else:
+        top_styles = []
+
     return {
         "kb_entries": top_kb,
         "products": matched_prods,
-        "style_samples": list_style_samples(limit=6),
+        "style_samples": top_styles,
     }

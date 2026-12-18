@@ -10,6 +10,8 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, 
 
 from backend.config import get_settings
 from backend.db import get_conn, get_sku_map, log_sync, upsert_order, utc_now_iso
+from backend.services.ai_copilot import prepare_thread_ai_draft
+from backend.services.gemini_client import gemini_is_configured
 from backend.services.google_sync import upsert_order_to_appsheet_google_sheet, upsert_order_to_gcal
 from backend.services.meta_service import ingest_meta_webhook_payload, verify_meta_signature
 from backend.services.ycloud_service import ingest_ycloud_webhook_payload, verify_ycloud_signature
@@ -150,6 +152,19 @@ async def ycloud_whatsapp_webhook(
         raise HTTPException(status_code=400, detail="Malformed JSON payload") from exc
 
     res = await asyncio.to_thread(ingest_ycloud_webhook_payload, payload, settings)
+    # Pre-generate an AI reply draft in the background for live inbound WhatsApp messages
+    # (human-check before send — NEVER auto-sends, and never runs on historical smb.history backfill!)
+    live_tids = res.pop("live_thread_ids", []) or []
+    if live_tids and res["event_type"] == "whatsapp.inbound_message.received" and gemini_is_configured(settings):
+        async def _pre_draft_bg(tids: list[int]) -> None:
+            for tid in tids[:3]:
+                try:
+                    await prepare_thread_ai_draft(settings, tid, tone="standard")
+                except Exception:
+                    pass
+
+        asyncio.create_task(_pre_draft_bg(live_tids))
+
     # Avoid flooding sync_log with hundreds of individual smb.history backfill events
     if res["event_type"] != "whatsapp.smb.history" or res["history_learned"] > 0:
         with get_conn() as conn:

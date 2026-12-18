@@ -1,4 +1,4 @@
-import { ArrowDownWideNarrow, ArrowUpNarrowWide, CreditCard, MessageCircle, Search, X } from 'lucide-react'
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, CreditCard, MessageCircle, Search, Sparkles, X } from 'lucide-react'
 import { EmptyState } from '../ui'
 import type { InboxThread, InboxThreadsResponse } from '../../types'
 import { CHANNEL_BADGE, formatShortTimestamp } from './constants'
@@ -180,6 +180,12 @@ export function InboxThreadList({
                       <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-100 px-1.5 py-0.2 text-[10px] font-bold text-amber-900 shrink-0">
                         <CreditCard className="h-2.5 w-2.5" />
                         入數
+                      </span>
+                    )}
+                    {t.ai_draft && t.status === 'open' && (
+                      <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-50 border border-amber-200 px-1.5 py-0.2 text-[10px] font-bold text-amber-800 shrink-0">
+                        <Sparkles className="h-2.5 w-2.5" />
+                        草稿備妥
                       </span>
                     )}
                   </div>
