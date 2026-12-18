@@ -423,8 +423,17 @@ export const api = {
       method: 'POST',
     }),
 
-  learnGmailStyle: () =>
-    apiFetch<{ learned: number; status: string }>('/api/inbox/gmail/learn-style', { method: 'POST' }),
+  learnGmailStyle: (senderFilter = '') => {
+    const sp = new URLSearchParams({ reset_existing: 'true' })
+    if (senderFilter.trim()) sp.set('sender_filter', senderFilter.trim())
+    return apiFetch<{
+      learned: number
+      scanned?: number
+      skipped_non_staff?: number
+      sender_filter?: string
+      status: string
+    }>(`/api/inbox/gmail/learn-style?${sp.toString()}`, { method: 'POST' })
+  },
 
   learnWhatsappStyle: () =>
     apiFetch<{

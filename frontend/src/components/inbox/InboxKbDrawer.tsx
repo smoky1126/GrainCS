@@ -30,6 +30,13 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
   const [prodSearch, setProdSearch] = useState('')
   const [styleChannelFilter, setStyleChannelFilter] = useState<'all' | 'whatsapp' | 'gmail'>('all')
   const [styleChannel, setStyleChannel] = useState<'whatsapp' | 'gmail'>('whatsapp')
+  const [gmailSenderFilter, setGmailSenderFilter] = useState(() => {
+    try {
+      return localStorage.getItem('graincs_gmail_style_sender') || ''
+    } catch {
+      return ''
+    }
+  })
   const [styleSnippet, setStyleSnippet] = useState('')
   const [styleReply, setStyleReply] = useState('')
   const [styleStaff, setStyleStaff] = useState('')
@@ -157,11 +164,23 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
   })
 
   const learnStyleMut = useMutation({
-    mutationFn: api.learnGmailStyle,
+    mutationFn: () => {
+      try {
+        localStorage.setItem('graincs_gmail_style_sender', gmailSenderFilter.trim())
+      } catch {
+        // ignore storage errors
+      }
+      return api.learnGmailStyle(gmailSenderFilter)
+    },
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['inbox-styles'] })
       qc.invalidateQueries({ queryKey: ['inbox-meta'] })
-      toast.success(`已從 Gmail 已寄出郵件學習 ${res.learned} 條電郵語氣範本`)
+      const who = res.sender_filter ? `「${res.sender_filter}」的` : ''
+      if (res.learned > 0) {
+        toast.success(`已從 Gmail 掃描 ${res.scanned ?? res.learned} 封郵件，精選 ${res.learned} 條${who}真實客服回覆`)
+      } else {
+        toast.info(`掃描了 ${res.scanned ?? 0} 封郵件但未找到符合「${res.sender_filter || '寄件人'}」的外發客人回覆，請確認姓名或電郵拼寫`)
+      }
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   })
@@ -462,14 +481,22 @@ export function InboxKbDrawer({ open, meta, onClose }: InboxKbDrawerProps) {
                     {learnWaStyleMut.isPending ? 'AI 精選中…' : '重新精選 WhatsApp 客服語氣'}
                   </button>
                   {meta?.channels.gmail_connected && (
-                    <button
-                      type="button"
-                      disabled={learnStyleMut.isPending}
-                      onClick={() => learnStyleMut.mutate()}
-                      className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 shrink-0"
-                    >
-                      {learnStyleMut.isPending ? '學習中…' : '從 Gmail 已寄出學習'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5 w-full pt-1 border-t border-amber-200/70">
+                      <input
+                        value={gmailSenderFilter}
+                        onChange={(e) => setGmailSenderFilter(e.target.value)}
+                        placeholder="指定學習的 CS 同事姓名或電郵（例：cs@ 或同事全名）"
+                        className="flex-1 min-w-[200px] rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs text-stone-800 placeholder:text-stone-400 focus:border-amber-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={learnStyleMut.isPending}
+                        onClick={() => learnStyleMut.mutate()}
+                        className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 shrink-0"
+                      >
+                        {learnStyleMut.isPending ? '學習中…' : '從 Gmail 學習該同事回覆'}
+                      </button>
+                    </div>
                   )}
                   <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-1.5 text-xs font-semibold text-stone-800 hover:bg-[#FAF8F5] cursor-pointer">
                     <Upload className="h-3.5 w-3.5 text-amber-700" />

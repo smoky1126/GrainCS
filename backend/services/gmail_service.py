@@ -1250,11 +1250,17 @@ async def send_gmail_reply(
 
 async def learn_style_from_sent_gmail(
     settings: AppSettings,
-    max_samples: int = 20,
+    max_samples: int = 35,
     years_back: int = 3,
+    sender_filter: str = "",
+    reset_existing: bool = True,
 ) -> dict[str, Any]:
-    """Sample real CS replies from Gmail Sent over the last 2-3 years (STRICTLY filtered to cs@/hello@ replies,
-    never personal or external-vendor emails) to teach Gemini the team's authentic HK tone.
+    """Learn authentic Gmail CS tone strictly from OUTBOUND replies sent by company CS staff
+    inside cs@/hello@ group threads (never customer inbound emails, never internal-only staff mail).
+
+    Supports `sender_filter` (e.g. a specific CS colleague's name or email) and searches across
+    all cs@/hello@ group threads (not just the OAuth owner's `in:sent`), so replies sent by
+    CS colleagues into the shared Google Group are captured accurately via `resolve_real_gmail_sender`.
     """
     if not gmail_connected(settings):
         return {"learned": 0, "status": "not_connected"}
@@ -1264,9 +1270,9 @@ async def learn_style_from_sent_gmail(
     token = await _get_gmail_access_token(settings)
     headers = {"Authorization": f"Bearer {token}"}
 
-    # Match sent emails sent AS cs@/hello@ OR replying inside cs@/hello@ group threads over the last N years
     mb_clauses: list[str] = []
     own_domains: set[str] = set()
+    cs_set = {m.strip().lower() for m in settings.gmail_cs_mailboxes if m.strip()}
     for addr in settings.gmail_cs_mailboxes:
         mb_clauses.append(f"from:{addr}")
         mb_clauses.append(f"to:{addr}")
@@ -1275,20 +1281,40 @@ async def learn_style_from_sent_gmail(
             local, dom = addr.split("@", 1)
             mb_clauses.append(f"list:{local}.{dom}")
             own_domains.add(dom.lower())
-    query = f"in:sent -in:draft newer_than:{years_back}y ({' OR '.join(mb_clauses)})"
+    for u_email in settings.users.keys():
+        if "@" in u_email:
+            own_domains.add(u_email.split("@", 1)[1].strip().lower())
 
-    learned = 0
+    clean_filter = (sender_filter or "").strip()
+    filter_tokens = [t.strip().lower() for t in re.split(r"[,;]+", clean_filter) if t.strip()]
+
+    # If filtering by a specific CS colleague (name or email), search across ALL cs@/hello@ group mail
+    # (because a colleague's replies land in the shared group, NOT in the OAuth owner's `in:sent`!)
+    if clean_filter:
+        # Match colleague in From: or group headers (strict Python sender check runs right after)
+        f_clauses = [f'(from:"{t}" OR "{t}")' for t in filter_tokens]
+        f_q = f"({' OR '.join(f_clauses)})"
+        query = f"-in:draft -in:spam -in:trash newer_than:{years_back}y ({' OR '.join(mb_clauses)}) {f_q}"
+    else:
+        query = f"in:sent -in:draft newer_than:{years_back}y ({' OR '.join(mb_clauses)})"
+
+    candidates: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    scanned = 0
+    skipped_non_staff = 0
+
     async with httpx.AsyncClient(timeout=30.0) as client:
         r = await client.get(
             "https://gmail.googleapis.com/gmail/v1/users/me/messages",
             headers=headers,
-            params={"q": query, "maxResults": min(max_samples * 2, 50)},
+            params={"q": query, "maxResults": min(max_samples * 4, 150)},
         )
         r.raise_for_status()
         refs = r.json().get("messages") or []
         for ref in refs:
-            if learned >= max_samples:
+            if len(candidates) >= max_samples:
                 break
+            scanned += 1
             mr = await client.get(
                 f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{ref['id']}",
                 headers=headers,
@@ -1297,36 +1323,106 @@ async def learn_style_from_sent_gmail(
             if mr.status_code != 200:
                 continue
             msg = mr.json()
+            labels = set(msg.get("labelIds") or [])
+            if "DRAFT" in labels or "TRASH" in labels or "SPAM" in labels:
+                continue
+
             payload = msg.get("payload") or {}
             hmap = _header_map(payload)
-            # HARD PRIVACY GUARD: Only learn from sent replies that belong to cs@ / hello@
+            # HARD PRIVACY GUARD: Only learn from emails belonging to cs@ / hello@
             if not match_allowed_cs_mailbox(hmap, settings.gmail_cs_mailboxes):
                 continue
-            from_name, _from_addr = email.utils.parseaddr(hmap.get("from", ""))
-            to_raw = hmap.get("to", "").lower()
 
-            # Skip internal staff-only emails (where recipient is ONLY our own company domain)
-            _, to_addr = email.utils.parseaddr(to_raw)
-            if to_addr and any(to_addr.endswith(f"@{d}") for d in own_domains) and to_addr not in settings.gmail_cs_mailboxes:
+            real_name, real_addr = resolve_real_gmail_sender(hmap, settings.gmail_cs_mailboxes)
+            from_low = (real_addr or "").strip().lower()
+            name_low = (real_name or "").strip().lower()
+            raw_from_low = (hmap.get("from") or "").lower()
+
+            # STRICT OUTBOUND STAFF CHECK: Sender MUST be our own company domain (never an external customer!)
+            if not from_low or not any(from_low.endswith(f"@{d}") for d in own_domains):
+                skipped_non_staff += 1
+                continue
+
+            # If a specific CS colleague filter was provided, strictly match their name or email
+            if filter_tokens:
+                hay = f"{name_low} {from_low} {raw_from_low}"
+                if not any(tok in hay for tok in filter_tokens):
+                    skipped_non_staff += 1
+                    continue
+
+            # Skip automated store notifications (Order #... confirmed, etc.)
+            subj = hmap.get("subject", "")
+            clean_subj = strip_group_subject_prefix(subj)
+            if AUTOMATED_STORE_SUBJECT_RE.match(clean_subj):
+                continue
+
+            # Skip internal staff-only emails (require at least one external recipient OR a reply to a customer)
+            recips_raw = [hmap.get("to", ""), hmap.get("cc", "")]
+            all_recips = [a.strip().lower() for _, a in email.utils.getaddresses(recips_raw) if a]
+            external_recips = [
+                a for a in all_recips if not any(a.endswith(f"@{d}") for d in own_domains)
+            ]
+            # If recipients exist and ALL of them are internal non-CS staff, skip
+            non_cs_internal = [
+                a for a in all_recips if any(a.endswith(f"@{d}") for d in own_domains) and a not in cs_set
+            ]
+            if all_recips and not external_recips and non_cs_internal:
+                skipped_non_staff += 1
                 continue
 
             body, _ = _extract_body_and_attachments(payload, ref["id"])
-            # Strip quoted reply lines starting with '>' or 'On ... wrote:'
-            clean_lines = []
+            # Strip quoted customer text ('>', 'On ... wrote:', '在 ... 寫道：', 'From:', '-----Original Message')
+            clean_lines: list[str] = []
             for line in body.splitlines():
-                if line.strip().startswith(">") or re.match(r"^On .+ wrote:$", line.strip()):
+                s = line.strip()
+                if (
+                    s.startswith(">")
+                    or re.match(r"^On .+ wrote:$", s)
+                    or re.match(r"^在 .+ 寫道[：:]$", s)
+                    or re.match(r"^-{3,}\s*Original Message", s, re.I)
+                    or (clean_lines and re.match(r"^(?:From|寄件者)\s*[:：]", s, re.I))
+                ):
                     break
                 clean_lines.append(line)
             staff_reply = "\n".join(clean_lines).strip()
             if len(staff_reply) < 25:
                 continue
+
+            dedup_key = re.sub(r"\s+", "", staff_reply[:70]).lower()
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
             has_cjk = bool(re.search(r"[\u4e00-\u9fff]", staff_reply))
-            add_style_sample(
-                channel="gmail",
-                customer_snippet=hmap.get("subject", ""),
-                staff_reply=staff_reply[:800],
-                staff_name=from_name or "CS Team",
-                language="zh" if has_cjk else "en",
+            candidates.append(
+                {
+                    "customer_snippet": clean_subj[:200],
+                    "staff_reply": staff_reply[:800],
+                    "staff_name": real_name or from_low.split("@")[0] or "CS Team",
+                    "language": "zh" if has_cjk else "en",
+                }
             )
-            learned += 1
-    return {"learned": learned, "years_back": years_back, "status": "ok"}
+
+    if reset_existing and candidates:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM inbox_style_samples WHERE LOWER(channel) IN ('gmail', 'email')")
+
+    learned = 0
+    for item in candidates:
+        add_style_sample(
+            channel="gmail",
+            customer_snippet=item["customer_snippet"],
+            staff_reply=item["staff_reply"],
+            staff_name=item["staff_name"],
+            language=item["language"],
+        )
+        learned += 1
+
+    return {
+        "learned": learned,
+        "scanned": scanned,
+        "skipped_non_staff": skipped_non_staff,
+        "sender_filter": clean_filter,
+        "years_back": years_back,
+        "status": "ok",
+    }

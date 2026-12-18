@@ -526,9 +526,16 @@ async def import_whatsapp_phone_contacts_endpoint(
 @router.post("/gmail/learn-style")
 async def trigger_gmail_learn_style(
     years_back: int = Query(default=3, ge=1, le=5),
+    sender_filter: str = Query(default=""),
+    reset_existing: bool = Query(default=True),
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
-    return await learn_style_from_sent_gmail(get_settings(), years_back=years_back)
+    return await learn_style_from_sent_gmail(
+        get_settings(),
+        years_back=years_back,
+        sender_filter=sender_filter,
+        reset_existing=reset_existing,
+    )
 
 
 @router.post("/gmail/disconnect")
