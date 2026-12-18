@@ -159,13 +159,23 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
       if (activeThreadId) {
         qc.invalidateQueries({ queryKey: ['inbox-thread', activeThreadId] })
       }
-      if (res.updated > 0) {
+      if (res.ycloud_error) {
+        toast.error(
+          `YCloud 聯絡人讀取失敗 (${res.ycloud_error}) — 請檢查伺服器 .env 的 YCLOUD_API_KEY（已從 Shopify 補回 ${res.from_shopify} 個姓名，並清理 ${res.purged_unsupported_threads ?? 0} 個空白對話）`,
+        )
+        return
+      }
+      const purgedPart =
+        (res.purged_unsupported_threads ?? 0) > 0 || (res.purged_unsupported_msgs ?? 0) > 0
+          ? `，並清理 ${res.purged_unsupported_threads ?? 0} 個空白對話／${res.purged_unsupported_msgs ?? 0} 條無效訊息`
+          : ''
+      if (res.updated > 0 || (res.purged_unsupported_threads ?? 0) > 0) {
         toast.success(
-          `已同步 ${res.updated} 個 WhatsApp 聯絡人名稱（YCloud ${res.from_ycloud}、Shopify ${res.from_shopify}、訊息紀錄 ${res.from_messages}）`,
+          `已同步 ${res.updated} 個聯絡人姓名（YCloud ${res.from_ycloud}、Shopify ${res.from_shopify}）${purgedPart}`,
         )
       } else {
         toast.info(
-          `已檢查 ${res.checked} 個 WhatsApp 對話（讀取 ${res.ycloud_contacts_fetched} 筆 YCloud 聯絡人），目前名稱已是最新`,
+          `已檢查 ${res.checked} 個 WhatsApp 對話（讀取 ${res.ycloud_contacts_fetched} 筆 YCloud 聯絡人），名稱已是最新`,
         )
       }
     },

@@ -504,11 +504,11 @@ def _phone_lookup_keys(raw_phone: str) -> list[str]:
     return keys
 
 
-async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 15) -> dict[str, Any]:
-    """Backfill real contact names onto WhatsApp threads using:
-    1) YCloud Contacts directory (GET /v2/contact/contacts — synced from WhatsApp Business App contacts & profiles)
-    2) Local Shopify orders DB (orders.customer_name matched by phone)
-    3) Previously stored inbound sender_name in inbox_messages (e.g. 'Drew' before history overwrote it)
+async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 30) -> dict[str, Any]:
+    """Backfill real contact names onto WhatsApp threads and clean up '[unsupported]' backfill ghosts:
+    1) Remove pure '[unsupported]' ghost threads and noise stub messages from history backfill
+    2) Pull real names from YCloud Contacts directory (GET /v2/contact/contacts)
+    3) Fallback to local Shopify orders DB & previously stored inbound message names
     """
     ycloud_map: dict[str, dict[str, str]] = {}
     ycloud_fetched = 0
@@ -534,7 +534,14 @@ async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 15) 
                     ycloud_fetched += len(items)
                     for item in items:
                         phone = str(item.get("phoneNumber") or "").strip()
-                        nick = str(item.get("nickname") or item.get("name") or "").strip()
+                        first_n = str(item.get("firstName") or "").strip()
+                        last_n = str(item.get("lastName") or "").strip()
+                        full_n = " ".join(p for p in (first_n, last_n) if p).strip()
+                        nick = (
+                            str(item.get("nickname") or "").strip()
+                            or full_n
+                            or str(item.get("name") or "").strip()
+                        )
                         email_val = str(item.get("email") or "").strip().lower()
                         if not phone:
                             continue
@@ -555,8 +562,74 @@ async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 15) 
     from_ycloud = 0
     from_shopify = 0
     from_messages = 0
+    purged_unsupported_threads = 0
+    purged_unsupported_msgs = 0
 
     with get_conn() as conn:
+        # Step A: Purge pure-[unsupported] ghost threads from history backfill
+        del_th = conn.execute(
+            """
+            DELETE FROM inbox_threads
+            WHERE channel = 'whatsapp'
+              AND NOT EXISTS (
+                  SELECT 1 FROM inbox_messages m
+                  WHERE m.thread_id = inbox_threads.id
+                    AND m.body_text NOT LIKE '%unsupported%'
+                    AND m.body_text NOT LIKE '%暫不支援預覽%'
+              )
+            """
+        )
+        purged_unsupported_threads = int(del_th.rowcount or 0)
+
+        # Step B: Remove '[unsupported]' noise messages inside threads that have real messages
+        affected_rows = conn.execute(
+            """
+            SELECT DISTINCT m.thread_id
+            FROM inbox_messages m
+            JOIN inbox_threads t ON t.id = m.thread_id
+            WHERE t.channel = 'whatsapp'
+              AND (m.body_text LIKE '%unsupported%' OR m.body_text LIKE '%暫不支援預覽%')
+            """
+        ).fetchall()
+        affected_tids = [int(r["thread_id"]) for r in affected_rows]
+        if affected_tids:
+            del_m = conn.execute(
+                """
+                DELETE FROM inbox_messages
+                WHERE thread_id IN (SELECT id FROM inbox_threads WHERE channel = 'whatsapp')
+                  AND (body_text LIKE '%unsupported%' OR body_text LIKE '%暫不支援預覽%')
+                """
+            )
+            purged_unsupported_msgs = int(del_m.rowcount or 0)
+            for tid in affected_tids:
+                latest = conn.execute(
+                    """
+                    SELECT direction, body_text, created_at
+                    FROM inbox_messages
+                    WHERE thread_id = ?
+                    ORDER BY created_at DESC, id DESC LIMIT 1
+                    """,
+                    (tid,),
+                ).fetchone()
+                if latest:
+                    body_clean = re.sub(r"\s+", " ", str(latest["body_text"] or "").strip())[:140]
+                    prefix = "你：" if latest["direction"] == "out" else ""
+                    conn.execute(
+                        """
+                        UPDATE inbox_threads
+                        SET last_message_preview = ?,
+                            last_message_at = ?,
+                            last_inbound_at = COALESCE(
+                                (SELECT MAX(created_at) FROM inbox_messages WHERE thread_id = ? AND direction = 'in'),
+                                last_inbound_at
+                            ),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (f"{prefix}{body_clean}", str(latest["created_at"]), tid, utc_now_iso(), tid),
+                    )
+
+        # Step C: Sync real contact names across all remaining WhatsApp threads
         wa_threads = conn.execute(
             "SELECT id, external_thread_id, customer_name, customer_phone, customer_handle, customer_email "
             "FROM inbox_threads WHERE channel = 'whatsapp'"
@@ -646,34 +719,6 @@ async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 15) 
                 elif source == "messages":
                     from_messages += 1
 
-        # Refresh stale '[unsupported 訊息]' previews if the thread has a real non-stub message
-        stale_preview_rows = conn.execute(
-            """
-            SELECT id FROM inbox_threads
-            WHERE channel = 'whatsapp'
-              AND (last_message_preview LIKE '%unsupported%' OR last_message_preview LIKE '%暫不支援預覽%')
-            """
-        ).fetchall()
-        for sp in stale_preview_rows:
-            tid = int(sp["id"])
-            real_msg = conn.execute(
-                """
-                SELECT direction, body_text FROM inbox_messages
-                WHERE thread_id = ?
-                  AND body_text NOT LIKE '%unsupported%'
-                  AND body_text NOT LIKE '%暫不支援預覽%'
-                ORDER BY created_at DESC, id DESC LIMIT 1
-                """,
-                (tid,),
-            ).fetchone()
-            if real_msg:
-                body_clean = re.sub(r"\s+", " ", str(real_msg["body_text"] or "").strip())[:140]
-                prefix = "你：" if real_msg["direction"] == "out" else ""
-                conn.execute(
-                    "UPDATE inbox_threads SET last_message_preview = ? WHERE id = ?",
-                    (f"{prefix}{body_clean}", tid),
-                )
-
     return {
         "updated": updated,
         "checked": len(wa_threads),
@@ -681,6 +726,8 @@ async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 15) 
         "from_ycloud": from_ycloud,
         "from_shopify": from_shopify,
         "from_messages": from_messages,
+        "purged_unsupported_threads": purged_unsupported_threads,
+        "purged_unsupported_msgs": purged_unsupported_msgs,
         "ycloud_error": ycloud_error,
         "status": "ok",
     }

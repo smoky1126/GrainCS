@@ -388,6 +388,8 @@ export const api = {
       from_ycloud: number
       from_shopify: number
       from_messages: number
+      purged_unsupported_threads?: number
+      purged_unsupported_msgs?: number
       ycloud_error?: string
       status: string
     }>('/api/inbox/whatsapp/sync-contacts', {
