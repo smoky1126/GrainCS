@@ -161,6 +161,7 @@ def dismiss_thread_endpoint(
             thread_id=thread_id,
             block_scope=body.block_scope,
             actor_email=user.email,
+            protected_mailboxes=get_settings().gmail_cs_mailboxes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

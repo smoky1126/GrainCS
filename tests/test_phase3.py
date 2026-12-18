@@ -25,6 +25,7 @@ from backend.services.gmail_service import (
     is_likely_junk_or_automated,
     match_allowed_cs_mailbox,
     purge_non_customer_gmail_threads,
+    resolve_real_gmail_sender,
 )
 from backend.services.inbox_service import (
     detect_payment_proof,
@@ -342,6 +343,73 @@ def test_gmail_junk_and_marketing_filter(isolated_db):
         cs_mailboxes=("hello@bakery.example.com",),
     )
     assert j_esp is True and r_esp.startswith("esp-header:")
+
+    # 6. Google Workspace Groups DMARC rewrite ("'Sender' via CS <cs@bakery.example.com>")
+    cs_mbs = ("cs@bakery.example.com", "hello@bakery.example.com")
+    n_icloud, a_icloud = resolve_real_gmail_sender(
+        {
+            "from": "\"'iCloud' via CS\" <cs@bakery.example.com>",
+            "x-original-sender": "noreply@email.apple.com",
+        },
+        cs_mbs,
+    )
+    assert n_icloud == "iCloud" and a_icloud == "noreply@email.apple.com"
+    j_g_icloud, _ = is_likely_junk_or_automated(
+        group_headers, a_icloud, "[CS] 你的 iCloud 儲存空間已滿", "請升級空間", cs_mailboxes=cs_mbs, sender_name=n_icloud
+    )
+    assert j_g_icloud is True
+
+    # 6b. Automated store order confirmations & Shopify/Zapier Billing routed via CS -> FILTERED
+    for v_name, v_subj in [
+        ("'Shopify Billing' via CS", "[CS] Jan 16, 2026 bill for Bakery"),
+        ("'Zapier Billing' via CS", "[CS] Your Zapier plan will renew soon"),
+        ("'AsiaPay' via CS", "[CS] 信用卡代碼化服務: 安全結帳"),
+        ("'WhatsApp for Business' via CS", "[CS] Important updates: WhatsApp usernames rollout"),
+        ("'Sample Bakery (Shopify)' via CS", "[CS] Balance paid for order #12716"),
+        ("'Sample Bakery' via CS", "[CS] Order #13856 confirmed"),
+        ("'Sample Bakery' via CS", "[CS] 訂單 #13652 已確認"),
+    ]:
+        j_v, _ = is_likely_junk_or_automated(
+            group_headers,
+            "cs@bakery.example.com",
+            v_subj,
+            "Automated notification body",
+            cs_mailboxes=cs_mbs,
+            sender_name=v_name,
+        )
+        assert j_v is True, f"Expected vendor/automated email to be filtered: {v_name} | {v_subj}"
+
+    # 6c. Real customer REPLIES to order confirmations routed via CS -> REAL EMAIL RECOVERED & KEPT!
+    n_cust, a_cust = resolve_real_gmail_sender(
+        {
+            "from": "\"'Alex Chan' via CS\" <cs@bakery.example.com>",
+            "x-original-sender": "alex.chan@yahoo.com",
+            "reply-to": "alex.chan@yahoo.com",
+        },
+        cs_mbs,
+    )
+    assert n_cust == "Alex Chan" and a_cust == "alex.chan@yahoo.com"
+    for c_subj in [
+        "[CS] Re: Order #13946 confirmed",
+        "[CS] 回覆︰訂單 #13322 已確認",
+        "Re: [Hello] Request receipt",
+    ]:
+        j_c, reason_c = is_likely_junk_or_automated(
+            group_headers,
+            a_cust,
+            c_subj,
+            "Hi, can I change pickup time to 3pm?",
+            cs_mailboxes=cs_mbs,
+            sender_name=n_cust,
+        )
+        assert j_c is False, f"Real customer reply falsely dropped ({reason_c}): {c_subj}"
+
+    # 6d. Fallback email embedded inside Google Groups via-name ("'bob@yahoo.com' via CS")
+    n_emb, a_emb = resolve_real_gmail_sender(
+        {"from": "\"'bob@yahoo.com' via CS\" <cs@bakery.example.com>"},
+        cs_mbs,
+    )
+    assert a_emb == "bob@yahoo.com"
 
 
 def test_gmail_purge_and_dismiss_block_sender(isolated_db):

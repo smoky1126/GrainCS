@@ -625,13 +625,20 @@ def dismiss_or_block_thread(
     thread_id: int,
     block_scope: str = "dismiss_only",
     actor_email: str = "",
+    protected_mailboxes: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Dismiss a non-customer thread (and optionally block the sender email or vendor domain
     so future Gmail syncs automatically skip them, plus clean up other unreplied threads from them).
+    Never blocks consumer webmail domains or our own company CS mailboxes/domains.
     """
     scope = (block_scope or "dismiss_only").strip().lower()
     if scope not in {"dismiss_only", "email", "domain"}:
         raise ValueError("block_scope 必須為 dismiss_only / email / domain")
+
+    protected_emails = {m.strip().lower() for m in protected_mailboxes if m.strip()}
+    protected_domains = {
+        m.strip().lower().split("@", 1)[1] for m in protected_emails if "@" in m
+    }
 
     now = utc_now_iso()
     blocked_pattern = ""
@@ -644,32 +651,39 @@ def dismiss_or_block_thread(
             raise KeyError("找不到此對話")
 
         sender_email = str(row["customer_email"] or "").strip().lower()
-        if not sender_email:
+        if not sender_email or sender_email in protected_emails:
             m = conn.execute(
                 "SELECT sender_address FROM inbox_messages WHERE thread_id = ? AND direction = 'in' ORDER BY id ASC LIMIT 1",
                 (thread_id,),
             ).fetchone()
-            if m and "@" in str(m["sender_address"] or ""):
-                sender_email = str(m["sender_address"]).strip().lower()
+            cand = str(m["sender_address"] or "").strip().lower() if m else ""
+            if cand and "@" in cand and cand not in protected_emails:
+                sender_email = cand
 
-        if scope in {"email", "domain"} and "@" in sender_email:
+        if scope in {"email", "domain"} and "@" in sender_email and sender_email not in protected_emails:
             domain = sender_email.split("@", 1)[1].strip().lower()
-            # Protect consumer webmail domains from accidental whole-domain blocks
-            if scope == "domain" and domain and domain not in CONSUMER_EMAIL_DOMAINS:
+            # Protect consumer webmail domains & our own company domain from accidental whole-domain blocks
+            if (
+                scope == "domain"
+                and domain
+                and domain not in CONSUMER_EMAIL_DOMAINS
+                and domain not in protected_domains
+            ):
                 blocked_pattern = f"@{domain}"
                 blocked_type = "domain"
-            else:
+            elif domain not in protected_domains:
                 blocked_pattern = sender_email
                 blocked_type = "email"
 
-            conn.execute(
-                """
-                INSERT INTO inbox_blocked_senders (pattern, pattern_type, reason, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(pattern) DO NOTHING
-                """,
-                (blocked_pattern, blocked_type, "Marked non-customer by CS", actor_email, now),
-            )
+            if blocked_pattern:
+                conn.execute(
+                    """
+                    INSERT INTO inbox_blocked_senders (pattern, pattern_type, reason, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(pattern) DO NOTHING
+                    """,
+                    (blocked_pattern, blocked_type, "Marked non-customer by CS", actor_email, now),
+                )
 
         # Delete the target thread
         conn.execute("DELETE FROM inbox_threads WHERE id = ?", (thread_id,))
