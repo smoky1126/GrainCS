@@ -39,6 +39,7 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
   const [channelFilter, setChannelFilter] = useState('all')
   const [statusFilter, setStatusFilter] = useState('open')
   const [proofOnly, setProofOnly] = useState(false)
+  const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
   const [searchQ, setSearchQ] = useState('')
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [mobilePane, setMobilePane] = useState<MobilePane>('list')
@@ -76,13 +77,14 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
   })
 
   const { data: listData, isLoading: listLoading } = useQuery({
-    queryKey: ['inbox-threads', channelFilter, statusFilter, proofOnly, searchQ],
+    queryKey: ['inbox-threads', channelFilter, statusFilter, proofOnly, searchQ, sortOrder],
     queryFn: () =>
       api.listInboxThreads({
         channel: channelFilter,
         status: statusFilter,
         paymentProofOnly: proofOnly,
         q: searchQ,
+        sort: sortOrder,
       }),
   })
 
@@ -415,10 +417,12 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
             statusFilter={statusFilter}
             channelFilter={channelFilter}
             proofOnly={proofOnly}
+            sortOrder={sortOrder}
             onSearchChange={setSearchQ}
             onStatusChange={setStatusFilter}
             onChannelChange={setChannelFilter}
             onToggleProofOnly={() => setProofOnly((v) => !v)}
+            onToggleSortOrder={() => setSortOrder((s) => (s === 'desc' ? 'asc' : 'desc'))}
             onSelectThread={handleSelectThread}
           />
         </div>

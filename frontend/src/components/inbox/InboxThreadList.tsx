@@ -1,4 +1,4 @@
-import { CreditCard, MessageCircle, Search, X } from 'lucide-react'
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, CreditCard, MessageCircle, Search, X } from 'lucide-react'
 import { EmptyState } from '../ui'
 import type { InboxThread, InboxThreadsResponse } from '../../types'
 import { CHANNEL_BADGE, formatShortTimestamp } from './constants'
@@ -11,10 +11,12 @@ interface InboxThreadListProps {
   statusFilter: string
   channelFilter: string
   proofOnly: boolean
+  sortOrder: 'desc' | 'asc'
   onSearchChange: (v: string) => void
   onStatusChange: (v: string) => void
   onChannelChange: (v: string) => void
   onToggleProofOnly: () => void
+  onToggleSortOrder: () => void
   onSelectThread: (thread: InboxThread) => void
 }
 
@@ -26,10 +28,12 @@ export function InboxThreadList({
   statusFilter,
   channelFilter,
   proofOnly,
+  sortOrder,
   onSearchChange,
   onStatusChange,
   onChannelChange,
   onToggleProofOnly,
+  onToggleSortOrder,
   onSelectThread,
 }: InboxThreadListProps) {
   return (
@@ -56,7 +60,7 @@ export function InboxThreadList({
           )}
         </div>
 
-        <div className="flex flex-wrap gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           {[
             { id: 'open', label: `未回覆 (${listData?.counts.open ?? 0})` },
             { id: 'pending', label: `跟進中 (${listData?.counts.pending ?? 0})` },
@@ -76,6 +80,24 @@ export function InboxThreadList({
               {s.label}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={onToggleSortOrder}
+            title={sortOrder === 'desc' ? '目前：最新日期優先（點擊切換最舊優先）' : '目前：最舊日期優先（點擊切換最新優先）'}
+            className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[#E7E1D8] bg-white px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-[#F5F0E8] transition-colors"
+          >
+            {sortOrder === 'desc' ? (
+              <>
+                <ArrowDownWideNarrow className="h-3 w-3 text-amber-700" />
+                最新
+              </>
+            ) : (
+              <>
+                <ArrowUpNarrowWide className="h-3 w-3 text-amber-700" />
+                最舊
+              </>
+            )}
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-1">

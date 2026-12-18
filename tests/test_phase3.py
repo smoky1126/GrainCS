@@ -514,6 +514,56 @@ def test_gmail_purge_and_dismiss_block_sender(isolated_db):
     assert final_threads[0]["id"] == t_real["thread_id"]
 
 
+def test_inbox_chronological_sort_and_out_of_order_ingest(isolated_db):
+    client = TestClient(app)
+
+    # Ingest newer message first, then older message in the same thread -> last_message_at stays newest!
+    t_multi = upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_multi_1",
+        external_message_id="gm_m_new",
+        sender_name="Customer A",
+        sender_address="a@example.com",
+        subject="Cake order",
+        body_text="Latest follow-up on Dec 18",
+        created_at="2026-12-18T03:00:00+00:00",
+    )
+    upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_multi_1",
+        external_message_id="gm_m_old",
+        sender_name="Customer A",
+        sender_address="a@example.com",
+        subject="Cake order",
+        body_text="Initial question on Dec 10",
+        created_at="2026-12-10T03:00:00+00:00",
+    )
+    t_older = upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_old_1",
+        external_message_id="gm_old_m1",
+        sender_name="Customer B",
+        sender_address="b@example.com",
+        subject="Earlier inquiry",
+        body_text="Question from Dec 12",
+        created_at="2026-12-12T03:00:00+00:00",
+    )
+
+    # Thread detail shows messages in chronological order (Dec 10 before Dec 18)
+    det = client.get(f"/api/inbox/threads/{t_multi['thread_id']}").json()
+    assert det["thread"]["last_message_at"] == "2026-12-18T03:00:00+00:00"
+    assert "Latest follow-up" in det["thread"]["last_message_preview"]
+    assert [m["external_message_id"] for m in det["messages"]] == ["gm_m_old", "gm_m_new"]
+
+    # sort=desc -> newest first (Dec 18, then Dec 12)
+    desc_ids = [t["id"] for t in client.get("/api/inbox/threads?sort=desc").json()["threads"]]
+    assert desc_ids == [t_multi["thread_id"], t_older["thread_id"]]
+
+    # sort=asc -> oldest first / ascending by date (Dec 12, then Dec 18)
+    asc_ids = [t["id"] for t in client.get("/api/inbox/threads?sort=asc").json()["threads"]]
+    assert asc_ids == [t_older["thread_id"], t_multi["thread_id"]]
+
+
 def test_google_groups_mbox_baseline_importer(isolated_db):
     # Use domain matching company.toml / company.example.toml users
     s = get_settings()

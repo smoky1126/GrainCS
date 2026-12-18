@@ -306,13 +306,13 @@ def upsert_inbound_message(
                     customer_email = CASE WHEN ? != '' THEN ? ELSE customer_email END,
                     customer_phone = CASE WHEN ? != '' THEN ? ELSE customer_phone END,
                     customer_handle = CASE WHEN ? != '' THEN ? ELSE customer_handle END,
-                    status = CASE WHEN status = 'resolved' THEN 'open' ELSE status END,
+                    status = CASE WHEN status = 'resolved' AND ? >= last_message_at THEN 'open' ELSE status END,
                     is_payment_proof = CASE WHEN ? = 1 THEN 1 ELSE is_payment_proof END,
                     matched_order_id = CASE WHEN ? != '' THEN ? ELSE matched_order_id END,
                     unread_count = unread_count + 1,
-                    last_message_preview = ?,
-                    last_message_at = ?,
-                    last_inbound_at = ?,
+                    last_message_preview = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_preview END,
+                    last_message_at = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_at END,
+                    last_inbound_at = CASE WHEN ? >= last_inbound_at THEN ? ELSE last_inbound_at END,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -329,10 +329,14 @@ def upsert_inbound_message(
                     final_phone,
                     customer_handle,
                     customer_handle,
+                    now,
                     1 if is_proof else 0,
                     matched_order_id,
                     matched_order_id,
+                    now,
                     preview,
+                    now,
+                    now,
                     now,
                     now,
                     utc_now_iso(),
@@ -467,6 +471,7 @@ def list_threads(
     status: str = "",
     payment_proof_only: bool = False,
     q: str = "",
+    sort: str = "desc",
     limit: int = 80,
 ) -> dict[str, Any]:
     clauses = ["1=1"]
@@ -487,9 +492,10 @@ def list_threads(
         params.extend([like, like, like, like, like])
 
     where = " AND ".join(clauses)
+    order_dir = "ASC" if (sort or "").strip().lower() == "asc" else "DESC"
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM inbox_threads WHERE {where} ORDER BY last_message_at DESC LIMIT ?",
+            f"SELECT * FROM inbox_threads WHERE {where} ORDER BY last_message_at {order_dir}, id {order_dir} LIMIT ?",
             params + [min(limit, 200)],
         ).fetchall()
         counts_rows = conn.execute(
@@ -531,7 +537,7 @@ def get_thread_detail(thread_id: int, mark_read: bool = True) -> dict[str, Any]:
         if mark_read and int(thread_row["unread_count"] or 0) > 0:
             conn.execute("UPDATE inbox_threads SET unread_count = 0 WHERE id = ?", (thread_id,))
         msg_rows = conn.execute(
-            "SELECT * FROM inbox_messages WHERE thread_id = ? ORDER BY id ASC",
+            "SELECT * FROM inbox_messages WHERE thread_id = ? ORDER BY created_at ASC, id ASC",
             (thread_id,),
         ).fetchall()
 

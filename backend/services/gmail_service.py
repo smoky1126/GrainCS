@@ -904,7 +904,7 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dic
             msg_refs = body_json.get("messages") or []
             total_checked += len(msg_refs)
 
-            for ref in msg_refs:
+            for ref in reversed(msg_refs):
                 mid = ref["id"]
                 if mid in known_msg_ids:
                     skipped_existing += 1
@@ -973,6 +973,60 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 120) -> dic
             page_token = body_json.get("nextPageToken")
             if not page_token or ingested >= 25 or page_idx >= 1:
                 break
+
+        # Repair real Gmail dates for any legacy pre-v0.5.1 Gmail messages that were stamped with sync time
+        with get_conn() as conn:
+            legacy_msgs = conn.execute(
+                """
+                SELECT m.id, m.thread_id, m.external_message_id, m.created_at
+                FROM inbox_messages m
+                JOIN inbox_threads t ON t.id = m.thread_id
+                WHERE t.channel = 'gmail' AND m.direction = 'in' AND m.external_message_id != ''
+                ORDER BY m.id DESC LIMIT 40
+                """
+            ).fetchall()
+
+        repaired_threads: set[int] = set()
+        for lm in legacy_msgs:
+            mid = str(lm["external_message_id"])
+            mr = await client.get(
+                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}",
+                headers=headers,
+                params={"format": "minimal"},
+            )
+            if mr.status_code != 200:
+                continue
+            real_iso = _gmail_internal_date_iso(mr.json().get("internalDate"))
+            if real_iso and real_iso != str(lm["created_at"] or ""):
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE inbox_messages SET created_at = ? WHERE id = ?",
+                        (real_iso, int(lm["id"])),
+                    )
+                repaired_threads.add(int(lm["thread_id"]))
+
+        if repaired_threads:
+            with get_conn() as conn:
+                for tid in repaired_threads:
+                    conn.execute(
+                        """
+                        UPDATE inbox_threads
+                        SET last_message_at = COALESCE(
+                                (SELECT MAX(created_at) FROM inbox_messages WHERE thread_id = ?),
+                                last_message_at
+                            ),
+                            last_inbound_at = COALESCE(
+                                (SELECT MAX(created_at) FROM inbox_messages WHERE thread_id = ? AND direction = 'in'),
+                                last_inbound_at
+                            ),
+                            created_at = COALESCE(
+                                (SELECT MIN(created_at) FROM inbox_messages WHERE thread_id = ?),
+                                created_at
+                            )
+                        WHERE id = ?
+                        """,
+                        (tid, tid, tid, tid),
+                    )
 
     purged_existing = int(purge_res.get("purged") or 0)
     with get_conn() as conn:

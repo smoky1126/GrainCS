@@ -283,12 +283,14 @@ export const api = {
     status?: string
     paymentProofOnly?: boolean
     q?: string
+    sort?: 'desc' | 'asc'
   }) => {
     const sp = new URLSearchParams()
     if (params.channel) sp.set('channel', params.channel)
     if (params.status) sp.set('status', params.status)
     if (params.paymentProofOnly) sp.set('payment_proof_only', 'true')
     if (params.q) sp.set('q', params.q)
+    if (params.sort) sp.set('sort', params.sort)
     return apiFetch<InboxThreadsResponse>(`/api/inbox/threads?${sp.toString()}`)
   },
 

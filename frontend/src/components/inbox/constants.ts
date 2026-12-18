@@ -33,5 +33,28 @@ export function formatInboxPaymentBadge(status: string): { text: string; cls: st
 
 export function formatShortTimestamp(iso: string): string {
   if (!iso) return ''
-  return iso.replace('T', ' ').slice(5, 16)
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) {
+    return iso.replace('T', ' ').slice(5, 16)
+  }
+  const nowYear = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Hong_Kong' }).slice(0, 4)
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Hong_Kong',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(d)
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || ''
+  const yr = get('year')
+  const mo = get('month')
+  const da = get('day')
+  const hr = get('hour')
+  const mi = get('minute')
+  if (yr && yr !== nowYear) {
+    return `${yr}/${mo}/${da}`
+  }
+  return `${mo}/${da} ${hr}:${mi}`
 }

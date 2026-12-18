@@ -97,6 +97,7 @@ def get_threads_endpoint(
     status: str = Query(default="all"),
     payment_proof_only: bool = Query(default=False),
     q: str = Query(default=""),
+    sort: str = Query(default="desc"),
     _user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     return list_threads(
@@ -104,6 +105,7 @@ def get_threads_endpoint(
         status=status,
         payment_proof_only=payment_proof_only,
         q=q,
+        sort=sort,
     )
 
 
