@@ -19,7 +19,8 @@ PAYMENT_PROOF_KEYWORDS = (
     "payment proof",
     "bank slip",
     "bank transfer",
-    "receipt",
+    "transfer receipt",
+    "fps receipt",
     "payme",
     "fps",
     "轉數快",
@@ -27,7 +28,9 @@ PAYMENT_PROOF_KEYWORDS = (
     "過數",
     "付款證明",
     "入數紙",
-    "收據",
+    "入數收據",
+    "轉帳收據",
+    "轉賬收據",
     "銀行轉帳",
     "銀行轉賬",
     "已付款",
@@ -36,35 +39,84 @@ PAYMENT_PROOF_KEYWORDS = (
     "已過數",
 )
 
+CONSUMER_EMAIL_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "yahoo.com.hk",
+        "yahoo.com.tw",
+        "hotmail.com",
+        "hotmail.com.hk",
+        "outlook.com",
+        "live.com",
+        "live.hk",
+        "msn.com",
+        "icloud.com",
+        "me.com",
+        "mac.com",
+        "qq.com",
+        "163.com",
+        "126.com",
+        "proton.me",
+        "protonmail.com",
+        "hkbn.net",
+        "netvigator.com",
+        "biznetvigator.com",
+    }
+)
+
 
 def parse_shopify_contact_form(subject: str, body: str, sender_email: str) -> dict[str, str]:
     """Detect & parse Shopify storefront Contact Us emails forwarded to hello@.
 
-    Returns dict with keys: is_contact_form, name, email, phone, clean_body.
+    Requires genuine contact-form subject/body structure — NEVER treats routine
+    Shopify billing, payout, order-confirmation, or platform emails as contact forms.
     """
     subj_low = (subject or "").lower()
-    sender_low = (sender_email or "").lower()
-    is_shopify_sender = "shopify" in sender_low or "new customer message" in subj_low or "顧客的新訊息" in (subject or "")
+    body_str = body or ""
+    body_low = body_str.lower()
+
+    has_contact_subject = any(
+        tok in subj_low or tok in (subject or "")
+        for tok in (
+            "new customer message",
+            "顧客的新訊息",
+            "online store's contact form",
+            "聯絡表單",
+        )
+    )
+    has_contact_banner = (
+        "online store's contact form" in body_low
+        or "網上商店的聯絡表單" in body_str
+        or "contact form submission" in body_low
+    )
 
     # Match common Shopify contact email fields (EN & ZH)
-    m_email = re.search(r"(?:^|\n)\s*(?:Email|電郵|電子郵件)\s*[:：]\s*([^\s<>]+@[^\s<>]+)", body or "", re.I)
-    m_name = re.search(r"(?:^|\n)\s*(?:Name|姓名|名字)\s*[:：]\s*(.+)", body or "", re.I)
-    m_phone = re.search(r"(?:^|\n)\s*(?:Phone(?:\s*Number)?|電話|聯絡電話)\s*[:：]\s*(.+)", body or "", re.I)
-    m_body = re.search(r"(?:^|\n)\s*(?:Body|Message|Comment|內容|訊息|查詢內容)\s*[:：]\s*([\s\S]+)", body or "", re.I)
+    m_email = re.search(r"(?:^|\n)\s*(?:Email|電郵|電子郵件)\s*[:：]\s*([^\s<>]+@[^\s<>]+)", body_str, re.I)
+    m_name = re.search(r"(?:^|\n)\s*(?:Name|姓名|名字)\s*[:：]\s*(.+)", body_str, re.I)
+    m_phone = re.search(r"(?:^|\n)\s*(?:Phone(?:\s*Number)?|電話|聯絡電話)\s*[:：]\s*(.+)", body_str, re.I)
+    m_body = re.search(r"(?:^|\n)\s*(?:Body|Message|Comment|內容|訊息|查詢內容)\s*[:：]\s*([\s\S]+)", body_str, re.I)
 
-    if not (is_shopify_sender or (m_email and m_body)):
+    cust_email = m_email.group(1).strip().lower() if m_email else ""
+    has_structured_fields = bool(
+        m_email
+        and m_body
+        and not any(tok in cust_email for tok in ("noreply", "no-reply", "shopify.com"))
+    )
+
+    if not (has_contact_subject or has_contact_banner or has_structured_fields):
         return {
             "is_contact_form": "",
             "name": "",
             "email": "",
             "phone": "",
-            "clean_body": (body or "").strip(),
+            "clean_body": body_str.strip(),
         }
 
-    cust_email = m_email.group(1).strip().lower() if m_email else ""
     cust_name = m_name.group(1).strip() if m_name else ""
     cust_phone = normalize_hk_phone(m_phone.group(1).strip()) if m_phone else ""
-    clean_body = m_body.group(1).strip() if m_body else (body or "").strip()
+    clean_body = m_body.group(1).strip() if m_body else body_str.strip()
 
     return {
         "is_contact_form": "1",
@@ -76,7 +128,11 @@ def parse_shopify_contact_form(subject: str, body: str, sender_email: str) -> di
 
 
 def detect_payment_proof(subject: str, body: str, attachments: list[dict[str, Any]] | None = None) -> bool:
-    """Detect whether an inbound message is likely a customer payment proof (FPS / PayMe / bank slip)."""
+    """Detect whether an inbound message is likely a customer payment proof (FPS / PayMe / bank slip).
+
+    Deliberately avoids triggering on bare 'receipt' / '收據' without an attachment + order/payment
+    context, so automated vendor invoices/receipts (Apple, iCloud, Lalamove, etc.) aren't misflagged.
+    """
     haystack = f"{subject or ''} {body or ''}".lower()
     atts = attachments or []
     has_visual_att = any(
@@ -88,7 +144,7 @@ def detect_payment_proof(subject: str, body: str, attachments: list[dict[str, An
 
     if any(kw in haystack for kw in PAYMENT_PROOF_KEYWORDS):
         return True
-    if has_visual_att and re.search(r"#\d{4,6}\b|order\s*#?\d{4,6}|訂單", haystack, re.I):
+    if has_visual_att and re.search(r"#\d{4,6}\b|order\s*#?\d{4,6}|訂單|receipt|收據|入數|付款", haystack, re.I):
         return True
     return False
 
@@ -541,3 +597,130 @@ def update_thread_meta(
     d = dict(row)
     d["is_payment_proof"] = bool(d["is_payment_proof"])
     return d
+
+
+def list_blocked_senders() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM inbox_blocked_senders ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def load_blocked_sender_patterns() -> set[str]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT pattern FROM inbox_blocked_senders").fetchall()
+    return {str(r["pattern"]).strip().lower() for r in rows if r["pattern"]}
+
+
+def unblock_sender(block_id: int) -> None:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM inbox_blocked_senders WHERE id = ?", (block_id,))
+        if cur.rowcount == 0:
+            raise KeyError("找不到此封鎖規則")
+
+
+def dismiss_or_block_thread(
+    *,
+    thread_id: int,
+    block_scope: str = "dismiss_only",
+    actor_email: str = "",
+) -> dict[str, Any]:
+    """Dismiss a non-customer thread (and optionally block the sender email or vendor domain
+    so future Gmail syncs automatically skip them, plus clean up other unreplied threads from them).
+    """
+    scope = (block_scope or "dismiss_only").strip().lower()
+    if scope not in {"dismiss_only", "email", "domain"}:
+        raise ValueError("block_scope 必須為 dismiss_only / email / domain")
+
+    now = utc_now_iso()
+    blocked_pattern = ""
+    blocked_type = ""
+    removed_threads = 0
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM inbox_threads WHERE id = ?", (thread_id,)).fetchone()
+        if not row:
+            raise KeyError("找不到此對話")
+
+        sender_email = str(row["customer_email"] or "").strip().lower()
+        if not sender_email:
+            m = conn.execute(
+                "SELECT sender_address FROM inbox_messages WHERE thread_id = ? AND direction = 'in' ORDER BY id ASC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+            if m and "@" in str(m["sender_address"] or ""):
+                sender_email = str(m["sender_address"]).strip().lower()
+
+        if scope in {"email", "domain"} and "@" in sender_email:
+            domain = sender_email.split("@", 1)[1].strip().lower()
+            # Protect consumer webmail domains from accidental whole-domain blocks
+            if scope == "domain" and domain and domain not in CONSUMER_EMAIL_DOMAINS:
+                blocked_pattern = f"@{domain}"
+                blocked_type = "domain"
+            else:
+                blocked_pattern = sender_email
+                blocked_type = "email"
+
+            conn.execute(
+                """
+                INSERT INTO inbox_blocked_senders (pattern, pattern_type, reason, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(pattern) DO NOTHING
+                """,
+                (blocked_pattern, blocked_type, "Marked non-customer by CS", actor_email, now),
+            )
+
+        # Delete the target thread
+        conn.execute("DELETE FROM inbox_threads WHERE id = ?", (thread_id,))
+        removed_threads = 1
+
+        # If a sender/domain was blocked, also purge other unreplied Gmail threads from that sender/domain
+        if blocked_pattern:
+            if blocked_type == "domain":
+                like_pat = f"%{blocked_pattern}"
+                extra = conn.execute(
+                    """
+                    DELETE FROM inbox_threads
+                    WHERE channel = 'gmail'
+                      AND LOWER(customer_email) LIKE ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM inbox_messages m
+                          WHERE m.thread_id = inbox_threads.id AND m.direction = 'out'
+                      )
+                    """,
+                    (like_pat,),
+                )
+            else:
+                extra = conn.execute(
+                    """
+                    DELETE FROM inbox_threads
+                    WHERE channel = 'gmail'
+                      AND LOWER(customer_email) = ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM inbox_messages m
+                          WHERE m.thread_id = inbox_threads.id AND m.direction = 'out'
+                      )
+                    """,
+                    (blocked_pattern,),
+                )
+            removed_threads += int(extra.rowcount or 0)
+
+        log_audit(
+            conn,
+            actor_email=actor_email,
+            action="inbox_sender_blocked" if blocked_pattern else "inbox_thread_dismissed",
+            target_type="inbox_thread",
+            target_id=str(thread_id),
+            after={
+                "blocked_pattern": blocked_pattern,
+                "blocked_type": blocked_type,
+                "removed_threads": removed_threads,
+            },
+        )
+
+    return {
+        "removed_threads": removed_threads,
+        "blocked_pattern": blocked_pattern,
+        "blocked_type": blocked_type,
+    }

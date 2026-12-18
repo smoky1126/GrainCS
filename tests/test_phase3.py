@@ -21,7 +21,11 @@ from fastapi.testclient import TestClient
 from backend.config import clear_settings_cache, get_settings
 from backend.db import get_conn, init_db, upsert_order
 from backend.main import app
-from backend.services.gmail_service import is_likely_junk_or_automated, match_allowed_cs_mailbox
+from backend.services.gmail_service import (
+    is_likely_junk_or_automated,
+    match_allowed_cs_mailbox,
+    purge_non_customer_gmail_threads,
+)
 from backend.services.inbox_service import (
     detect_payment_proof,
     parse_shopify_contact_form,
@@ -271,6 +275,175 @@ def test_gmail_junk_and_marketing_filter(isolated_db):
         cs_mailboxes=("cs@bakery.example.com", "hello@bakery.example.com"),
     )
     assert junk4 is False
+
+    # 5. Vendor / system receipts routed through Google Group MUST BE FILTERED (even when saying "receipt" / "收據")!
+    group_headers = {
+        "list-id": "<hello.bakery.example.com>",
+        "list-unsubscribe": "<mailto:hello+unsubscribe@bakery.example.com>",
+        "precedence": "list",
+    }
+    # 5a. Apple / iCloud receipt
+    j_apple, r_apple = is_likely_junk_or_automated(
+        group_headers,
+        "no_reply@email.apple.com",
+        "Your receipt from Apple",
+        "iCloud+ 200GB 收據 Receipt #991234",
+        attachments=[{"filename": "receipt.pdf", "mime_type": "application/pdf"}],
+        cs_mailboxes=("hello@bakery.example.com",),
+    )
+    assert j_apple is True and r_apple.startswith("vendor-domain:apple.com")
+
+    # 5b. iCloud system subdomain notification
+    j_icloud_sys, _ = is_likely_junk_or_automated(
+        group_headers,
+        "icloud@insideicloud.icloud.com",
+        "Your iCloud storage is almost full",
+        "Upgrade your iCloud+ plan",
+        cs_mailboxes=("hello@bakery.example.com",),
+    )
+    assert j_icloud_sys is True
+
+    # 5c. Real customer emailing from personal @icloud.com MUST BE KEPT!
+    j_icloud_cust, _ = is_likely_junk_or_automated(
+        group_headers,
+        "jane.wong@icloud.com",
+        "想訂生日蛋糕",
+        "你好，請問星期五仲訂唔訂到士多啤梨蛋糕？",
+        cs_mailboxes=("hello@bakery.example.com",),
+    )
+    assert j_icloud_cust is False
+
+    # 5d. Lalamove delivery receipt / notification (even from info@lalamove.com with "收據"!) -> FILTERED
+    j_lala, r_lala = is_likely_junk_or_automated(
+        group_headers,
+        "info@lalamove.com",
+        "Lalamove 訂單收據 #44123",
+        "您的送貨行程已完成，附上收據。",
+        cs_mailboxes=("hello@bakery.example.com",),
+    )
+    assert j_lala is True and r_lala.startswith("vendor-domain:lalamove.com")
+
+    # 5e. Routine Shopify billing/order/payout email (NOT a contact form!) -> FILTERED
+    j_shop_sys, r_shop_sys = is_likely_junk_or_automated(
+        group_headers,
+        "mailer@shopify.com",
+        "Order #16002 placed by Amy",
+        "You received a new order #16002. View order in Shopify admin.",
+        cs_mailboxes=("hello@bakery.example.com",),
+    )
+    assert j_shop_sys is True and r_shop_sys.startswith("vendor-domain:shopify.com")
+
+    # 5f. Automated ESP header (Feedback-ID / SendGrid) inside Google Group from unknown vendor -> FILTERED
+    j_esp, r_esp = is_likely_junk_or_automated(
+        {**group_headers, "feedback-id": "12345:campaign:esp"},
+        "hello@randomvendor.io",
+        "Monthly partner update",
+        "Hello partner, check out our new features.",
+        cs_mailboxes=("hello@bakery.example.com",),
+    )
+    assert j_esp is True and r_esp.startswith("esp-header:")
+
+
+def test_gmail_purge_and_dismiss_block_sender(isolated_db):
+    client = TestClient(app)
+
+    # Seed 1 real customer thread, 2 vendor threads (Apple + Lalamove), and 1 custom vendor thread
+    t_real = upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_real_1",
+        external_message_id="gm_real_m1",
+        sender_name="Jane Wong",
+        sender_address="jane.wong@icloud.com",
+        subject="查詢訂購蛋糕",
+        body_text="你好，請問星期日可唔可以訂蛋糕？",
+    )
+    upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_lala_1",
+        external_message_id="gm_lala_m1",
+        sender_name="Lalamove",
+        sender_address="info@lalamove.com",
+        subject="Lalamove 訂單收據",
+        body_text="您的送貨行程已完成。",
+    )
+    upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_apple_1",
+        external_message_id="gm_apple_m1",
+        sender_name="Apple",
+        sender_address="no_reply@email.apple.com",
+        subject="Your receipt from Apple",
+        body_text="iCloud+ 200GB Receipt",
+    )
+    t_custom1 = upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_vendor_1",
+        external_message_id="gm_vendor_m1",
+        sender_name="Promo Vendor",
+        sender_address="sales@noisyvendor.io",
+        subject="Packaging supply quote",
+        body_text="Hi, we sell boxes.",
+    )
+    upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_vendor_2",
+        external_message_id="gm_vendor_m2",
+        sender_name="Promo Vendor",
+        sender_address="team@noisyvendor.io",
+        subject="Follow up on boxes",
+        body_text="Just checking in.",
+    )
+
+    # 1. Purge cleans Apple + Lalamove automatically while preserving real customer & unknown sender
+    r_clean = client.post("/api/inbox/gmail/cleanup")
+    assert r_clean.status_code == 200
+    assert r_clean.json()["purged"] == 2
+
+    remaining_ids = {t["id"] for t in client.get("/api/inbox/threads").json()["threads"]}
+    assert t_real["thread_id"] in remaining_ids
+    assert t_custom1["thread_id"] in remaining_ids
+    assert len(remaining_ids) == 3
+
+    # 2. CS clicks "非客人 -> 移除並封鎖" on sales@noisyvendor.io -> blocks @noisyvendor.io and removes BOTH threads
+    r_dis = client.post(
+        f"/api/inbox/threads/{t_custom1['thread_id']}/dismiss",
+        json={"block_scope": "domain"},
+    )
+    assert r_dis.status_code == 200
+    assert r_dis.json()["blocked_pattern"] == "@noisyvendor.io"
+    assert r_dis.json()["removed_threads"] == 2
+
+    # Future email from noisyvendor.io is automatically filtered out
+    j_blocked, r_blocked = is_likely_junk_or_automated(
+        {},
+        "another@noisyvendor.io",
+        "New catalog",
+        "Please see our catalog.",
+    )
+    assert j_blocked is True and r_blocked == "blocked-sender:@noisyvendor.io"
+
+    # 3. Attempting domain-block on a consumer Gmail/iCloud sender safely falls back to exact email only!
+    t_spam_gmail = upsert_inbound_message(
+        channel="gmail",
+        external_thread_id="gm_spam_1",
+        external_message_id="gm_spam_m1",
+        sender_name="Cold SEO",
+        sender_address="coldseo123@gmail.com",
+        subject="Hello",
+        body_text="Need website help?",
+    )
+    r_dis_gmail = client.post(
+        f"/api/inbox/threads/{t_spam_gmail['thread_id']}/dismiss",
+        json={"block_scope": "domain"},
+    )
+    assert r_dis_gmail.status_code == 200
+    assert r_dis_gmail.json()["blocked_pattern"] == "coldseo123@gmail.com"
+    assert r_dis_gmail.json()["blocked_type"] == "email"
+
+    # Only the real customer thread remains
+    final_threads = client.get("/api/inbox/threads").json()["threads"]
+    assert len(final_threads) == 1
+    assert final_threads[0]["id"] == t_real["thread_id"]
 
 
 def test_google_groups_mbox_baseline_importer(isolated_db):

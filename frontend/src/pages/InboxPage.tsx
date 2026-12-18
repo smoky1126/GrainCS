@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BookOpen,
@@ -58,7 +58,17 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
   const [kbOpen, setKbOpen] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
   const [disconnectOpen, setDisconnectOpen] = useState(false)
+  const [dismissOpen, setDismissOpen] = useState(false)
   const [zoomImgUrl, setZoomImgUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!dismissOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDismissOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [dismissOpen])
 
   const { data: meta } = useQuery({
     queryKey: ['inbox-meta'],
@@ -102,14 +112,38 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
       qc.invalidateQueries({ queryKey: ['inbox-threads'] })
       qc.invalidateQueries({ queryKey: ['inbox-meta'] })
       if (res.status === 'ok') {
+        const purgedPart =
+          res.purged_existing && res.purged_existing > 0
+            ? `，並自動清理 ${res.purged_existing} 封舊系統/供應商郵件`
+            : ''
         toast.success(
-          `Gmail 同步完成：新增 ${res.synced} 封查詢（已過濾 ${res.skipped_junk ?? 0} 封廣告或系統郵件）`,
+          `Gmail 同步完成：新增 ${res.synced} 封客人查詢（略過 ${res.skipped_junk ?? 0} 封非客人郵件${purgedPart}）`,
         )
       } else {
         toast.info(res.detail || '尚未連線 Gmail 帳號')
       }
     },
     onError: (err) => toast.error(`同步郵件失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
+  const dismissThreadMut = useMutation({
+    mutationFn: (blockScope: 'dismiss_only' | 'email' | 'domain') =>
+      api.dismissInboxThread(activeThreadId!, blockScope),
+    onSuccess: (res) => {
+      setDismissOpen(false)
+      setSelectedId(null)
+      setMobilePane('list')
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      if (res.blocked_pattern) {
+        toast.success(
+          `已移除 ${res.removed_threads} 封非客人郵件，並永久封鎖 ${res.blocked_pattern}`,
+        )
+      } else {
+        toast.info('已從收件箱移除此對話')
+      }
+    },
+    onError: (err) => toast.error(`移除失敗：${err instanceof Error ? err.message : String(err)}`),
   })
 
   const disconnectGmailMut = useMutation({
@@ -415,6 +449,7 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
             onSendReply={() => replyMut.mutate()}
             onCopyReply={handleCopyReply}
             onPatchThread={(payload) => patchThreadMut.mutate(payload)}
+            onRequestDismissThread={() => setDismissOpen(true)}
             onAnalyzeAttachment={handleAnalyzeAttachment}
             onDismissProofAnalysis={() => setProofAnalysis(null)}
             onZoomImage={setZoomImgUrl}
@@ -457,6 +492,57 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
         onConfirm={() => disconnectGmailMut.mutate()}
         onCancel={() => setDisconnectOpen(false)}
       />
+
+      {dismissOpen && activeThread && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/45 backdrop-blur-[2px] p-4"
+          onClick={() => !dismissThreadMut.isPending && setDismissOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md rounded-2xl border border-[#E7E1D8] bg-white p-5 shadow-2xl space-y-4 animate-[fadeIn_140ms_ease-out]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-bold text-stone-900">標記為非客人郵件？</h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                寄件人：
+                <span className="font-semibold text-stone-800">
+                  {activeThread.customer_email || activeThread.customer_name}
+                </span>
+                。選擇「永久封鎖」後，系統會一併清理此寄件人／網域的未回覆系統郵件，日後同步也會自動略過。
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row sm:justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={dismissThreadMut.isPending}
+                onClick={() => setDismissOpen(false)}
+                className="rounded-xl border border-[#E7E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-stone-600 hover:bg-[#FAF8F5] disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={dismissThreadMut.isPending}
+                onClick={() => dismissThreadMut.mutate('dismiss_only')}
+                className="rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3.5 py-2 text-xs font-semibold text-stone-800 hover:bg-[#F2EADF] disabled:opacity-50"
+              >
+                僅移除此封
+              </button>
+              <button
+                type="button"
+                disabled={dismissThreadMut.isPending}
+                onClick={() => dismissThreadMut.mutate('domain')}
+                className="rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {dismissThreadMut.isPending ? '處理中…' : '移除並永久封鎖寄件人'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

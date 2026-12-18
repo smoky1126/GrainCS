@@ -14,6 +14,7 @@ import html
 import json
 import re
 import time
+from datetime import datetime, timezone
 from email.header import Header
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -25,32 +26,159 @@ import httpx
 from backend.config import ROOT, AppSettings
 from backend.db import get_conn, log_sync
 from backend.services.inbox_service import (
+    CONSUMER_EMAIL_DOMAINS,
     detect_payment_proof,
     find_matching_orders,
+    load_blocked_sender_patterns,
     parse_shopify_contact_form,
     upsert_inbound_message,
 )
 from backend.services.kb_service import add_style_sample
 
-NOISE_SENDER_PREFIXES = (
-    "noreply@",
-    "no-reply@",
-    "no_reply@",
-    "donotreply@",
-    "do-not-reply@",
-    "newsletter@",
-    "news@",
-    "marketing@",
-    "promo@",
-    "promotions@",
-    "notifications@",
-    "notification@",
-    "mailer-daemon@",
-    "postmaster@",
-    "bounce@",
-    "updates@",
-    "digest@",
-    "automated@",
+# Known automated / platform / logistics / SaaS / bank / tech vendor domains.
+# Real bakery customers do NOT email from these (Shopify Contact Us forms are
+# whitelisted BEFORE this check; consumer webmail like gmail.com & root icloud.com
+# are NEVER in this list).
+NON_CUSTOMER_DOMAINS = frozenset(
+    {
+        # E-commerce & store ops platforms
+        "shopify.com",
+        "shopifyemail.com",
+        "zapiet.com",
+        "zapier.com",
+        "klaviyo.com",
+        "mailchimp.com",
+        "mandrillapp.com",
+        "judge.me",
+        "yotpo.com",
+        "omnisend.com",
+        "shoplineapp.com",
+        "boutir.com",
+        # Delivery & logistics platforms
+        "lalamove.com",
+        "gogox.com",
+        "gogovan.com.hk",
+        "zeek.one",
+        "sf-express.com",
+        "dhl.com",
+        "fedex.com",
+        "ups.com",
+        "foodpanda.hk",
+        "foodpanda.com",
+        "deliveroo.hk",
+        "deliveroo.com",
+        "keeta.com",
+        "openrice.com",
+        "uber.com",
+        "grab.com",
+        # Apple / Google / Tech / Cloud / Dev / Productivity SaaS
+        "apple.com",
+        "itunes.com",
+        "google.com",
+        "youtube.com",
+        "cloudflare.com",
+        "github.com",
+        "vercel.com",
+        "microsoft.com",
+        "office.com",
+        "adobe.com",
+        "canva.com",
+        "figma.com",
+        "notion.so",
+        "slack.com",
+        "zoom.us",
+        "dropbox.com",
+        "docusign.com",
+        "docusign.net",
+        "atlassian.com",
+        "linear.app",
+        "openai.com",
+        "anthropic.com",
+        "namecheap.com",
+        "godaddy.com",
+        "wix.com",
+        "squarespace.com",
+        "wordpress.com",
+        "hubspot.com",
+        "zendesk.com",
+        "intercom.io",
+        "intercom-mail.com",
+        "freshdesk.com",
+        "typeform.com",
+        "calendly.com",
+        "trello.com",
+        "asana.com",
+        "airtable.com",
+        "monday.com",
+        "amazon.com",
+        "amazonses.com",
+        "sendgrid.net",
+        "twilio.com",
+        "ycloud.com",
+        # Social / Ad networks
+        "meta.com",
+        "facebookmail.com",
+        "facebook.com",
+        "instagram.com",
+        "linkedin.com",
+        "tiktok.com",
+        "pinterest.com",
+        "twitter.com",
+        "x.com",
+        # Payments / Accounting / Banks (automated statements & receipts)
+        "stripe.com",
+        "paypal.com",
+        "xero.com",
+        "intuit.com",
+        "quickbooks.com",
+        "airwallex.com",
+        "wise.com",
+        "payoneer.com",
+        "hsbc.com.hk",
+        "hangseng.com",
+        "bochk.com",
+        "dbs.com",
+        "sc.com",
+        "citibank.com.hk",
+        "za.group",
+        "mox.com",
+        "octopus.com.hk",
+    }
+)
+
+# Subdomains of consumer providers that are strictly system-generated (e.g. insideicloud.icloud.com),
+# while root @icloud.com remains allowed for real human customers.
+NON_CUSTOMER_SUBDOMAIN_SUFFIXES = (
+    ".icloud.com",
+)
+
+NOISE_LOCAL_PART_RE = re.compile(
+    r"^(?:"
+    r"no[-_.]?reply|donotreply|do[-_.]?not[-_.]?reply|.+[-_.]no[-_.]?reply"
+    r"|mailer[-_.]?daemon|postmaster|bounce[s]?|bounces\+.*"
+    r"|notification[s]?|notify|.+[-_.]notification[s]?"
+    r"|newsletter[s]?|news|marketing|promo|promotions|updates|digest"
+    r"|automated|auto[-_.]?reply|autoresponder"
+    r"|billing|invoice[s]?|receipt[s]?|payout[s]?|payment[s]?|statements?"
+    r"|alert[s]?|security|mailer|daemon|system|robot|bot"
+    r"|appleid|icloud|insideapple|workspace[-_.]?noreply|cloudplatform[-_.]?noreply"
+    r")(?:[-_.+].*)?$",
+    re.I,
+)
+
+# Bulk/ESP headers that normal human senders never attach, even when routed through Google Groups
+BULK_ESP_HEADERS = (
+    "feedback-id",
+    "x-sg-eid",
+    "x-mailgun-sid",
+    "x-ses-outgoing",
+    "x-mc-user",
+    "x-klaviyo-message-id",
+    "x-campaign-id",
+    "x-campaignid",
+    "list-unsubscribe-post",
+    "x-marketo-id",
+    "x-hubspot-mid",
 )
 
 JUNK_SUBJECT_KEYWORDS = (
@@ -72,13 +200,92 @@ JUNK_SUBJECT_KEYWORDS = (
     "one-time password",
     "otp code",
     "subscription renewed",
+    "two-factor",
+    "2-step verification",
+    "password reset",
+    "suspicious login",
+    "login alert",
+    "storage is almost full",
+    "icloud storage",
+    "icloud+",
+    "your apple",
+    "apple id",
+    "your receipt from",
+    "payment receipt from",
+    "lalamove",
+    "trip summary",
+    "your invoice",
+    "tax invoice",
+    "billing statement",
+    "monthly statement",
+    "weekly summary",
+    "daily digest",
+    "payout sent",
+    "automatic reply",
+    "out of office",
     "退訂",
     "電子報",
     "廣告合作",
     "推廣優惠",
     "安全快訊",
     "驗證碼",
+    "儲存空間即將已滿",
+    "登入通知",
+    "密碼重設",
+    "系統通知",
+    "自動回覆",
+    "月結單",
+    "電子帳單",
+    "付款收據",
 )
+
+# Gmail search query exclusions for high-volume non-customer senders so maxResults
+# pulls real customer inquiries instead of filling up with Apple/Lalamove receipts.
+GMAIL_QUERY_EXCLUDES = (
+    "-from:lalamove.com",
+    "-from:apple.com",
+    "-from:insideicloud.icloud.com",
+    "-from:itunes.com",
+    "-from:mailer-daemon",
+    "-from:google.com",
+    "-from:facebookmail.com",
+    "-from:linkedin.com",
+)
+
+
+def _match_non_customer_domain(sender_addr: str) -> str:
+    """Return matched vendor domain if sender belongs to a known non-customer platform/vendor."""
+    addr = (sender_addr or "").strip().lower()
+    if "@" not in addr:
+        return ""
+    domain = addr.split("@", 1)[1].strip().rstrip(".")
+    if not domain or domain in CONSUMER_EMAIL_DOMAINS:
+        return ""
+    for sub_suffix in NON_CUSTOMER_SUBDOMAIN_SUFFIXES:
+        if domain.endswith(sub_suffix):
+            return domain
+    if domain in NON_CUSTOMER_DOMAINS:
+        return domain
+    for vendor in NON_CUSTOMER_DOMAINS:
+        if domain.endswith(f".{vendor}"):
+            return vendor
+    return ""
+
+
+def _match_blocked_pattern(sender_addr: str, blocked_patterns: set[str]) -> str:
+    addr = (sender_addr or "").strip().lower()
+    if not addr or not blocked_patterns:
+        return ""
+    if addr in blocked_patterns:
+        return addr
+    if "@" in addr:
+        domain = addr.split("@", 1)[1].strip().lower()
+        if f"@{domain}" in blocked_patterns:
+            return f"@{domain}"
+        for pat in blocked_patterns:
+            if pat.startswith("@") and domain.endswith(f".{pat[1:]}"):
+                return pat
+    return ""
 
 
 def match_allowed_cs_mailbox(headers_map: dict[str, str], cs_mailboxes: tuple[str, ...]) -> str:
@@ -114,27 +321,62 @@ def is_likely_junk_or_automated(
     body_text: str,
     attachments: list[dict[str, Any]] | None = None,
     cs_mailboxes: tuple[str, ...] = (),
+    blocked_patterns: set[str] | None = None,
 ) -> tuple[bool, str]:
-    """Filter out marketing blasts, newsletters, cold spam, and automated system alerts,
-    while NEVER dropping Shopify contact forms, payment proofs, known Shopify customers,
-    or legitimate emails routed through Google Workspace Groups (which add own List-ID / Precedence: list).
+    """Filter out automated vendor notifications (Apple, iCloud, Lalamove, Shopify system alerts,
+    SaaS billing/receipts), newsletters, and cold spam — while NEVER dropping real Shopify Contact Us
+    forms, real customer payment proofs, known Shopify customers, or human emails routed through
+    our own Google Workspace Groups.
     """
     addr_low = (sender_addr or "").strip().lower()
     subj_low = (subject or "").strip().lower()
+    local_part = addr_low.split("@", 1)[0] if "@" in addr_low else addr_low
 
-    # Whitelist 1: Shopify store contact form emails to hello@
+    # Step 1 — Whitelist true Shopify Store Contact Us forms FIRST
+    # (Shopify sends contact forms from mailer@shopify.com with Precedence: bulk).
     form = parse_shopify_contact_form(subject, body_text, addr_low)
     if form["is_contact_form"]:
         return False, ""
 
-    # Whitelist 2: Payment proof emails (FPS / PayMe / bank transfer)
-    if detect_payment_proof(subject, body_text, attachments):
-        return False, ""
+    # Step 2 — Hard Block: CS-blocked custom senders/domains
+    if blocked_patterns is None:
+        try:
+            blocked_patterns = load_blocked_sender_patterns()
+        except Exception:
+            blocked_patterns = set()
+    blocked_hit = _match_blocked_pattern(addr_low, blocked_patterns)
+    if blocked_hit:
+        return True, f"blocked-sender:{blocked_hit}"
 
-    # Whitelist 3: Sender matches a real customer in local Shopify orders DB
+    # Step 3 — Hard Block: Known non-customer vendor/platform/logistics/tech domains
+    # (Runs BEFORE payment-proof detection so Apple/iCloud/Lalamove/Shopify receipts are NEVER whitelisted!)
+    vendor_hit = _match_non_customer_domain(addr_low)
+    if vendor_hit:
+        return True, f"vendor-domain:{vendor_hit}"
+
+    # Step 4 — Hard Block: Automated / system / billing / noreply sender local-parts
+    if local_part and NOISE_LOCAL_PART_RE.match(local_part):
+        return True, "noise-sender"
+
+    # Step 5 — Hard Block: Explicit auto-submitted / auto-reply / bulk precedence headers
+    auto_sub = headers_map.get("auto-submitted", "").lower()
+    if auto_sub and auto_sub != "no":
+        return True, f"auto-submitted:{auto_sub}"
+    if headers_map.get("x-autoreply") or headers_map.get("x-autorespond"):
+        return True, "auto-reply"
+    prec = headers_map.get("precedence", "").lower()
+    if any(p in prec for p in ("bulk", "junk", "auto_reply")):
+        return True, f"precedence:{prec}"
+
+    # Step 6 — Whitelist: Sender matches a real customer in local Shopify orders DB
     if addr_low and find_matching_orders(customer_email=addr_low, limit=1):
         return False, ""
 
+    # Step 7 — Whitelist: Customer payment proof (FPS / PayMe / bank slip) from a human sender
+    if detect_payment_proof(subject, body_text, attachments):
+        return False, ""
+
+    # Step 8 — Filter external mailing lists & automated bulk ESP headers
     # Detect whether List-ID / List-Unsubscribe came from our OWN Google Workspace Group (e.g. cs.domain.com)
     own_group_tokens: set[str] = set()
     for mb in cs_mailboxes:
@@ -143,7 +385,6 @@ def is_likely_junk_or_automated(
             local, dom = clean_mb.split("@", 1)
             own_group_tokens.add(f"{local}.{dom}")
             own_group_tokens.add(f"{local}+unsubscribe@{dom}")
-            own_group_tokens.add(dom)
 
     list_id = headers_map.get("list-id", "").lower()
     list_unsub = headers_map.get("list-unsubscribe", "").lower()
@@ -155,29 +396,20 @@ def is_likely_junk_or_automated(
         )
     )
 
-    # Filter 1: External bulk / mailing-list / automated headers (never reject our own Google Group headers!)
     if not is_own_google_group:
         if list_unsub or list_id:
             return True, "list-unsubscribe"
-        prec = headers_map.get("precedence", "").lower()
-        if any(p in prec for p in ("bulk", "list", "junk")):
-            return True, f"precedence:{prec}"
-    else:
-        # Even inside a Google Group, reject explicit bulk marketing precedence if present
-        prec = headers_map.get("precedence", "").lower()
-        if "bulk" in prec or "junk" in prec:
+        if "list" in prec:
             return True, f"precedence:{prec}"
 
-    auto_sub = headers_map.get("auto-submitted", "").lower()
-    if auto_sub and auto_sub != "no":
-        return True, f"auto-submitted:{auto_sub}"
+    for esp_hdr in BULK_ESP_HEADERS:
+        if headers_map.get(esp_hdr):
+            return True, f"esp-header:{esp_hdr}"
 
-    # Filter 2: Automated / marketing sender prefixes
-    if any(addr_low.startswith(pref) for pref in NOISE_SENDER_PREFIXES):
-        return True, "noise-sender"
-
-    # Filter 3: Obvious marketing / spam / system alert subjects
-    if any(kw in subj_low for kw in JUNK_SUBJECT_KEYWORDS):
+    # Step 9 — Filter obvious marketing / spam / automated receipt / system alert subjects
+    # Skip if subject looks like a human reply or forward (Re: / Fwd: / 回覆: / 轉寄:)
+    is_human_reply_or_fwd = bool(re.match(r"^(?:re|fwd|fw|回覆|轉寄)\s*[:：]", subj_low, re.I))
+    if not is_human_reply_or_fwd and any(kw in subj_low for kw in JUNK_SUBJECT_KEYWORDS):
         return True, "junk-subject"
 
     return False, ""
@@ -373,8 +605,80 @@ def disconnect_gmail(settings: AppSettings, clear_threads: bool = False) -> dict
     return {"disconnected": True, "cleared_threads": cleared}
 
 
-async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict[str, Any]:
-    """Pull recent CS emails delivered to configured group mailboxes (e.g. cs@ / hello@) into SQLite."""
+def purge_non_customer_gmail_threads(settings: AppSettings) -> dict[str, Any]:
+    """Re-evaluate existing unreplied Gmail threads in SQLite against the current customer filter
+    and remove automated/vendor notifications (Lalamove, Apple, iCloud, Shopify system alerts, etc.).
+    Never deletes any thread that CS has already replied to.
+    """
+    blocked = load_blocked_sender_patterns()
+    purged_ids: list[int] = []
+    reasons_count: dict[str, int] = {}
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT t.id, t.subject, t.customer_email,
+                   m.sender_address, m.body_text, m.attachments_json
+            FROM inbox_threads t
+            LEFT JOIN inbox_messages m ON m.id = (
+                SELECT id FROM inbox_messages
+                WHERE thread_id = t.id AND direction = 'in'
+                ORDER BY id ASC LIMIT 1
+            )
+            WHERE t.channel = 'gmail'
+              AND NOT EXISTS (
+                  SELECT 1 FROM inbox_messages out_m
+                  WHERE out_m.thread_id = t.id AND out_m.direction = 'out'
+              )
+            """
+        ).fetchall()
+
+        for r in rows:
+            sender_addr = str(r["sender_address"] or r["customer_email"] or "").strip()
+            subject = str(r["subject"] or "")
+            body_text = str(r["body_text"] or "")
+            try:
+                atts = json.loads(r["attachments_json"] or "[]")
+            except Exception:
+                atts = []
+
+            is_junk, reason = is_likely_junk_or_automated(
+                {},
+                sender_addr,
+                subject,
+                body_text,
+                atts,
+                cs_mailboxes=settings.gmail_cs_mailboxes,
+                blocked_patterns=blocked,
+            )
+            if is_junk:
+                purged_ids.append(int(r["id"]))
+                key = reason.split(":", 1)[0] or "filtered"
+                reasons_count[key] = reasons_count.get(key, 0) + 1
+
+        if purged_ids:
+            placeholders = ",".join("?" for _ in purged_ids)
+            conn.execute(f"DELETE FROM inbox_threads WHERE id IN ({placeholders})", purged_ids)
+
+    return {
+        "purged": len(purged_ids),
+        "checked": len(rows),
+        "reasons": reasons_count,
+    }
+
+
+def _gmail_internal_date_iso(raw_ms: Any) -> str | None:
+    try:
+        ms = int(raw_ms)
+        if ms <= 0:
+            return None
+        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat(timespec="seconds")
+    except Exception:
+        return None
+
+
+async def sync_gmail_inbox(settings: AppSettings, max_results: int = 100) -> dict[str, Any]:
+    """Pull recent customer emails delivered to configured group mailboxes (e.g. cs@ / hello@) into SQLite."""
     if not gmail_connected(settings):
         return {"synced": 0, "status": "not_connected", "detail": "尚未連線 Gmail"}
     if not settings.gmail_cs_mailboxes:
@@ -382,6 +686,18 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict
             "synced": 0,
             "status": "missing_mailbox_config",
             "detail": "尚未在 company.toml [inbox] 設定 gmail_cs_mailboxes（已暫停同步，以免匯入個人信箱）",
+        }
+
+    # First clean up any previously ingested automated/vendor threads (Lalamove, Apple, iCloud, Shopify system)
+    purge_res = purge_non_customer_gmail_threads(settings)
+    blocked_patterns = load_blocked_sender_patterns()
+
+    with get_conn() as conn:
+        known_msg_ids = {
+            str(r["external_message_id"])
+            for r in conn.execute(
+                "SELECT external_message_id FROM inbox_messages WHERE external_message_id != ''"
+            ).fetchall()
         }
 
     token = await _get_gmail_access_token(settings)
@@ -395,10 +711,12 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict
             local, dom = addr.split("@", 1)
             clauses.append(f"list:{local}.{dom}")
     or_q = " OR ".join(clauses)
-    query = f"({or_q}) -category:promotions -category:social -category:forums -in:spam -in:trash"
+    excludes = " ".join(GMAIL_QUERY_EXCLUDES)
+    query = f"({or_q}) -category:promotions -category:social -category:forums -in:spam -in:trash {excludes}"
 
     ingested = 0
     skipped_junk = 0
+    skipped_existing = 0
     async with httpx.AsyncClient(timeout=30.0) as client:
         r = await client.get(
             "https://gmail.googleapis.com/gmail/v1/users/me/messages",
@@ -410,6 +728,9 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict
 
         for ref in msg_refs:
             mid = ref["id"]
+            if mid in known_msg_ids:
+                skipped_existing += 1
+                continue
             mr = await client.get(
                 f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}",
                 headers=headers,
@@ -448,6 +769,7 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict
                 body_text,
                 attachments,
                 cs_mailboxes=settings.gmail_cs_mailboxes,
+                blocked_patterns=blocked_patterns,
             )
             if is_junk:
                 skipped_junk += 1
@@ -464,20 +786,29 @@ async def sync_gmail_inbox(settings: AppSettings, max_results: int = 60) -> dict
                 mailbox_tag=mailbox_tag,
                 customer_email=sender_addr,
                 attachments=attachments,
+                created_at=_gmail_internal_date_iso(msg.get("internalDate")),
             )
             if not res.get("duplicate"):
                 ingested += 1
 
+    purged_existing = int(purge_res.get("purged") or 0)
     with get_conn() as conn:
         log_sync(
             conn,
             "gmail_inbox_sync",
             "ok",
             ingested,
-            f"Ingested {ingested} customer emails (filtered {skipped_junk} junk/marketing)",
+            f"Ingested {ingested} customer emails (filtered {skipped_junk} vendor/system, purged {purged_existing} old non-customer)",
         )
 
-    return {"synced": ingested, "skipped_junk": skipped_junk, "checked": len(msg_refs), "status": "ok"}
+    return {
+        "synced": ingested,
+        "skipped_junk": skipped_junk,
+        "skipped_existing": skipped_existing,
+        "purged_existing": purged_existing,
+        "checked": len(msg_refs),
+        "status": "ok",
+    }
 
 
 async def fetch_gmail_attachment_bytes(

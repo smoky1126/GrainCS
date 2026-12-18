@@ -21,15 +21,19 @@ from backend.services.gmail_service import (
     gmail_connected,
     gmail_oauth_client_ready,
     learn_style_from_sent_gmail,
+    purge_non_customer_gmail_threads,
     send_gmail_reply,
     sync_gmail_inbox,
 )
 from backend.services.google_sync import upsert_order_to_appsheet_google_sheet
 from backend.services.inbox_service import (
+    dismiss_or_block_thread,
     find_matching_orders,
     get_thread_detail,
+    list_blocked_senders,
     list_threads,
     record_outbound_message,
+    unblock_sender,
     update_thread_meta,
     upsert_inbound_message,
 )
@@ -139,6 +143,48 @@ def patch_thread_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"thread": updated}
+
+
+class ThreadDismissPayload(BaseModel):
+    block_scope: str = "dismiss_only"  # dismiss_only | email | domain
+
+
+@router.post("/threads/{thread_id}/dismiss")
+def dismiss_thread_endpoint(
+    thread_id: int,
+    body: ThreadDismissPayload,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Dismiss a non-customer/system thread and optionally block its sender or vendor domain."""
+    try:
+        return dismiss_or_block_thread(
+            thread_id=thread_id,
+            block_scope=body.block_scope,
+            actor_email=user.email,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/blocked-senders")
+def get_blocked_senders_endpoint(
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    return {"blocked_senders": list_blocked_senders()}
+
+
+@router.delete("/blocked-senders/{block_id}")
+def delete_blocked_sender_endpoint(
+    block_id: int,
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    try:
+        unblock_sender(block_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"deleted": block_id}
 
 
 class ReplyPayload(BaseModel):
@@ -424,10 +470,18 @@ async def gmail_oauth_callback(
 
 @router.post("/gmail/sync")
 async def trigger_gmail_sync(
-    max_results: int = Query(default=60, ge=5, le=150),
+    max_results: int = Query(default=100, ge=5, le=150),
     _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
 ) -> dict[str, Any]:
     return await sync_gmail_inbox(get_settings(), max_results=max_results)
+
+
+@router.post("/gmail/cleanup")
+def trigger_gmail_cleanup(
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Re-filter already-synced unreplied Gmail threads and remove automated/vendor notifications."""
+    return purge_non_customer_gmail_threads(get_settings())
 
 
 @router.post("/gmail/learn-style")

@@ -275,6 +275,15 @@ CREATE TABLE IF NOT EXISTS inbox_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_messages_thread ON inbox_messages(thread_id, id ASC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_messages_ext ON inbox_messages(thread_id, external_message_id) WHERE external_message_id != '';
+
+CREATE TABLE IF NOT EXISTS inbox_blocked_senders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern TEXT NOT NULL UNIQUE,
+    pattern_type TEXT NOT NULL DEFAULT 'email',
+    reason TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 

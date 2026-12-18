@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  Ban,
   Copy,
   CreditCard,
   ExternalLink,
@@ -42,6 +43,7 @@ interface InboxConversationProps {
   onSendReply: () => void
   onCopyReply: (text: string) => void
   onPatchThread: (payload: { status?: string; is_payment_proof?: boolean }) => void
+  onRequestDismissThread: () => void
   onAnalyzeAttachment: (att: InboxAttachment, key: string) => void
   onDismissProofAnalysis: () => void
   onZoomImage: (url: string) => void
@@ -74,6 +76,7 @@ export function InboxConversation({
   onSendReply,
   onCopyReply,
   onPatchThread,
+  onRequestDismissThread,
   onAnalyzeAttachment,
   onDismissProofAnalysis,
   onZoomImage,
@@ -151,6 +154,15 @@ export function InboxConversation({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onRequestDismissThread}
+            title="標記為非客人 / 系統郵件並移除"
+            className="inline-flex items-center gap-1 rounded-xl border border-[#E7E1D8] bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 transition-colors"
+          >
+            <Ban className="h-3 w-3" />
+            非客人
+          </button>
           <button
             type="button"
             onClick={() => onPatchThread({ is_payment_proof: !thread.is_payment_proof })}

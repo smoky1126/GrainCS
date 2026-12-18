@@ -304,6 +304,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  dismissInboxThread: (threadId: number, blockScope: 'dismiss_only' | 'email' | 'domain') =>
+    apiFetch<{ removed_threads: number; blocked_pattern: string; blocked_type: string }>(
+      `/api/inbox/threads/${threadId}/dismiss`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ block_scope: blockScope }),
+      },
+    ),
+
   replyInboxThread: (
     threadId: number,
     payload: {
@@ -359,7 +368,13 @@ export const api = {
     ),
 
   syncGmailInbox: () =>
-    apiFetch<{ synced: number; skipped_junk?: number; status: string; detail?: string }>('/api/inbox/gmail/sync', {
+    apiFetch<{
+      synced: number
+      skipped_junk?: number
+      purged_existing?: number
+      status: string
+      detail?: string
+    }>('/api/inbox/gmail/sync', {
       method: 'POST',
     }),
 
