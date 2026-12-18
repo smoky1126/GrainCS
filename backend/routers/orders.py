@@ -404,6 +404,50 @@ _LOCKABLE_FIELDS = (
 )
 
 
+async def _safe_sync_order_to_sheet(
+    serialized: dict[str, Any],
+    settings: Any,
+    order_id: str,
+    context_label: str,
+) -> dict[str, Any]:
+    """Never let a Google Sheets error turn a saved SQLite order update into a 500."""
+    try:
+        sheet_sync = await upsert_order_to_appsheet_google_sheet(serialized, settings)
+    except Exception as exc:
+        err_detail = f"本地已儲存，但同步 Google Sheets 失敗：{str(exc)[:240]}"
+        with get_conn() as conn:
+            log_sync(conn, "appsheet_sheet_sync", "error", 0, f"{context_label} order={serialized['order_name']} err={str(exc)[:200]}")
+        return {"synced": False, "status": "error", "detail": err_detail}
+
+    if sheet_sync.get("synced"):
+        synced_at = utc_now_iso()
+        status_tag = "ok" if sheet_sync.get("status") in {"updated", "appended"} else "warn"
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE orders SET sheet_synced_at = ? WHERE shopify_order_id = ?",
+                (synced_at, order_id),
+            )
+            log_sync(
+                conn,
+                "appsheet_sheet_sync",
+                status_tag,
+                1,
+                f"{context_label} order={serialized['order_name']} ({sheet_sync.get('status')})",
+            )
+        serialized["sheet_synced_at"] = synced_at
+        sheet_sync["sheet_synced_at"] = synced_at
+    elif sheet_sync.get("status") in {"sheet_protected", "error"}:
+        with get_conn() as conn:
+            log_sync(
+                conn,
+                "appsheet_sheet_sync",
+                "error",
+                0,
+                f"{context_label} order={serialized['order_name']} ({sheet_sync.get('status')}): {str(sheet_sync.get('detail') or '')[:180]}",
+            )
+    return sheet_sync
+
+
 @router.patch("/orders/{order_id}")
 async def update_order_local(
     order_id: str,
@@ -570,16 +614,7 @@ async def update_order_local(
 
     sheet_sync: dict[str, Any] | None = None
     if body.sync_to_sheet:
-        sheet_sync = await upsert_order_to_appsheet_google_sheet(serialized, settings)
-        if sheet_sync.get("synced"):
-            synced_at = utc_now_iso()
-            with get_conn() as conn:
-                conn.execute(
-                    "UPDATE orders SET sheet_synced_at = ? WHERE shopify_order_id = ?",
-                    (synced_at, order_id),
-                )
-                log_sync(conn, "appsheet_sheet_sync", "ok", 1, f"order={serialized['order_name']} ({sheet_sync['status']})")
-            serialized["sheet_synced_at"] = synced_at
+        sheet_sync = await _safe_sync_order_to_sheet(serialized, settings, order_id, "patch")
 
     return {"order": serialized, "sheet_sync": sheet_sync}
 
@@ -597,14 +632,7 @@ async def force_sync_order_to_sheet(
             raise HTTPException(status_code=404, detail="找不到此訂單")
         serialized = _serialize_order(row, today)
 
-    result = await upsert_order_to_appsheet_google_sheet(serialized, settings)
-    if result.get("synced"):
-        synced_at = utc_now_iso()
-        with get_conn() as conn:
-            conn.execute("UPDATE orders SET sheet_synced_at = ? WHERE shopify_order_id = ?", (synced_at, order_id))
-            log_sync(conn, "appsheet_sheet_sync", "ok", 1, f"manual push {serialized['order_name']}")
-        result["sheet_synced_at"] = synced_at
-    return result
+    return await _safe_sync_order_to_sheet(serialized, settings, order_id, "manual_push")
 
 
 class ResolveConflictPayload(BaseModel):
@@ -722,7 +750,7 @@ async def resolve_shopify_conflict(
 
     sheet_sync = None
     if body.sync_to_sheet:
-        sheet_sync = await upsert_order_to_appsheet_google_sheet(serialized, settings)
+        sheet_sync = await _safe_sync_order_to_sheet(serialized, settings, order_id, f"conflict_{body.decision}")
     return {"order": serialized, "sheet_sync": sheet_sync}
 
 

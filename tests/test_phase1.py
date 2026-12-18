@@ -454,4 +454,125 @@ def test_working_file_manual_override_sync_and_xlookup_compat(isolated_env, monk
     assert o_replayed["needs_check_reasons"] == ""
 
 
+def test_protected_zapiet_sync_falls_back_to_working_file_and_patch_never_500s(isolated_env, monkeypatch):
+    """When 'Zapiet Sync' has a protected range (HTTP 400), Working File Col D must still update
+    and PATCH /api/orders must save locally instead of crashing with 500 Internal Server Error.
+    """
+    import asyncio
+    import httpx
+    from backend.main import app
+    from backend.routers import orders as orders_router
+    from backend.services import google_sync
+
+    settings = get_settings()
+    fake_settings = settings.__class__(**{**settings.__dict__, "order_summary_sheet_id": "fake-sheet"})
+    monkeypatch.setattr(google_sync, "google_service_account_ready", lambda _s: True)
+    monkeypatch.setattr(google_sync, "_get_google_access_token", lambda _s: "fake-token")
+    monkeypatch.setattr(google_sync, "_get_service_account_email", lambda _s: "bot@example.iam.gserviceaccount.com")
+
+    put_calls: list[tuple[str, dict]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        @property
+        def is_success(self) -> bool:
+            return 200 <= self.status_code < 300
+
+        def json(self) -> dict:
+            return self._body
+
+        def raise_for_status(self) -> None:
+            if not self.is_success:
+                raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=None, response=None)
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers=None):
+            if "Working%20File" in url:
+                return FakeResponse(200, {"values": [["ID", "Order"], ["900099", "#15503"]]})
+            return FakeResponse(200, {"values": [["ID", "Order"], ["900099", "#15503"]]})
+
+        async def put(self, url: str, headers=None, json=None):
+            put_calls.append((url, json or {}))
+            if "Zapiet%20Sync" in url:
+                return FakeResponse(
+                    400,
+                    {"error": {"code": 400, "message": "You are trying to edit a protected cell or object."}},
+                )
+            return FakeResponse(200, {"updatedCells": 1})
+
+    monkeypatch.setattr(google_sync.httpx, "AsyncClient", FakeAsyncClient)
+
+    order_dict = {
+        "shopify_order_id": "900099",
+        "order_name": "#15503",
+        "pickup_date": "2026-12-29",
+        "fulfillment_method": "delivery",
+        "shop_label": "3.WC送貨",
+        "manual_overrides": ["shop_label", "customer_note"],
+        "customer_note": "Delivery address note",
+        "payment_status": "paid",
+        "fulfillment_status": "unfulfilled",
+    }
+    res = asyncio.run(google_sync.upsert_order_to_appsheet_google_sheet(order_dict, fake_settings))
+    assert res["synced"] is True
+    assert res["status"] == "partial_working_file_only"
+    assert res["row"] == 2
+    assert "bot@example.iam.gserviceaccount.com" in res["detail"]
+    assert any("Working%20File" in url and payload == {"values": [["3.WC送貨"]]} for url, payload in put_calls)
+
+    # Also verify PATCH /api/orders/{id} never returns 500 even if Google Sheets throws an unexpected error
+    client = TestClient(app)
+    today_s = date.today().isoformat()
+    order_payload = {
+        "id": 900099,
+        "name": "#15503",
+        "financial_status": "paid",
+        "fulfillment_status": None,
+        "note": "",
+        "tags": f"M=D&L=231647&D={today_s}T12:30:00Z&E=13:00",
+        "note_attributes": [
+            {"name": "Checkout-Method", "value": "delivery"},
+            {"name": "Delivery-Date", "value": today_s},
+        ],
+        "line_items": [{"sku": "G004", "title": "Earl Grey 1lb", "quantity": 1}],
+    }
+    raw = json.dumps(order_payload).encode("utf-8")
+    sig = base64.b64encode(hmac.new(b"test-secret-key-123", raw, hashlib.sha256).digest()).decode("ascii")
+    assert client.post(
+        "/webhooks/shopify",
+        content=raw,
+        headers={"X-Shopify-Hmac-Sha256": sig, "Content-Type": "application/json"},
+    ).status_code == 200
+
+    async def boom(_order, _settings):
+        raise RuntimeError("simulated Google network outage")
+
+    monkeypatch.setattr(orders_router, "upsert_order_to_appsheet_google_sheet", boom)
+    patch_resp = client.patch(
+        "/api/orders/900099",
+        json={"shop_label": "3.WC送貨", "customer_note": "Updated note", "sync_to_sheet": True},
+    )
+    assert patch_resp.status_code == 200
+    body = patch_resp.json()
+    assert body["order"]["shop_label"] == "3.WC送貨"
+    assert body["order"]["customer_note"] == "Updated note"
+    assert body["sheet_sync"]["synced"] is False
+    assert body["sheet_sync"]["status"] == "error"
+    assert "simulated Google network outage" in body["sheet_sync"]["detail"]
+
+
+
 

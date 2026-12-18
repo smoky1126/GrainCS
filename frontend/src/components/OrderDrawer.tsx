@@ -101,8 +101,12 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       qc.invalidateQueries({ queryKey: ['order-detail', orderId] })
       if (vars.clear_overrides) {
         toast.info('已解除人工鎖定，下次同步將跟隨 Shopify 資料')
+      } else if (res.sheet_sync?.status === 'partial_working_file_only') {
+        toast.info(res.sheet_sync.detail || `已更新 Working File 分店（第 ${res.sheet_sync.row} 列），但 Zapiet Sync 受保護未同步`)
       } else if (res.sheet_sync?.synced) {
         toast.success(`已儲存並同步至 AppSheet 試算表（第 ${res.sheet_sync.row} 列）`)
+      } else if (res.sheet_sync?.status === 'sheet_protected' || res.sheet_sync?.status === 'error') {
+        toast.error(res.sheet_sync.detail || '本地已儲存，但同步至 Google Sheet 失敗')
       } else if (res.sheet_sync?.status === 'pending_google_config') {
         toast.info('已儲存並鎖定修正（尚未連接 Google Service Account）')
       } else if (vars.kitchen_checked !== undefined && Object.keys(vars).length === 1) {
@@ -118,10 +122,14 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
 
   const resolveMut = useMutation({
     mutationFn: (decision: 'accept_shopify' | 'keep_cs') => api.resolveConflict(orderId!, decision),
-    onSuccess: (_res, decision) => {
+    onSuccess: (res, decision) => {
       qc.invalidateQueries({ queryKey: ['orders'] })
       qc.invalidateQueries({ queryKey: ['dashboard'] })
       qc.invalidateQueries({ queryKey: ['order-detail', orderId] })
+      if (res.sheet_sync?.status === 'sheet_protected' || res.sheet_sync?.status === 'error') {
+        toast.error(res.sheet_sync.detail || '衝突已處理，但同步 Google Sheet 失敗')
+        return
+      }
       toast.success(
         decision === 'accept_shopify'
           ? '已套用 Shopify 最新資料並解除該欄鎖定'

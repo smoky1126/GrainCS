@@ -104,6 +104,36 @@ def build_gcal_event_payload(order: dict[str, Any], settings: AppSettings) -> di
     }
 
 
+def _get_service_account_email(settings: AppSettings) -> str:
+    raw = settings.google_service_account_file
+    if not raw:
+        return ""
+    path = _resolve_sa_path(raw)
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("client_email") or "").strip()
+    except Exception:
+        return ""
+
+
+def _extract_google_api_error(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"]).strip()
+    except Exception:
+        pass
+    return (resp.text or f"HTTP {resp.status_code}").strip()[:240]
+
+
+def _is_protected_cell_error(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    return "protected cell" in low or "protected range" in low or "remove protection" in low
+
+
 def google_service_account_ready(settings: AppSettings) -> bool:
     raw = settings.google_service_account_file
     if not raw:
@@ -366,7 +396,7 @@ async def upsert_order_to_appsheet_google_sheet(
                 target_row_idx = idx
                 break
 
-        async def _maybe_write_working_file_shop(fallback_row_idx: int) -> None:
+        async def _maybe_write_working_file_shop(fallback_row_idx: int) -> dict[str, Any]:
             shop_label = str(order.get("shop_label") or "").strip()
             overrides_list = list(order.get("manual_overrides") or [])
             if not overrides_list and order.get("manual_overrides_json"):
@@ -379,7 +409,7 @@ async def upsert_order_to_appsheet_google_sheet(
                 or ("shop_label" in overrides_list)
             )
             if not should_write:
-                return
+                return {"attempted": False, "synced": False}
             wf_tab_enc = quote("'Working File'", safe="")
             wf_row_idx = fallback_row_idx
             try:
@@ -403,7 +433,62 @@ async def upsert_order_to_appsheet_google_sheet(
                 f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values/"
                 f"{wf_tab_enc}!D{wf_row_idx}?valueInputOption=USER_ENTERED"
             )
-            await client.put(wf_url, headers=headers, json={"values": [[shop_label]]})
+            wf_resp = await client.put(wf_url, headers=headers, json={"values": [[shop_label]]})
+            if wf_resp.is_success:
+                return {"attempted": True, "synced": True, "row": wf_row_idx, "shop_label": shop_label}
+            return {
+                "attempted": True,
+                "synced": False,
+                "row": wf_row_idx,
+                "detail": _extract_google_api_error(wf_resp),
+            }
+
+        def _build_sheet_write_failure(
+            resp: httpx.Response,
+            row_idx: int,
+            wf_res: dict[str, Any],
+        ) -> dict[str, Any]:
+            err_msg = _extract_google_api_error(resp)
+            sa_email = _get_service_account_email(settings)
+            sa_hint = f"（{sa_email}）" if sa_email else ""
+            if _is_protected_cell_error(err_msg):
+                if wf_res.get("synced"):
+                    return {
+                        "synced": True,
+                        "status": "partial_working_file_only",
+                        "row": wf_res["row"],
+                        "working_file": wf_res,
+                        "detail": (
+                            f"已儲存本地並更新 Working File 分店（第 {wf_res['row']} 列）；"
+                            f"但「{tab}」設有整頁保護未能同步備註/日期。"
+                            f"如需完整同步，請在 Google Sheets「{tab}」保護範圍權限加入 Service Account{sa_hint}"
+                        ),
+                    }
+                return {
+                    "synced": False,
+                    "status": "sheet_protected",
+                    "row": row_idx,
+                    "working_file": wf_res,
+                    "detail": (
+                        f"本地已儲存，但 Google Sheets「{tab}」設有保護範圍，未能寫入備註/日期。"
+                        f"請在 Google Sheets「{tab}」保護範圍權限加入 Service Account{sa_hint}"
+                    ),
+                }
+            if wf_res.get("synced"):
+                return {
+                    "synced": True,
+                    "status": "partial_working_file_only",
+                    "row": wf_res["row"],
+                    "working_file": wf_res,
+                    "detail": f"已更新 Working File 分店（第 {wf_res['row']} 列），但寫入「{tab}」失敗：{err_msg}",
+                }
+            return {
+                "synced": False,
+                "status": "error",
+                "row": row_idx,
+                "working_file": wf_res,
+                "detail": f"本地已儲存，但寫入 Google Sheets「{tab}」失敗（HTTP {resp.status_code}）：{err_msg}",
+            }
 
         if target_row_idx is not None:
             upd_url = (
@@ -411,19 +496,21 @@ async def upsert_order_to_appsheet_google_sheet(
                 f"{tab_enc}!A{target_row_idx}:K{target_row_idx}?valueInputOption=USER_ENTERED"
             )
             upd = await client.put(upd_url, headers=headers, json={"values": [row_values]})
-            upd.raise_for_status()
-            await _maybe_write_working_file_shop(target_row_idx)
-            return {"synced": True, "status": "updated", "row": target_row_idx}
+            wf_res = await _maybe_write_working_file_shop(target_row_idx)
+            if upd.is_success:
+                return {"synced": True, "status": "updated", "row": target_row_idx, "working_file": wf_res}
+            return _build_sheet_write_failure(upd, target_row_idx, wf_res)
 
         app_url = (
             f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values/"
             f"{tab_enc}!A:K:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS"
         )
         app_resp = await client.post(app_url, headers=headers, json={"values": [row_values]})
-        app_resp.raise_for_status()
         new_row_idx = len(existing_rows) + 1
-        await _maybe_write_working_file_shop(new_row_idx)
-        return {"synced": True, "status": "appended", "row": new_row_idx}
+        wf_res = await _maybe_write_working_file_shop(new_row_idx)
+        if app_resp.is_success:
+            return {"synced": True, "status": "appended", "row": new_row_idx, "working_file": wf_res}
+        return _build_sheet_write_failure(app_resp, new_row_idx, wf_res)
 
 
 def _parse_sheet_date(raw: Any) -> str:
