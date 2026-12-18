@@ -249,6 +249,7 @@ def upsert_inbound_message(
     created_at: str | None = None,
     initial_status: str = "open",
     initial_unread: int = 1,
+    is_stub: bool = False,
 ) -> dict[str, Any]:
     """Idempotently ingest an inbound message into inbox_threads + inbox_messages."""
     now = created_at or utc_now_iso()
@@ -327,6 +328,16 @@ def upsert_inbound_message(
             else:
                 resolved_name = final_name
 
+            # Avoid letting an unsupported/system stub overwrite a real customer message preview
+            existing_preview = str(existing["last_message_preview"] or "").strip()
+            keep_existing_preview = bool(
+                is_stub
+                and existing_preview
+                and "[unsupported" not in existing_preview.lower()
+                and "暫不支援預覽" not in existing_preview
+            )
+            next_preview = existing_preview if keep_existing_preview else preview
+
             conn.execute(
                 """
                 UPDATE inbox_threads SET
@@ -367,7 +378,7 @@ def upsert_inbound_message(
                     now,
                     init_unread,
                     now,
-                    preview,
+                    next_preview,
                     now,
                     now,
                     now,
@@ -516,7 +527,7 @@ def list_threads(
     payment_proof_only: bool = False,
     q: str = "",
     sort: str = "desc",
-    limit: int = 80,
+    limit: int = 150,
 ) -> dict[str, Any]:
     clauses = ["1=1"]
     params: list[Any] = []

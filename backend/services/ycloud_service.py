@@ -140,6 +140,45 @@ def _extract_ycloud_msg_body_and_attachments(msg: dict[str, Any]) -> tuple[str, 
         )
         return (f"{label} {caption}".strip()), atts
 
+    if mtype == "location":
+        loc = msg.get("location") or {}
+        loc_name = str(loc.get("name") or "").strip()
+        loc_addr = str(loc.get("address") or "").strip()
+        lat = loc.get("latitude")
+        lng = loc.get("longitude")
+        parts = [p for p in (loc_name, loc_addr) if p]
+        if lat is not None and lng is not None:
+            parts.append(f"https://maps.google.com/?q={lat},{lng}")
+        return ("[位置] " + " · ".join(parts)).strip(), atts
+
+    if mtype == "contacts":
+        contacts_list = msg.get("contacts") or []
+        names: list[str] = []
+        for c in contacts_list[:3]:
+            if not isinstance(c, dict):
+                continue
+            cname = str((c.get("name") or {}).get("formatted_name") or "").strip()
+            phones = [str(p.get("phone") or "").strip() for p in (c.get("phones") or []) if isinstance(p, dict) and p.get("phone")]
+            if cname and phones:
+                names.append(f"{cname} ({phones[0]})")
+            elif cname:
+                names.append(cname)
+            elif phones:
+                names.append(phones[0])
+        return ("[聯絡人名片] " + "、".join(names)).strip() if names else "[聯絡人名片]", atts
+
+    if mtype == "order":
+        order_obj = msg.get("order") or {}
+        items = order_obj.get("product_items") or []
+        summary = ", ".join(
+            f"{it.get('product_retailer_id') or '項目'} x{it.get('quantity') or 1}"
+            for it in items[:5]
+            if isinstance(it, dict)
+        )
+        text_note = str(order_obj.get("text") or "").strip()
+        label = f"[WhatsApp 購物車] {summary}" if summary else "[WhatsApp 購物車]"
+        return (f"{label} {text_note}".strip()), atts
+
     if mtype == "reaction":
         emoji = str((msg.get("reaction") or {}).get("emoji") or "").strip()
         return (f"[表情回應 {emoji}]" if emoji else "[表情回應]"), atts
@@ -264,6 +303,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
         digits = re.sub(r"\D", "", raw_from)
         if digits:
             profile_name = str((msg.get("customerProfile") or {}).get("name") or "").strip()
+            mtype = str(msg.get("type") or "text").lower()
             body, atts = _extract_ycloud_msg_body_and_attachments(msg)
             res = upsert_inbound_message(
                 channel="whatsapp",
@@ -277,6 +317,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                 customer_handle=_normalize_e164(digits),
                 attachments=atts,
                 created_at=_normalize_iso_ts(msg.get("sendTime") or payload.get("createTime")),
+                is_stub=(mtype in {"unsupported", "reaction", "system"}),
             )
             if not res.get("duplicate"):
                 ingested += 1
@@ -312,8 +353,10 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
         # Variant A: YCloud v2 per-message history event (whatsappInboundMessage / whatsappMessage)
         if isinstance(payload.get("whatsappInboundMessage"), dict):
             in_msg = payload["whatsappInboundMessage"]
+            mtype = str(in_msg.get("type") or "text").lower()
             digits = re.sub(r"\D", "", str(in_msg.get("from") or ""))
-            if digits:
+            # Skip pure unsupported/call-log stubs during historical backfill so they don't create noise threads
+            if digits and mtype != "unsupported":
                 profile_name = str((in_msg.get("customerProfile") or {}).get("name") or "").strip()
                 body, atts = _extract_ycloud_msg_body_and_attachments(in_msg)
                 msg_ts = _normalize_iso_ts(in_msg.get("sendTime") or in_msg.get("createTime"))
@@ -333,16 +376,18 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                         created_at=msg_ts,
                         initial_status="resolved" if is_old else "open",
                         initial_unread=0 if is_old else 1,
+                        is_stub=(mtype in {"reaction", "system"}),
                     )
                     if not res.get("duplicate"):
                         ingested += 1
 
         if isinstance(payload.get("whatsappMessage"), dict):
             out_msg = payload["whatsappMessage"]
+            mtype = str(out_msg.get("type") or "text").lower()
             to_digits = re.sub(r"\D", "", str(out_msg.get("to") or ""))
             body, _ = _extract_ycloud_msg_body_and_attachments(out_msg)
             msg_ts = _normalize_iso_ts(out_msg.get("sendTime") or out_msg.get("createTime"))
-            if to_digits and body:
+            if to_digits and body and mtype != "unsupported":
                 can_learn = (existing_wa_samples + history_learned) < 35
                 r = _record_phone_echo(
                     customer_wa_id=to_digits,
@@ -600,6 +645,34 @@ async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 15) 
                     from_shopify += 1
                 elif source == "messages":
                     from_messages += 1
+
+        # Refresh stale '[unsupported 訊息]' previews if the thread has a real non-stub message
+        stale_preview_rows = conn.execute(
+            """
+            SELECT id FROM inbox_threads
+            WHERE channel = 'whatsapp'
+              AND (last_message_preview LIKE '%unsupported%' OR last_message_preview LIKE '%暫不支援預覽%')
+            """
+        ).fetchall()
+        for sp in stale_preview_rows:
+            tid = int(sp["id"])
+            real_msg = conn.execute(
+                """
+                SELECT direction, body_text FROM inbox_messages
+                WHERE thread_id = ?
+                  AND body_text NOT LIKE '%unsupported%'
+                  AND body_text NOT LIKE '%暫不支援預覽%'
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (tid,),
+            ).fetchone()
+            if real_msg:
+                body_clean = re.sub(r"\s+", " ", str(real_msg["body_text"] or "").strip())[:140]
+                prefix = "你：" if real_msg["direction"] == "out" else ""
+                conn.execute(
+                    "UPDATE inbox_threads SET last_message_preview = ? WHERE id = ?",
+                    (f"{prefix}{body_clean}", tid),
+                )
 
     return {
         "updated": updated,

@@ -64,8 +64,8 @@ export function InboxThreadList({
           {[
             { id: 'open', label: `未回覆 (${listData?.counts.open ?? 0})` },
             { id: 'pending', label: `跟進中 (${listData?.counts.pending ?? 0})` },
-            { id: 'resolved', label: '已解決' },
-            { id: 'all', label: '全部' },
+            { id: 'resolved', label: `已解決 (${listData?.counts.resolved ?? 0})` },
+            { id: 'all', label: `全部 (${listData?.counts.all ?? 0})` },
           ].map((s) => (
             <button
               key={s.id}

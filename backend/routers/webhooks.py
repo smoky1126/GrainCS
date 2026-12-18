@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -148,7 +149,7 @@ async def ycloud_whatsapp_webhook(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Malformed JSON payload") from exc
 
-    res = ingest_ycloud_webhook_payload(payload, settings)
+    res = await asyncio.to_thread(ingest_ycloud_webhook_payload, payload, settings)
     # Avoid flooding sync_log with hundreds of individual smb.history backfill events
     if res["event_type"] != "whatsapp.smb.history" or res["history_learned"] > 0:
         with get_conn() as conn:
