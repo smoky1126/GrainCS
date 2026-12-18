@@ -1057,3 +1057,29 @@ def test_meta_ig_fb_echo_profile_enrichment_and_history_sync(isolated_db, monkey
     assert len(fb_threads) == 1
     assert fb_threads[0]["customer_name"] == "David Wong"
 
+    # 4. Graph API v22–v27 Instagram entry[].changes[] webhook format (also used by Meta Test button)
+    ig_changes_payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "0",
+                "time": 1766051000,
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "sender": {"id": "12334"},
+                            "recipient": {"id": "23245"},
+                            "timestamp": "1766051000",
+                            "message": {"mid": "m_changes_v27_1", "text": "Hello from IG changes format"},
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    res_ch = meta_service.ingest_meta_webhook_payload(ig_changes_payload)
+    assert res_ch["ingested"] == 1
+    ig_all = client.get("/api/inbox/threads?channel=instagram&status=all").json()["threads"]
+    assert any("Hello from IG changes format" in t["last_message_preview"] for t in ig_all)
+

@@ -187,13 +187,26 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
     elif obj in {"page", "instagram"}:
         channel = "instagram" if obj == "instagram" else "messenger"
         for entry in payload.get("entry") or []:
-            for ev in entry.get("messaging") or []:
+            events: list[dict[str, Any]] = [
+                ev for ev in (entry.get("messaging") or []) if isinstance(ev, dict)
+            ]
+            # Graph API v21–v27 Instagram webhooks (and Meta's Test button) can deliver
+            # messages inside entry[].changes[] instead of entry[].messaging[]
+            for ch in entry.get("changes") or []:
+                if not isinstance(ch, dict):
+                    continue
+                field = str(ch.get("field") or "").lower()
+                val = ch.get("value")
+                if field in {"messages", "messaging_postbacks", "message_edit"} and isinstance(val, dict):
+                    events.append(val)
+
+            for ev in events:
                 msg = ev.get("message") or {}
                 postback = ev.get("postback") or {}
                 if not msg and not postback:
                     continue
 
-                ts_iso = _normalize_meta_timestamp(ev.get("timestamp"))
+                ts_iso = _normalize_meta_timestamp(ev.get("timestamp") or entry.get("time"))
                 sender_id = str((ev.get("sender") or {}).get("id") or "").strip()
                 recipient_id = str((ev.get("recipient") or {}).get("id") or "").strip()
 
