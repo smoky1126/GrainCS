@@ -152,6 +152,26 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
     onError: (err) => toast.error(`移除失敗：${err instanceof Error ? err.message : String(err)}`),
   })
 
+  const syncWaContactsMut = useMutation({
+    mutationFn: api.syncWhatsappContacts,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      if (activeThreadId) {
+        qc.invalidateQueries({ queryKey: ['inbox-thread', activeThreadId] })
+      }
+      if (res.updated > 0) {
+        toast.success(
+          `已同步 ${res.updated} 個 WhatsApp 聯絡人名稱（YCloud ${res.from_ycloud}、Shopify ${res.from_shopify}、訊息紀錄 ${res.from_messages}）`,
+        )
+      } else {
+        toast.info(
+          `已檢查 ${res.checked} 個 WhatsApp 對話（讀取 ${res.ycloud_contacts_fetched} 筆 YCloud 聯絡人），目前名稱已是最新`,
+        )
+      }
+    },
+    onError: (err) => toast.error(`同步聯絡人失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
   const disconnectGmailMut = useMutation({
     mutationFn: api.disconnectGmail,
     onSuccess: (res) => {
@@ -349,6 +369,19 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
                 連線 Gmail
               </button>
             ) : null}
+
+            {meta?.channels.whatsapp_connected && (
+              <button
+                type="button"
+                disabled={syncWaContactsMut.isPending}
+                onClick={() => syncWaContactsMut.mutate()}
+                title="從 YCloud 聯絡人與 Shopify 訂單同步 WhatsApp 真實姓名"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
+              >
+                <Users className={`h-3.5 w-3.5 text-emerald-700 ${syncWaContactsMut.isPending ? 'animate-pulse' : ''}`} />
+                {syncWaContactsMut.isPending ? '同步中…' : '同步聯絡人'}
+              </button>
+            )}
 
             <button
               type="button"

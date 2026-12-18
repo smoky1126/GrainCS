@@ -171,7 +171,7 @@ export function InboxThreadList({
                     <span className={`rounded-md border px-1.5 py-0.2 text-[10px] font-bold shrink-0 ${badge.cls}`}>
                       {badge.label}
                     </span>
-                    {t.mailbox_tag && (
+                    {t.mailbox_tag && t.mailbox_tag.toLowerCase() !== t.channel.toLowerCase() && (
                       <span className="rounded-md bg-stone-100 px-1.5 py-0.2 text-[10px] font-semibold text-stone-600 truncate">
                         {t.mailbox_tag}
                       </span>
@@ -192,7 +192,12 @@ export function InboxThreadList({
                     )}
                   </div>
                 </div>
-                <div className="font-bold text-xs text-stone-900 truncate">{t.customer_name}</div>
+                <div className="flex items-baseline gap-1.5 min-w-0">
+                  <span className="font-bold text-xs text-stone-900 truncate">{t.customer_name}</span>
+                  {t.customer_phone && t.customer_name !== t.customer_phone && (
+                    <span className="text-[10px] text-stone-400 tabular-nums shrink-0">{t.customer_phone}</span>
+                  )}
+                </div>
                 {t.subject && (
                   <div className="text-[11px] font-semibold text-stone-700 truncate mt-0.5">{t.subject}</div>
                 )}

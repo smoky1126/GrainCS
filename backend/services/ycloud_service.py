@@ -21,11 +21,17 @@ import httpx
 
 from backend.config import AppSettings
 from backend.db import get_conn, utc_now_iso
-from backend.services.inbox_service import record_outbound_message, upsert_inbound_message
+from backend.services.inbox_service import (
+    _is_phone_like_name,
+    find_matching_orders,
+    record_outbound_message,
+    upsert_inbound_message,
+)
 from backend.services.kb_service import add_style_sample
 from backend.services.zapiet_parser import normalize_hk_phone
 
 YCLOUD_SEND_URL = "https://api.ycloud.com/v2/whatsapp/messages/sendDirectly"
+YCLOUD_CONTACTS_URL = "https://api.ycloud.com/v2/contact/contacts"
 
 
 def ycloud_is_configured(settings: AppSettings) -> bool:
@@ -133,6 +139,13 @@ def _extract_ycloud_msg_body_and_attachments(msg: dict[str, Any]) -> tuple[str, 
             mtype, f"[{mtype}]"
         )
         return (f"{label} {caption}".strip()), atts
+
+    if mtype == "reaction":
+        emoji = str((msg.get("reaction") or {}).get("emoji") or "").strip()
+        return (f"[表情回應 {emoji}]" if emoji else "[表情回應]"), atts
+
+    if mtype == "unsupported":
+        return "[暫不支援預覽的訊息，請於手機查看]", atts
 
     return f"[{mtype} 訊息]", atts
 
@@ -398,11 +411,205 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                         if not res.get("duplicate"):
                             ingested += 1
 
+    elif ev_type == "whatsapp.smb.app_state_sync":
+        # Live WhatsApp Business App phone-contact name sync
+        contacts = (
+            payload.get("contacts")
+            or (payload.get("whatsappSmbAppStateSync") or {}).get("contacts")
+            or []
+        )
+        if isinstance(contacts, list) and contacts:
+            with get_conn() as conn:
+                for c in contacts:
+                    if not isinstance(c, dict):
+                        continue
+                    phone = re.sub(r"\D", "", str(c.get("phoneNumber") or c.get("phone") or ""))
+                    name = str(
+                        c.get("fullName")
+                        or c.get("nickname")
+                        or c.get("name")
+                        or c.get("firstName")
+                        or ""
+                    ).strip()
+                    if phone and name and not _is_phone_like_name(name):
+                        conn.execute(
+                            """
+                            UPDATE inbox_threads
+                            SET customer_name = ?, updated_at = ?
+                            WHERE channel = 'whatsapp' AND external_thread_id = ?
+                            """,
+                            (name, utc_now_iso(), f"wa_{phone}"),
+                        )
+
     return {
         "event_type": ev_type,
         "ingested": ingested,
         "echoes": echoes,
         "history_learned": history_learned,
+    }
+
+
+def _phone_lookup_keys(raw_phone: str) -> list[str]:
+    digits = re.sub(r"\D", "", raw_phone or "")
+    if not digits:
+        return []
+    keys = [digits]
+    if len(digits) >= 8:
+        keys.append(digits[-8:])
+    return keys
+
+
+async def sync_ycloud_contact_names(settings: AppSettings, max_pages: int = 15) -> dict[str, Any]:
+    """Backfill real contact names onto WhatsApp threads using:
+    1) YCloud Contacts directory (GET /v2/contact/contacts — synced from WhatsApp Business App contacts & profiles)
+    2) Local Shopify orders DB (orders.customer_name matched by phone)
+    3) Previously stored inbound sender_name in inbox_messages (e.g. 'Drew' before history overwrote it)
+    """
+    ycloud_map: dict[str, dict[str, str]] = {}
+    ycloud_fetched = 0
+    ycloud_error = ""
+
+    if settings.ycloud_api_key:
+        headers = {"X-API-Key": settings.ycloud_api_key}
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                for page in range(1, max_pages + 1):
+                    r = await client.get(
+                        YCLOUD_CONTACTS_URL,
+                        headers=headers,
+                        params={"page": page, "limit": 100},
+                    )
+                    if r.status_code != 200:
+                        ycloud_error = f"HTTP {r.status_code}"
+                        break
+                    data = r.json()
+                    items = data.get("items") or []
+                    if not items:
+                        break
+                    ycloud_fetched += len(items)
+                    for item in items:
+                        phone = str(item.get("phoneNumber") or "").strip()
+                        nick = str(item.get("nickname") or item.get("name") or "").strip()
+                        email_val = str(item.get("email") or "").strip().lower()
+                        if not phone:
+                            continue
+                        for k in _phone_lookup_keys(phone):
+                            prev = ycloud_map.get(k) or {}
+                            if nick and not _is_phone_like_name(nick):
+                                prev["name"] = nick
+                            if email_val and "@" in email_val:
+                                prev["email"] = email_val
+                            if prev:
+                                ycloud_map[k] = prev
+                    if len(items) < 100:
+                        break
+        except Exception as exc:
+            ycloud_error = str(exc)[:160]
+
+    updated = 0
+    from_ycloud = 0
+    from_shopify = 0
+    from_messages = 0
+
+    with get_conn() as conn:
+        wa_threads = conn.execute(
+            "SELECT id, external_thread_id, customer_name, customer_phone, customer_handle, customer_email "
+            "FROM inbox_threads WHERE channel = 'whatsapp'"
+        ).fetchall()
+
+        for th in wa_threads:
+            tid = int(th["id"])
+            cur_name = str(th["customer_name"] or "").strip()
+            cur_email = str(th["customer_email"] or "").strip().lower()
+            raw_phone = (
+                str(th["customer_handle"] or "")
+                or str(th["customer_phone"] or "")
+                or str(th["external_thread_id"] or "").replace("wa_", "")
+            )
+            keys = _phone_lookup_keys(raw_phone)
+            new_name = ""
+            new_email = cur_email
+            source = ""
+
+            # Priority 1: YCloud Contacts directory (includes WhatsApp profile & synced phone address book names)
+            for k in keys:
+                hit = ycloud_map.get(k)
+                if hit:
+                    if hit.get("name") and not _is_phone_like_name(hit["name"]):
+                        new_name = hit["name"]
+                        source = "ycloud"
+                    if not new_email and hit.get("email"):
+                        new_email = hit["email"]
+                    if new_name:
+                        break
+
+            # Priority 2: Previously received non-phone sender_name inside inbox_messages (e.g. 'Drew')
+            if not new_name and _is_phone_like_name(cur_name):
+                msg_rows = conn.execute(
+                    "SELECT sender_name FROM inbox_messages WHERE thread_id = ? AND direction = 'in' ORDER BY id ASC",
+                    (tid,),
+                ).fetchall()
+                for mr in msg_rows:
+                    sn = str(mr["sender_name"] or "").strip()
+                    if sn and not _is_phone_like_name(sn):
+                        new_name = sn
+                        source = "messages"
+                        break
+
+            # Priority 3: Local Shopify orders DB matched by phone
+            if not new_name and _is_phone_like_name(cur_name):
+                matched = find_matching_orders(customer_phone=raw_phone, limit=1)
+                if matched:
+                    cand = str(matched[0].get("customer_name") or "").strip()
+                    if cand and not _is_phone_like_name(cand):
+                        new_name = cand
+                        source = "shopify"
+                    if not new_email and matched[0].get("customer_email"):
+                        new_email = str(matched[0]["customer_email"]).strip().lower()
+
+            # Only update if we found a real name (and either current name is phone-like or YCloud has a newer name)
+            should_update_name = bool(
+                new_name
+                and new_name != cur_name
+                and (_is_phone_like_name(cur_name) or source == "ycloud")
+            )
+            should_update_email = bool(new_email and new_email != cur_email)
+
+            if should_update_name or should_update_email:
+                conn.execute(
+                    """
+                    UPDATE inbox_threads
+                    SET customer_name = CASE WHEN ? != '' THEN ? ELSE customer_name END,
+                        customer_email = CASE WHEN ? != '' THEN ? ELSE customer_email END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_name if should_update_name else "",
+                        new_name if should_update_name else "",
+                        new_email if should_update_email else "",
+                        new_email if should_update_email else "",
+                        utc_now_iso(),
+                        tid,
+                    ),
+                )
+                updated += 1
+                if source == "ycloud":
+                    from_ycloud += 1
+                elif source == "shopify":
+                    from_shopify += 1
+                elif source == "messages":
+                    from_messages += 1
+
+    return {
+        "updated": updated,
+        "checked": len(wa_threads),
+        "ycloud_contacts_fetched": ycloud_fetched,
+        "from_ycloud": from_ycloud,
+        "from_shopify": from_shopify,
+        "from_messages": from_messages,
+        "ycloud_error": ycloud_error,
+        "status": "ok",
     }
 
 

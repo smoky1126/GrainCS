@@ -223,6 +223,15 @@ def find_matching_orders(
     return [dict(r) for r in rows]
 
 
+def _is_phone_like_name(val: str) -> bool:
+    """Return True if a display name is empty or just a raw phone number like '+852 9061 2556'."""
+    s = (val or "").strip()
+    if not s:
+        return True
+    stripped = re.sub(r"[\s+\-()]", "", s)
+    return stripped.isdigit() and len(stripped) >= 6
+
+
 def upsert_inbound_message(
     *,
     channel: str,
@@ -282,6 +291,13 @@ def upsert_inbound_message(
         limit=3,
     )
     matched_order_id = matched[0]["shopify_order_id"] if matched else ""
+    shopify_fallback_name = ""
+    if _is_phone_like_name(final_name) and matched and matched[0].get("customer_name"):
+        cand_name = str(matched[0]["customer_name"]).strip()
+        if cand_name and not _is_phone_like_name(cand_name):
+            shopify_fallback_name = cand_name
+    if not final_email and matched and matched[0].get("customer_email"):
+        final_email = str(matched[0]["customer_email"]).strip().lower()
     preview = re.sub(r"\s+", " ", final_body)[:140]
 
     with get_conn() as conn:
@@ -300,6 +316,16 @@ def upsert_inbound_message(
                 ).fetchone()
                 if dup:
                     return {"thread_id": thread_id, "message_id": int(dup["id"]), "duplicate": True}
+
+            # Never overwrite an existing human contact name (e.g. 'Drew') with a bare phone number
+            existing_name = str(existing["customer_name"] or "").strip()
+            if _is_phone_like_name(final_name):
+                if existing_name and not _is_phone_like_name(existing_name):
+                    resolved_name = ""
+                else:
+                    resolved_name = shopify_fallback_name or final_name
+            else:
+                resolved_name = final_name
 
             conn.execute(
                 """
@@ -325,8 +351,8 @@ def upsert_inbound_message(
                     subject,
                     mailbox_tag,
                     mailbox_tag,
-                    final_name,
-                    final_name,
+                    resolved_name,
+                    resolved_name,
                     final_email,
                     final_email,
                     final_phone,
@@ -365,7 +391,11 @@ def upsert_inbound_message(
                     external_thread_id,
                     mailbox_tag,
                     subject,
-                    final_name or final_email or final_phone or customer_handle or "客人",
+                    (shopify_fallback_name if _is_phone_like_name(final_name) and shopify_fallback_name else final_name)
+                    or final_email
+                    or final_phone
+                    or customer_handle
+                    or "客人",
                     final_email,
                     final_phone,
                     customer_handle,

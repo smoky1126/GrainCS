@@ -50,7 +50,11 @@ from backend.services.kb_service import (
     sync_shopify_products,
 )
 from backend.services.meta_service import send_meta_reply
-from backend.services.ycloud_service import send_ycloud_whatsapp_reply, ycloud_is_configured
+from backend.services.ycloud_service import (
+    send_ycloud_whatsapp_reply,
+    sync_ycloud_contact_names,
+    ycloud_is_configured,
+)
 
 router = APIRouter(prefix="/api/inbox", tags=["inbox"])
 
@@ -485,6 +489,14 @@ def trigger_gmail_cleanup(
 ) -> dict[str, Any]:
     """Re-filter already-synced unreplied Gmail threads and remove automated/vendor notifications."""
     return purge_non_customer_gmail_threads(get_settings())
+
+
+@router.post("/whatsapp/sync-contacts")
+async def trigger_whatsapp_sync_contacts(
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Sync real WhatsApp contact names from YCloud Contacts directory + Shopify orders DB."""
+    return await sync_ycloud_contact_names(get_settings())
 
 
 @router.post("/gmail/learn-style")

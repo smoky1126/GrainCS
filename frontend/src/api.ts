@@ -380,6 +380,20 @@ export const api = {
       method: 'POST',
     }),
 
+  syncWhatsappContacts: () =>
+    apiFetch<{
+      updated: number
+      checked: number
+      ycloud_contacts_fetched: number
+      from_ycloud: number
+      from_shopify: number
+      from_messages: number
+      ycloud_error?: string
+      status: string
+    }>('/api/inbox/whatsapp/sync-contacts', {
+      method: 'POST',
+    }),
+
   disconnectGmail: () =>
     apiFetch<{ disconnected: boolean; cleared_threads: number }>('/api/inbox/gmail/disconnect?clear_threads=true', {
       method: 'POST',

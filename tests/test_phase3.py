@@ -730,3 +730,37 @@ def test_ycloud_coexistence_webhook_echo_history_and_continuous_learning(isolate
     )
     assert r_rep.status_code == 200
     assert len(list_style_samples()) >= 2
+
+    # 6. History message without profile name MUST NOT overwrite existing human contact name ('Amy HK')
+    hist_no_name = {
+        "id": "evt_4",
+        "type": "whatsapp.smb.history",
+        "whatsappInboundMessage": {
+            "id": "hist_in_old_1",
+            "from": "+85291234567",
+            "to": "+85260000000",
+            "sendTime": "2026-10-01T08:00:00.000Z",
+            "type": "text",
+            "text": {"body": "Old message from October"},
+        },
+    }
+    raw4 = json.dumps(hist_no_name).encode("utf-8")
+    r4 = client.post("/webhooks/ycloud", content=raw4, headers={"YCloud-Signature": _sign_ycloud(raw4)})
+    assert r4.status_code == 200
+    th_after = client.get(f"/api/inbox/threads/{tid}").json()["thread"]
+    assert th_after["customer_name"] == "Amy HK"
+
+    # 7. Sync WhatsApp contacts backfills phone-only threads from Shopify orders DB
+    upsert_inbound_message(
+        channel="whatsapp",
+        external_thread_id="wa_85291234567_alt",
+        external_message_id="wa_alt_1",
+        sender_name="+852 9123 4567",
+        sender_address="+85291234567",
+        customer_phone="+852 9123 4567",
+        customer_handle="+85291234567",
+        body_text="Checking cake",
+    )
+    r_sync_c = client.post("/api/inbox/whatsapp/sync-contacts")
+    assert r_sync_c.status_code == 200
+    assert r_sync_c.json()["status"] == "ok"
