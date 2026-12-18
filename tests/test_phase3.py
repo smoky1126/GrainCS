@@ -927,3 +927,133 @@ def test_ycloud_coexistence_webhook_echo_history_and_continuous_learning(isolate
     assert r_pre.json()["drafted"] >= 1
     det_drafted = client.get(f"/api/inbox/threads/{t_future['thread_id']}").json()["thread"]
     assert len(det_drafted.get("ai_draft") or "") > 10
+
+
+def test_meta_ig_fb_echo_profile_enrichment_and_history_sync(isolated_db, monkeypatch):
+    """Verify Meta IG/FB webhook echoes, sender profile enrichment, and 1-click history sync."""
+    import asyncio
+    from backend.config import get_settings
+    from backend.services import meta_service
+
+    client = TestClient(app)
+    meta_service._PROFILE_CACHE.clear()
+
+    # 1. Inbound IG DM + staff echo from IG mobile app
+    ig_payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "ig_page_1",
+                "messaging": [
+                    {
+                        "sender": {"id": "ig_user_7788"},
+                        "recipient": {"id": "ig_page_1"},
+                        "timestamp": 1766050000000,
+                        "message": {"mid": "m_ig_in_1", "text": "請問星期六有冇開心果蛋糕現貨？"},
+                    },
+                    {
+                        "sender": {"id": "ig_page_1"},
+                        "recipient": {"id": "ig_user_7788"},
+                        "timestamp": 1766050120000,
+                        "message": {"mid": "m_ig_echo_1", "is_echo": True, "text": "你好！蛋糕要提早預訂呀😊"},
+                    },
+                ],
+            }
+        ],
+    }
+    res = meta_service.ingest_meta_webhook_payload(ig_payload)
+    assert res["ingested"] == 1
+    assert res["echoes"] == 1
+    assert len(res["live_thread_ids"]) == 1
+
+    tid = res["live_thread_ids"][0]
+    det = client.get(f"/api/inbox/threads/{tid}").json()
+    assert det["thread"]["channel"] == "instagram"
+    assert det["thread"]["status"] == "pending"  # Echo moved thread out of unanswered 'open'
+    assert [m["direction"] for m in det["messages"]] == ["in", "out"]
+
+    # 2. Profile enrichment replaces generic 'IG 客人 7788' with real name & @username
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        @property
+        def is_success(self) -> bool:
+            return 200 <= self.status_code < 300
+
+        def json(self) -> dict:
+            return self._body
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, params=None, timeout=None):
+            if url.endswith("/ig_user_7788"):
+                return FakeResp(200, {"name": "Chloe Chan", "username": "chloe_hk"})
+            if url.endswith("/me"):
+                return FakeResp(
+                    200,
+                    {
+                        "id": "page_999",
+                        "name": "Demo Bakery",
+                        "instagram_business_account": {"id": "ig_page_1", "username": "demo_bakery"},
+                    },
+                )
+            if "/conversations" in url and (params or {}).get("platform") == "messenger":
+                return FakeResp(
+                    200,
+                    {
+                        "data": [
+                            {
+                                "id": "conv_fb_1",
+                                "participants": {
+                                    "data": [
+                                        {"id": "page_999", "name": "Demo Bakery"},
+                                        {"id": "fb_user_4455", "name": "David Wong"},
+                                    ]
+                                },
+                                "messages": {
+                                    "data": [
+                                        {
+                                            "id": "m_fb_1",
+                                            "message": "想問聽日有冇牛角包？",
+                                            "from": {"id": "fb_user_4455", "name": "David Wong"},
+                                            "created_time": "2026-12-18T08:00:00+0000",
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                )
+            if "/conversations" in url and (params or {}).get("platform") == "instagram":
+                return FakeResp(200, {"data": []})
+            return FakeResp(404, {})
+
+    monkeypatch.setattr(meta_service.httpx, "AsyncClient", FakeAsyncClient)
+    base_s = get_settings()
+    fake_s = base_s.__class__(**{**base_s.__dict__, "meta_page_access_token": "fake-meta-token"})
+    updated = asyncio.run(meta_service.enrich_meta_thread_names(fake_s, res["sender_lookups"]))
+    assert updated == 1
+    det2 = client.get(f"/api/inbox/threads/{tid}").json()
+    assert det2["thread"]["customer_name"] == "Chloe Chan (@chloe_hk)"
+
+    # 3. 1-click Meta historical sync pulls Messenger conversations with real participant names
+    sync_res = asyncio.run(meta_service.sync_meta_conversations(fake_s, limit_per_platform=10))
+    assert sync_res["status"] == "ok"
+    assert sync_res["messenger_threads"] == 1
+    assert sync_res["messages_synced"] == 1
+
+    fb_threads = client.get("/api/inbox/threads?channel=messenger&status=all").json()["threads"]
+    assert len(fb_threads) == 1
+    assert fb_threads[0]["customer_name"] == "David Wong"
+

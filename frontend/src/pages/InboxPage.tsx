@@ -124,6 +124,24 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
     enabled: Boolean(activeThreadId),
   })
 
+  const syncMetaMut = useMutation({
+    mutationFn: api.syncMetaInbox,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      qc.invalidateQueries({ queryKey: ['inbox-meta'] })
+      if (res.status === 'ok') {
+        const warnPart =
+          res.warnings && res.warnings.length > 0 ? `（提示：${res.warnings[0]}）` : ''
+        toast.success(
+          `IG / FB 同步完成：FB ${res.messenger_threads} 個、IG ${res.instagram_threads} 個對話（共 ${res.messages_synced} 則新訊息）${warnPart}`,
+        )
+      } else {
+        toast.info(res.detail || '尚未設定 Meta Page Token')
+      }
+    },
+    onError: (err) => toast.error(`同步 IG / FB 失敗：${err instanceof Error ? err.message : String(err)}`),
+  })
+
   const syncGmailMut = useMutation({
     mutationFn: api.syncGmailInbox,
     onSuccess: (res) => {
@@ -389,6 +407,15 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
             >
               Gmail {meta?.channels.gmail_connected ? '已連線' : '待設定'}
             </span>
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                meta?.channels.meta_connected
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-stone-100 border-stone-200 text-stone-500'
+              }`}
+            >
+              IG / FB {meta?.channels.meta_connected ? '已連線' : '待設定'}
+            </span>
           </div>
         }
         actions={
@@ -425,6 +452,19 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
                 連線 Gmail
               </button>
             ) : null}
+
+            {meta?.channels.meta_connected && (
+              <button
+                type="button"
+                disabled={syncMetaMut.isPending}
+                onClick={() => syncMetaMut.mutate()}
+                title="從 Meta 拉取近期 Facebook Messenger 與 Instagram DM 對話記錄"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 text-fuchsia-700 ${syncMetaMut.isPending ? 'animate-spin' : ''}`} />
+                {syncMetaMut.isPending ? '同步中…' : '同步 IG/FB'}
+              </button>
+            )}
 
             {meta?.channels.whatsapp_connected && (
               <>

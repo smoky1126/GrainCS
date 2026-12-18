@@ -58,7 +58,7 @@ from backend.services.kb_service import (
     sync_cs_quick_reply_sheet,
     sync_shopify_products,
 )
-from backend.services.meta_service import send_meta_reply
+from backend.services.meta_service import send_meta_reply, sync_meta_conversations
 from backend.services.ycloud_service import (
     send_ycloud_whatsapp_reply,
     sync_ycloud_contact_names,
@@ -661,6 +661,18 @@ def delete_product_endpoint(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"deleted": product_id}
+
+
+@router.post("/meta/sync")
+async def sync_meta_inbox_endpoint(
+    limit_per_platform: int = Query(default=20, ge=3, le=50),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Pull recent FB Messenger and Instagram DM conversations & history via Meta Graph API."""
+    try:
+        return await sync_meta_conversations(get_settings(), limit_per_platform=limit_per_platform)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"同步 IG / FB 對話失敗：{exc}") from exc
 
 
 @router.post("/whatsapp/learn-style")

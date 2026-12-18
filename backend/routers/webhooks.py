@@ -13,7 +13,11 @@ from backend.db import get_conn, get_sku_map, log_sync, upsert_order, utc_now_is
 from backend.services.ai_copilot import prepare_thread_ai_draft
 from backend.services.gemini_client import gemini_is_configured
 from backend.services.google_sync import upsert_order_to_appsheet_google_sheet, upsert_order_to_gcal
-from backend.services.meta_service import ingest_meta_webhook_payload, verify_meta_signature
+from backend.services.meta_service import (
+    enrich_meta_thread_names,
+    ingest_meta_webhook_payload,
+    verify_meta_signature,
+)
 from backend.services.ycloud_service import ingest_ycloud_webhook_payload, verify_ycloud_signature
 from backend.services.zapiet_parser import parse_shopify_webhook_order, verify_shopify_hmac
 
@@ -126,9 +130,37 @@ async def meta_webhook_ingest(
         payload = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Malformed JSON payload") from exc
-    res = ingest_meta_webhook_payload(payload)
+    res = await asyncio.to_thread(ingest_meta_webhook_payload, payload)
+    live_tids = res.pop("live_thread_ids", []) or []
+    sender_lookups = res.pop("sender_lookups", []) or []
+
+    if (live_tids or sender_lookups) and (settings.meta_page_access_token or gemini_is_configured(settings)):
+        async def _post_meta_bg(
+            tids: list[int],
+            lookups: list[tuple[int, str, str]],
+        ) -> None:
+            if lookups and settings.meta_page_access_token:
+                try:
+                    await enrich_meta_thread_names(settings, lookups)
+                except Exception:
+                    pass
+            if tids and gemini_is_configured(settings):
+                for tid in tids[:3]:
+                    try:
+                        await prepare_thread_ai_draft(settings, tid, tone="standard")
+                    except Exception:
+                        pass
+
+        asyncio.create_task(_post_meta_bg(live_tids, sender_lookups))
+
     with get_conn() as conn:
-        log_sync(conn, f"webhook:meta:{res['object']}", "ok", res["ingested"], "Meta inbound message")
+        log_sync(
+            conn,
+            f"webhook:meta:{res['object']}",
+            "ok",
+            res["ingested"] + res.get("echoes", 0),
+            f"in={res['ingested']} echo={res.get('echoes', 0)}",
+        )
     return {"ok": True, **res}
 
 

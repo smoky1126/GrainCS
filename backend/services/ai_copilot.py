@@ -65,7 +65,11 @@ def _build_grounded_prompt(
     tone_rule = TONE_INSTRUCTIONS.get(tone, TONE_INSTRUCTIONS["standard"])
     ch_low = (channel or "gmail").strip().lower()
     channel_rule = CHANNEL_STYLE_RULES["gmail"] if ch_low == "gmail" else CHANNEL_STYLE_RULES["whatsapp"]
-    channel_label = "Gmail 電郵" if ch_low == "gmail" else "WhatsApp 即時訊息"
+    channel_label = {
+        "gmail": "Gmail 電郵",
+        "instagram": "Instagram DM",
+        "messenger": "Facebook Messenger",
+    }.get(ch_low, "WhatsApp 即時訊息")
 
     kb_block = "\n".join(
         f"- [{e['category']}] {e['title']}: {e['content_zh'] or e['content_en']}"

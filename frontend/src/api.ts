@@ -381,6 +381,19 @@ export const api = {
       method: 'POST',
     }),
 
+  syncMetaInbox: () =>
+    apiFetch<{
+      status: string
+      page_name?: string
+      ig_username?: string
+      messenger_threads: number
+      instagram_threads: number
+      messages_synced: number
+      auto_resolved?: number
+      warnings?: string[]
+      detail?: string
+    }>('/api/inbox/meta/sync', { method: 'POST' }),
+
   syncWhatsappContacts: () =>
     apiFetch<{
       updated: number
