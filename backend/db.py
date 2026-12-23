@@ -197,6 +197,20 @@ CREATE TABLE IF NOT EXISTS qty_audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_qty_audit_batch ON qty_audit_log(batch_id);
 
+CREATE TABLE IF NOT EXISTS special_production_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    overrides_json TEXT NOT NULL DEFAULT '{}',
+    day_templates_json TEXT NOT NULL DEFAULT '{}',
+    note TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_special_plans_dates ON special_production_plans(start_date DESC, id DESC);
+
 -- Phase 3: Omnichannel AI Unified Inbox, Knowledge Base & Shopify Product Catalog
 CREATE TABLE IF NOT EXISTS kb_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -368,3 +368,101 @@ def test_production_qty_formula_safety_mom_parser_and_undo(isolated_db, tmp_path
     undone = asyncio.run(undo_production_batch(settings, batch_id, actor_email="cs@example.com", dry_run=True))
     assert undone["restored_cells"] == len(parsed["edits"])
     assert list_qty_audit_batches()[0]["rolled_back"] is True
+
+
+def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_path: Path, monkeypatch):
+    """Verify temporary special-day production plans (CRUD, 3/F dough/product totals, PDF & Excel exports)."""
+    from backend.routers import production_qty as pq_router
+    from backend.services.special_plan_service import (
+        build_special_plan_pdf,
+        build_special_plan_xlsx,
+        compute_special_plan_matrix,
+    )
+
+    sample_xlsx = tmp_path / "shop_order_v3_special.xlsx"
+    _make_sample_production_qty_xlsx(sample_xlsx)
+    wb = load_production_workbook_from_xlsx(sample_xlsx)
+
+    async def fake_load_wb(_settings, force_refresh=False):
+        return wb
+
+    monkeypatch.setattr(pq_router, "load_production_workbook", fake_load_wb)
+
+    client = TestClient(app)
+
+    # 1. Create a temporary Christmas plan (2026-12-24 Thu -> 2026-12-25 Fri Holiday)
+    payload = {
+        "title": "2026 聖誕特別落貨表",
+        "start_date": "2026-12-24",
+        "end_date": "2026-12-25",
+        "overrides": {
+            "WC": {
+                "2026-12-24": {"A001": 40},  # Boost WC croissant from Thu normal to 40
+            },
+            "TKS": {
+                "2026-12-25": {"B001": 28},  # Boost TKS bagel on Christmas Day
+            },
+        },
+        "day_templates": {
+            "2026-12-24": "sat",  # Base Christmas Eve on Saturday template
+        },
+        "note": "平安夜提早半小時出爐",
+    }
+    r_create = client.post("/api/production-qty/special-plans", json=payload)
+    assert r_create.status_code == 200
+    plan = r_create.json()["plan"]
+    assert plan["title"] == "2026 聖誕特別落貨表"
+    assert plan["override_count"] == 2
+
+    # 2. List plans includes the saved plan
+    r_list = client.get("/api/production-qty/special-plans")
+    assert r_list.status_code == 200
+    assert len(r_list.json()["plans"]) == 1
+
+    # 3. Verify 3/F & Shop matrix math: 2026-12-25 auto-uses HK Holiday ('sun') template
+    matrix = compute_special_plan_matrix(
+        wb,
+        start_date=payload["start_date"],
+        end_date=payload["end_date"],
+        overrides=payload["overrides"],
+        day_templates=payload["day_templates"],
+    )
+    assert matrix["days"][0]["template_key"] == "sat"
+    assert matrix["days"][1]["holiday"] == "聖誕節"
+    assert matrix["days"][1]["template_key"] == "sun"
+
+    wc_a001 = next(r for r in matrix["shops"]["WC"]["rows"] if r["sku"] == "A001")
+    assert wc_a001["days"][0]["base_qty"] == 20
+    assert wc_a001["days"][0]["qty"] == 40
+    assert wc_a001["days"][0]["changed"] is True
+    assert wc_a001["days"][0]["diff"] == 20
+
+    # 3/F Dough totals must include the +20 override on day 0
+    kf_croissant = next(d for d in matrix["kitchen_3f"]["dough_rows"] if d["dough"] == "牛角")
+    assert kf_croissant["changed_days"][0] is True
+    assert kf_croissant["qtys"][0] == kf_croissant["base_qtys"][0] + 20
+
+    # 4. Export full PDF packet (3/F + 5 shops) and single-shop PDF via API
+    r_pdf = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "all"})
+    assert r_pdf.status_code == 200
+    assert r_pdf.headers["content-type"].startswith("application/pdf")
+    assert r_pdf.content.startswith(b"%PDF-")
+
+    r_pdf_3f = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "3f"})
+    assert r_pdf_3f.status_code == 200
+    assert r_pdf_3f.content.startswith(b"%PDF-")
+
+    # 5. Export multi-tab Excel (.xlsx) and verify 3F_總表 + all shop sheets exist
+    r_xlsx = client.post("/api/production-qty/special-plans/export-xlsx", json=payload)
+    assert r_xlsx.status_code == 200
+    wb_out = openpyxl.load_workbook(io.BytesIO(r_xlsx.content))
+    assert wb_out.sheetnames[0] == "3F_總表"
+    assert "WC" in wb_out.sheetnames
+    assert "TKS" in wb_out.sheetnames
+    wb_out.close()
+
+    # 6. Delete saved plan cleanly
+    r_del = client.delete(f"/api/production-qty/special-plans/{plan['id']}")
+    assert r_del.status_code == 200
+    assert client.get("/api/production-qty/special-plans").json()["plans"] == []
+

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
@@ -17,6 +17,14 @@ from backend.services.production_qty_service import (
     parse_mom_instruction,
     undo_production_batch,
     validate_and_preview_edits,
+)
+from backend.services.special_plan_service import (
+    build_special_plan_pdf,
+    build_special_plan_xlsx,
+    compute_special_plan_matrix,
+    delete_special_plan,
+    list_special_plans,
+    save_special_plan,
 )
 
 router = APIRouter(prefix="/api/production-qty", tags=["production-qty"])
@@ -127,3 +135,137 @@ def get_qty_audit_history(
     _user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     return {"batches": list_qty_audit_batches(limit=limit)}
+
+
+# ---------- Special-Day / Holiday Temporary Production Plans ----------
+class SpecialPlanSavePayload(BaseModel):
+    id: int | None = None
+    title: str = ""
+    start_date: str
+    end_date: str
+    overrides: dict[str, Any] = {}
+    day_templates: dict[str, str] = {}
+    note: str = ""
+
+
+class SpecialPlanExportPayload(BaseModel):
+    title: str = ""
+    start_date: str
+    end_date: str
+    overrides: dict[str, Any] = {}
+    day_templates: dict[str, str] = {}
+    note: str = ""
+    scope: str = "all"  # "all" | "3f" | shop code (e.g. "WC")
+
+
+@router.get("/special-plans")
+def list_special_plans_endpoint(
+    limit: int = Query(default=30, ge=1, le=100),
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    return {"plans": list_special_plans(limit=limit)}
+
+
+@router.post("/special-plans")
+def save_special_plan_endpoint(
+    body: SpecialPlanSavePayload,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    try:
+        plan = save_special_plan(
+            plan_id=body.id,
+            title=body.title,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            overrides=body.overrides,
+            day_templates=body.day_templates,
+            note=body.note,
+            actor_email=user.email,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"plan": plan}
+
+
+@router.delete("/special-plans/{plan_id}")
+def delete_special_plan_endpoint(
+    plan_id: int,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    try:
+        delete_special_plan(plan_id, actor_email=user.email)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "deleted_id": plan_id}
+
+
+@router.post("/special-plans/export-pdf")
+async def export_special_plan_pdf_endpoint(
+    body: SpecialPlanExportPayload,
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    settings = get_settings()
+    try:
+        wb = await load_production_workbook(settings)
+        matrix = compute_special_plan_matrix(
+            wb,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            overrides=body.overrides,
+            day_templates=body.day_templates,
+        )
+        pdf_bytes = build_special_plan_pdf(
+            matrix,
+            company_name=settings.company_name,
+            title=body.title,
+            note=body.note,
+            scope=body.scope,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"產生特別日 PDF 失敗：{exc}") from exc
+
+    safe_scope = (body.scope or "all").strip().lower()
+    fname = f"special-production-{body.start_date[:10]}-{safe_scope}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{fname}"'},
+    )
+
+
+@router.post("/special-plans/export-xlsx")
+async def export_special_plan_xlsx_endpoint(
+    body: SpecialPlanExportPayload,
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    settings = get_settings()
+    try:
+        wb = await load_production_workbook(settings)
+        matrix = compute_special_plan_matrix(
+            wb,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            overrides=body.overrides,
+            day_templates=body.day_templates,
+        )
+        xlsx_bytes = build_special_plan_xlsx(
+            matrix,
+            company_name=settings.company_name,
+            title=body.title,
+            note=body.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"產生特別日 Excel 失敗：{exc}") from exc
+
+    fname = f"special-production-{body.start_date[:10]}-to-{body.end_date[:10]}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )

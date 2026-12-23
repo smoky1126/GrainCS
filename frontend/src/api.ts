@@ -22,6 +22,7 @@ import type {
   ProductionSheetResponse,
   ShopifyProductRecord,
   SkuRecord,
+  SpecialProductionPlan,
   StyleSampleRecord,
   SyncLogRecord,
   UserRole,
@@ -352,6 +353,64 @@ export const api = {
 
   listProductionAudit: () =>
     apiFetch<{ batches: ProductionAuditBatch[] }>('/api/production-qty/audit'),
+
+  listSpecialPlans: () =>
+    apiFetch<{ plans: SpecialProductionPlan[] }>('/api/production-qty/special-plans'),
+
+  saveSpecialPlan: (payload: {
+    id?: number | null
+    title: string
+    start_date: string
+    end_date: string
+    overrides: Record<string, Record<string, Record<string, number>>>
+    day_templates: Record<string, string>
+    note: string
+  }) =>
+    apiFetch<{ plan: SpecialProductionPlan }>('/api/production-qty/special-plans', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSpecialPlan: (planId: number) =>
+    apiFetch<{ ok: boolean; deleted_id: number }>(`/api/production-qty/special-plans/${planId}`, {
+      method: 'DELETE',
+    }),
+
+  exportSpecialPlanBlob: async (
+    format: 'pdf' | 'xlsx',
+    payload: {
+      title: string
+      start_date: string
+      end_date: string
+      overrides: Record<string, Record<string, Record<string, number>>>
+      day_templates: Record<string, string>
+      note: string
+      scope?: string
+    },
+  ): Promise<Blob> => {
+    const headers = new Headers({ 'Content-Type': 'application/json' })
+    if (devRoleOverride) {
+      headers.set('X-Dev-Role', devRoleOverride)
+    }
+    const url =
+      format === 'pdf'
+        ? '/api/production-qty/special-plans/export-pdf'
+        : '/api/production-qty/special-plans/export-xlsx'
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      redirect: 'manual',
+    })
+    if (res.type === 'opaqueredirect' || res.status === 0) {
+      triggerSessionExpiredReload()
+    }
+    if (!res.ok) {
+      const txt = await res.text()
+      throw new Error(txt || `HTTP ${res.status}`)
+    }
+    return res.blob()
+  },
 
   // ---------- Phase 3: Omnichannel AI Unified Inbox ----------
   getInboxMeta: () => apiFetch<InboxMetaResponse>('/api/inbox/meta'),

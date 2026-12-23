@@ -9,6 +9,7 @@ import {
   CloudRain,
   ExternalLink,
   History,
+  Keyboard,
   Layers,
   Loader2,
   RefreshCw,
@@ -21,10 +22,16 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api'
+import { SpecialProductionTab } from '../components/SpecialProductionTab'
 import { PageHeader, useToast } from '../components/ui'
 import type { DoughImpactRow, ProductionCellEditDiff } from '../types'
+import {
+  handleExcelGridKeyDown,
+  parseExcelClipboardBlock,
+  sanitizeGridNumericInput,
+} from '../utils/excelGridNav'
 
-type ViewMode = 'shop' | 'product' | 'next_week' | 'baked' | 'mentaiko'
+type ViewMode = 'shop' | 'special' | 'next_week' | 'product' | 'baked' | 'mentaiko'
 
 const WEEKDAY_KEYS = [
   { key: 'mon', label: '一' },
@@ -510,6 +517,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
             <div className="inline-flex flex-wrap rounded-xl border border-[#E7E1D8] bg-white p-0.5">
               {[
                 { id: 'shop' as const, label: '按分店編輯' },
+                { id: 'special' as const, label: '特別日臨時表' },
                 { id: 'next_week' as const, label: '下星期預覽' },
                 { id: 'product' as const, label: '跨 5 店單品對比' },
                 { id: 'baked' as const, label: '熟包落貨表' },
@@ -586,9 +594,15 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                     )
                   })}
                 </div>
-                <span className="text-xs text-stone-400 tabular-nums">
-                  共 {activeShopData.products.length} 項產品 · 生效日期：{activeShopData.effective_date || '今天'}
-                </span>
+                <div className="flex flex-wrap items-center gap-3 text-xs text-stone-400">
+                  <span className="hidden lg:inline-flex items-center gap-1 text-[11px] text-stone-500">
+                    <Keyboard className="h-3.5 w-3.5 text-amber-700" />
+                    Enter 下一行 · 方向鍵移動 · 支援 Excel 貼上
+                  </span>
+                  <span className="tabular-nums">
+                    共 {activeShopData.products.length} 項產品 · 生效日期：{activeShopData.effective_date || '今天'}
+                  </span>
+                </div>
               </div>
 
               {/* Sticky Header & Sticky Left Columns Table */}
@@ -615,7 +629,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E7E1D8]/60">
-                    {filteredShopProducts.map((prod) => (
+                    {filteredShopProducts.map((prod, rIdx) => (
                       <tr key={`${prod.row_num}-${prod.sku}`} className="group hover:bg-[#FAF8F5]">
                         <td className="sticky left-0 z-10 bg-white group-hover:bg-[#FAF8F5] py-2 px-4 font-mono font-semibold text-stone-600">
                           {prod.sku}
@@ -624,7 +638,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                           {prod.name}
                         </td>
                         <td className="py-2 px-3 text-[11px] text-stone-500">{prod.dough_name || '—'}</td>
-                        {visibleColumns.map((col) => {
+                        {visibleColumns.map((col, cIdx) => {
                           const cell = prod.cells[col.key]
                           const pKey = `${activeShop}!${cell.a1}`
                           const pending = pendingMap[pKey]
@@ -641,16 +655,50 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                               className={`py-1.5 px-1.5 text-center ${col.is_rain ? 'bg-sky-50/30' : ''}`}
                             >
                               <input
-                                type="number"
-                                min={0}
-                                step="any"
+                                type="text"
+                                inputMode="decimal"
+                                data-grid="prod-shop"
+                                data-r={rIdx}
+                                data-c={cIdx}
                                 disabled={cell.locked}
                                 value={displayVal}
-                                onWheel={(e) => e.currentTarget.blur()}
-                                onChange={(e) =>
-                                  handleCellChange(activeShop, cell.a1, cell.value, e.target.value)
+                                onFocus={(e) => e.currentTarget.select()}
+                                onKeyDown={(e) =>
+                                  handleExcelGridKeyDown(
+                                    e,
+                                    'prod-shop',
+                                    rIdx,
+                                    cIdx,
+                                    filteredShopProducts.length,
+                                    visibleColumns.length,
+                                  )
                                 }
-                                className={`no-spinner w-14 rounded-lg border px-1.5 py-1 text-center text-xs font-semibold tabular-nums focus:outline-none transition-colors ${
+                                onPaste={(e) => {
+                                  const block = parseExcelClipboardBlock(e.clipboardData.getData('text'))
+                                  if (!block) return
+                                  e.preventDefault()
+                                  block.forEach((pRow, dr) => {
+                                    const targetProd = filteredShopProducts[rIdx + dr]
+                                    if (!targetProd) return
+                                    pRow.forEach((pVal, dc) => {
+                                      const targetCol = visibleColumns[cIdx + dc]
+                                      if (!targetCol) return
+                                      const tCell = targetProd.cells[targetCol.key]
+                                      if (!tCell || tCell.locked) return
+                                      const clean = sanitizeGridNumericInput(pVal)
+                                      if (clean !== null) {
+                                        handleCellChange(activeShop, tCell.a1, tCell.value, clean)
+                                      }
+                                    })
+                                  })
+                                }}
+                                onChange={(e) => {
+                                  const clean = sanitizeGridNumericInput(e.target.value)
+                                  if (clean !== null) {
+                                    handleCellChange(activeShop, cell.a1, cell.value, clean)
+                                  }
+                                }}
+                                className={`w-14 rounded-lg border px-1.5 py-1 text-center text-xs font-semibold tabular-nums focus:outline-none transition-colors ${
                                   cell.locked
                                     ? 'bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed'
                                     : isDirty
@@ -727,7 +775,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E7E1D8]/70">
-                    {sheet.shop_order.map((sc) => {
+                    {sheet.shop_order.map((sc, rIdx) => {
                       const prod = sheet.shops[sc].products.find((p) => p.sku === selectedProductSku)
                       if (!prod) {
                         return (
@@ -742,7 +790,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                       return (
                         <tr key={sc} className="hover:bg-[#FAF8F5]/60">
                           <td className="py-2.5 px-4 font-bold text-stone-900">{sheet.shops[sc].shop_label}</td>
-                          {WEEKDAY_KEYS.map((w) => {
+                          {WEEKDAY_KEYS.map((w, cIdx) => {
                             const cell = prod.cells[w.key]
                             const pKey = `${sc}!${cell.a1}`
                             const pending = pendingMap[pKey]
@@ -755,13 +803,31 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                             return (
                               <td key={w.key} className="py-2 px-2 text-center">
                                 <input
-                                  type="number"
-                                  min={0}
+                                  type="text"
+                                  inputMode="decimal"
+                                  data-grid="prod-compare"
+                                  data-r={rIdx}
+                                  data-c={cIdx}
                                   disabled={cell.locked}
                                   value={displayVal}
-                                  onWheel={(e) => e.currentTarget.blur()}
-                                  onChange={(e) => handleCellChange(sc, cell.a1, cell.value, e.target.value)}
-                                  className={`no-spinner w-14 rounded-lg border px-1.5 py-1 text-center text-xs font-semibold tabular-nums focus:outline-none ${
+                                  onFocus={(e) => e.currentTarget.select()}
+                                  onKeyDown={(e) =>
+                                    handleExcelGridKeyDown(
+                                      e,
+                                      'prod-compare',
+                                      rIdx,
+                                      cIdx,
+                                      sheet.shop_order.length,
+                                      WEEKDAY_KEYS.length,
+                                    )
+                                  }
+                                  onChange={(e) => {
+                                    const clean = sanitizeGridNumericInput(e.target.value)
+                                    if (clean !== null) {
+                                      handleCellChange(sc, cell.a1, cell.value, clean)
+                                    }
+                                  }}
+                                  className={`w-14 rounded-lg border px-1.5 py-1 text-center text-xs font-semibold tabular-nums focus:outline-none ${
                                     pending !== undefined
                                       ? 'border-amber-600 bg-amber-50 text-amber-950 ring-2 ring-amber-200/80'
                                       : 'border-[#E7E1D8] bg-white text-stone-900 focus:border-amber-500'
@@ -782,10 +848,13 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
             </div>
           )}
 
+          {/* VIEW: SPECIAL DAY / HOLIDAY TEMPORARY SHEET */}
+          {viewMode === 'special' && <SpecialProductionTab sheet={sheet} />}
+
           {/* VIEW 3: 熟包落貨表 */}
           {viewMode === 'baked' && (
             <div className="p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {sheet.baked_dispatch.map((block) => (
+              {sheet.baked_dispatch.map((block, bIdx) => (
                 <div key={block.title} className="rounded-2xl border border-[#E7E1D8] overflow-hidden">
                   <div className="px-4 py-2.5 bg-[#FAF8F5] border-b border-[#E7E1D8] text-xs font-bold text-stone-800">
                     {block.title}
@@ -803,10 +872,10 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#E7E1D8]/50">
-                        {block.items.map((item) => (
+                        {block.items.map((item, rIdx) => (
                           <tr key={item.row_num}>
                             <td className="py-1.5 px-3 font-medium text-stone-800">{item.name}</td>
-                            {block.shops.map((sc) => {
+                            {block.shops.map((sc, cIdx) => {
                               const cell = item.cells[sc]
                               const pKey = `熟包落貨表!${cell.a1}`
                               const pending = pendingMap[pKey]
@@ -816,21 +885,38 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                                   : cell.value === null
                                     ? ''
                                     : String(cell.value)
+                              const gridKey = `baked-${bIdx}`
                               return (
                                 <td key={sc} className="py-1 px-1 text-center">
                                   {cell.raw.toLowerCase() === 'no input' && pending === undefined ? (
                                     <span className="text-[10px] text-stone-300">—</span>
                                   ) : (
                                     <input
-                                      type="number"
-                                      min={0}
+                                      type="text"
+                                      inputMode="decimal"
+                                      data-grid={gridKey}
+                                      data-r={rIdx}
+                                      data-c={cIdx}
                                       disabled={cell.locked}
                                       value={val}
-                                      onWheel={(e) => e.currentTarget.blur()}
-                                      onChange={(e) =>
-                                        handleCellChange('熟包落貨表', cell.a1, cell.value, e.target.value)
+                                      onFocus={(e) => e.currentTarget.select()}
+                                      onKeyDown={(e) =>
+                                        handleExcelGridKeyDown(
+                                          e,
+                                          gridKey,
+                                          rIdx,
+                                          cIdx,
+                                          block.items.length,
+                                          block.shops.length,
+                                        )
                                       }
-                                      className={`no-spinner w-12 rounded-md border px-1 py-0.5 text-center text-xs tabular-nums focus:outline-none ${
+                                      onChange={(e) => {
+                                        const clean = sanitizeGridNumericInput(e.target.value)
+                                        if (clean !== null) {
+                                          handleCellChange('熟包落貨表', cell.a1, cell.value, clean)
+                                        }
+                                      }}
+                                      className={`w-12 rounded-md border px-1 py-0.5 text-center text-xs tabular-nums focus:outline-none ${
                                         pending !== undefined
                                           ? 'border-amber-600 bg-amber-50 font-bold text-amber-950'
                                           : 'border-[#E7E1D8] bg-white text-stone-800 focus:border-amber-500'

@@ -425,6 +425,20 @@ export interface ProductionSheetResponse {
   gemini_model?: string
 }
 
+export interface SpecialProductionPlan {
+  id: number
+  title: string
+  start_date: string
+  end_date: string
+  overrides: Record<string, Record<string, Record<string, number>>>
+  day_templates: Record<string, string>
+  override_count: number
+  note: string
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
 export interface ProductionCellEditDiff {
   sheet_tab: string
   cell_a1: string
