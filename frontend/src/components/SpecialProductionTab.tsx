@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Calendar,
+  FileDown,
   FileSpreadsheet,
   Filter,
   Keyboard,
@@ -91,8 +92,22 @@ function getHkIsoOffset(offsetDays: number): string {
   return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
 }
 
+function addDaysIso(iso: string, delta: number): string {
+  const [y, m, d] = iso.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d + delta))
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
+}
+
 function fmtNum(v: number): string {
   return Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1)
+}
+
+function escHtml(s: string): string {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
 }
 
 interface SpecialProductionTabProps {
@@ -112,6 +127,8 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
   const [endDate, setEndDate] = useState<string>(defaultEnd)
   const [note, setNote] = useState<string>('')
   const [overrides, setOverrides] = useState<Record<string, Record<string, Record<string, number>>>>({})
+  // Keeps active typing string (so Backspace to empty stays blank until user types or blurs)
+  const [draftInputs, setDraftInputs] = useState<Record<string, string>>({})
   const [dayTemplates, setDayTemplates] = useState<Record<string, string>>({})
   const [activeScope, setActiveScope] = useState<string>(sheet.shop_order[0] || 'WC')
   const [searchTerm, setSearchTerm] = useState<string>('')
@@ -167,6 +184,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     setEndDate(plan.end_date)
     setNote(plan.note || '')
     setOverrides(plan.overrides || {})
+    setDraftInputs({})
     setDayTemplates(plan.day_templates || {})
     setChangedOnly(false)
     toast.info(`已開啟「${plan.title}」`)
@@ -179,6 +197,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     setEndDate(defaultEnd)
     setNote('')
     setOverrides({})
+    setDraftInputs({})
     setDayTemplates({})
     setChangedOnly(false)
   }
@@ -349,11 +368,11 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       r.name.toLowerCase().includes(q) ||
       r.dough.toLowerCase().includes(q)
 
-    const kfProductRows = Array.from(kfProducts.values()).filter(
-      (r) =>
-        (r.total > 0 || r.changedDays.some(Boolean)) &&
-        filterFn(r) &&
-        (!changedOnly || r.changedDays.some(Boolean)),
+    const allKfProductRows = Array.from(kfProducts.values()).filter(
+      (r) => r.total > 0 || r.changedDays.some(Boolean),
+    )
+    const kfProductRows = allKfProductRows.filter(
+      (r) => filterFn(r) && (!changedOnly || r.changedDays.some(Boolean)),
     )
     const kfDoughRows = Array.from(kfDoughs.values()).filter((d) => d.total > 0)
 
@@ -361,6 +380,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       shopMatrices,
       shopChangedCounts,
       totalChanges,
+      allKfProductRows,
       kfProductRows,
       kfDoughRows,
       kfDayTotals,
@@ -369,9 +389,20 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     }
   }, [sheet, days, overrides, searchTerm, changedOnly])
 
-  const setSpecialCell = (shopCode: string, iso: string, itemKey: string, baseQty: number, raw: string) => {
+  const setSpecialCell = (
+    shopCode: string,
+    iso: string,
+    itemKey: string,
+    baseQty: number,
+    raw: string,
+    fromPaste = false,
+  ) => {
     const clean = sanitizeGridNumericInput(raw)
     if (clean === null) return
+    const draftKey = `${shopCode}|${iso}|${itemKey}`
+    if (!fromPaste) {
+      setDraftInputs((prev) => ({ ...prev, [draftKey]: clean }))
+    }
     setOverrides((prev) => {
       const next = { ...prev }
       const shopMap = { ...(next[shopCode] || {}) }
@@ -404,10 +435,21 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     })
   }
 
+  const clearDraftKey = (shopCode: string, iso: string, itemKey: string) => {
+    const draftKey = `${shopCode}|${iso}|${itemKey}`
+    setDraftInputs((prev) => {
+      if (!(draftKey in prev)) return prev
+      const copy = { ...prev }
+      delete copy[draftKey]
+      return copy
+    })
+  }
+
   const scaleActiveShop = (factor: number) => {
     if (activeScope === '3F') return
     const mat = computed.shopMatrices[activeScope]
     if (!mat) return
+    setDraftInputs({})
     setOverrides((prev) => {
       const next = { ...prev }
       const shopMap: Record<string, Record<string, number>> = { ...(next[activeScope] || {}) }
@@ -428,11 +470,12 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       return next
     })
     const pct = Math.round((factor - 1) * 100)
-    toast.info(`已將 ${sheet.shops[activeScope]?.shop_label} 全店基準量調整 ${pct > 0 ? `+${pct}%` : `${pct}%`}（可再微調個別項目）`)
+    toast.info(`已將 ${sheet.shops[activeScope]?.shop_label} 全店基準量調整 ${pct > 0 ? `+${pct}%` : `${pct}%`}`)
   }
 
   const resetActiveShop = () => {
     if (activeScope === '3F') return
+    setDraftInputs({})
     setOverrides((prev) => {
       const next = { ...prev }
       delete next[activeScope]
@@ -441,9 +484,193 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     toast.info(`已還原 ${sheet.shops[activeScope]?.shop_label} 為常規數字`)
   }
 
-  const handleExport = async (format: 'pdf' | 'xlsx', scope = 'all') => {
+  /**
+   * 100% browser-native, popup-blocker-proof hard-copy print sheet (3/F + 5 shops).
+   * Opens synchronously inside the click handler with exact A4 page breaks & crisp HK Chinese fonts.
+   */
+  const handleInstantPrint = (scope: 'all' | '3f' | string) => {
     if (dateRangeInfo.error || days.length === 0) {
-      toast.error(dateRangeInfo.error || '請先選擇有效日期')
+      toast.error(dateRangeInfo.error || '請先揀有效日期')
+      return
+    }
+    const win = window.open('', '_blank')
+    if (!win) {
+      toast.error('瀏覽器封鎖了新分頁，請允許彈出視窗或改按「下載 PDF」')
+      return
+    }
+
+    const planTitle = title.trim() || `特別日落貨表 (${startDate} ~ ${endDate})`
+    const dateRangeStr = days.length === 1 ? days[0].iso : `${startDate} ～ ${endDate}`
+    const printedAt = new Intl.DateTimeFormat('zh-HK', {
+      timeZone: 'Asia/Hong_Kong',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date())
+    const isLandscape = days.length > 4
+    const scopeUp = scope.toUpperCase()
+
+    const pagesHtml: string[] = []
+
+    const dayHeadersHtml = days
+      .map(
+        (d) =>
+          `<th>${escHtml(d.shortDate)} (${escHtml(d.dowLabel)})${
+            d.holiday ? `<div class="hol">${escHtml(d.holiday)}</div>` : ''
+          }</th>`,
+      )
+      .join('')
+
+    // Page 1: 3/F Central Kitchen
+    if (scopeUp === 'ALL' || scopeUp === '3F') {
+      const doughRowsHtml = computed.kfDoughRows
+        .map((dr) => {
+          const tds = dr.qtys
+            .map((q, idx) => {
+              const diff = Math.round((q - dr.baseQtys[idx]) * 10) / 10
+              const chg = Math.abs(diff) > 1e-6
+              return `<td class="${chg ? 'chg' : ''}">${fmtNum(q)}${chg ? '*' : ''}</td>`
+            })
+            .join('')
+          return `<tr><td class="left bold">${escHtml(dr.dough)}</td>${tds}<td class="right bold">${fmtNum(dr.total)}</td></tr>`
+        })
+        .join('')
+
+      const prodRowsHtml = computed.allKfProductRows
+        .map((pr) => {
+          const tds = pr.qtys
+            .map((q, idx) => {
+              const chg = pr.changedDays[idx]
+              return `<td class="${chg ? 'chg' : ''}">${q > 0 || chg ? `${fmtNum(q)}${chg ? '*' : ''}` : '-'}</td>`
+            })
+            .join('')
+          return `<tr><td class="mono">${escHtml(pr.sku)}</td><td class="left bold">${escHtml(pr.name)}</td><td class="left muted">${escHtml(pr.dough)}</td>${tds}<td class="right bold">${fmtNum(pr.total)}</td></tr>`
+        })
+        .join('')
+
+      const totalTds = computed.kfDayTotals.map((t) => `<td>${fmtNum(t)}</td>`).join('')
+
+      pagesHtml.push(`
+        <section class="page">
+          <div class="banner">3/F 廚房生產總表 ｜ ${escHtml(planTitle)}</div>
+          <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 全線 ${sheet.shop_order.length} 店合計：${fmtNum(computed.kfGrandTotal)} 件 ｜ 列印：${escHtml(printedAt)}</div>
+          ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+          <h3>一、3/F 麵團數量匯總表（全線 5 店合計）</h3>
+          <table>
+            <thead><tr><th class="left">麵團名稱</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+            <tbody>${doughRowsHtml}</tbody>
+          </table>
+          <h3>二、3/F 全線熟包生產總數表（5 店合計）</h3>
+          <table>
+            <thead><tr><th>SKU</th><th class="left">產品名稱</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+            <tbody>${prodRowsHtml}</tbody>
+            <tfoot><tr><td colspan="3" class="left">全線每日總件數</td>${totalTds}<td class="right">${fmtNum(computed.kfGrandTotal)}</td></tr></tfoot>
+          </table>
+          <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。</div>
+        </section>
+      `)
+    }
+
+    // Pages 2..6: One clean page per shop
+    const targetShops =
+      scopeUp === 'ALL'
+        ? sheet.shop_order
+        : sheet.shop_order.filter((s) => s.toUpperCase() === scopeUp)
+
+    for (const sc of targetShops) {
+      const mat = computed.shopMatrices[sc]
+      const shopInfo = sheet.shops[sc]
+      if (!mat || !shopInfo) continue
+
+      const rowsHtml = mat.rows
+        .filter((r) => r.total > 0 || r.hasChange)
+        .map((row) => {
+          const tds = row.cells
+            .map(
+              (c) =>
+                `<td class="${c.changed ? 'chg' : ''}">${c.qty > 0 || c.changed ? `${fmtNum(c.qty)}${c.changed ? '*' : ''}` : '-'}</td>`,
+            )
+            .join('')
+          return `<tr><td class="mono">${escHtml(row.sku)}</td><td class="left bold">${escHtml(row.name)}</td><td class="left muted">${escHtml(row.dough)}</td>${tds}<td class="right bold">${fmtNum(row.total)}</td></tr>`
+        })
+        .join('')
+
+      const totalTds = mat.dayTotals.map((t) => `<td>${fmtNum(t)}</td>`).join('')
+      const chgCount = computed.shopChangedCounts[sc] || 0
+
+      pagesHtml.push(`
+        <section class="page">
+          <div class="banner">分店落貨表 — ${escHtml(shopInfo.shop_label)} ｜ ${escHtml(planTitle)}</div>
+          <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 本店總計：${fmtNum(mat.grandTotal)} 件 ｜ 臨時調整 ${chgCount} 格 ｜ 列印：${escHtml(printedAt)}</div>
+          ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+          <table>
+            <thead><tr><th>SKU</th><th class="left">產品名稱</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+            <tbody>${rowsHtml}</tbody>
+            <tfoot><tr><td colspan="3" class="left">${escHtml(shopInfo.shop_label)} 每日合計</td>${totalTds}<td class="right">${fmtNum(mat.grandTotal)}</td></tr></tfoot>
+          </table>
+          <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。</div>
+        </section>
+      `)
+    }
+
+    const html = `<!doctype html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8" />
+  <title>${escHtml(planTitle)}</title>
+  <style>
+    @page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: 10mm; }
+    * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    body { margin: 0; font-family: "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", sans-serif; color: #1c1917; font-size: 11px; background: #fff; }
+    .toolbar { position: sticky; top: 0; background: #292524; color: #fff; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .toolbar button { background: #b45309; color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; font-weight: 700; cursor: pointer; font-size: 12px; }
+    .page { padding: 12px 16px; page-break-after: always; }
+    .page:last-child { page-break-after: auto; }
+    .banner { background: #292524; color: #fff; font-weight: 700; font-size: 14px; padding: 7px 10px; border-radius: 4px; }
+    .meta { margin: 6px 0 8px; color: #57534e; font-size: 10.5px; }
+    .note { background: #fef3c7; border: 1px solid #f59e0b; color: #78350f; padding: 6px 10px; border-radius: 4px; margin-bottom: 8px; font-weight: 600; }
+    h3 { margin: 10px 0 5px; font-size: 12px; color: #92400e; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+    th, td { border: 1px solid #d6d3d1; padding: 3.5px 6px; text-align: center; }
+    th { background: #f5f0e8; font-weight: 700; font-size: 10.5px; }
+    td.left, th.left { text-align: left; }
+    td.right, th.right { text-align: right; }
+    td.mono { font-family: ui-monospace, monospace; color: #57534e; font-size: 10px; width: 58px; }
+    td.bold { font-weight: 700; }
+    td.muted { color: #57534e; font-size: 10px; }
+    td.chg { background: #fef3c7; color: #78350f; font-weight: 800; }
+    tfoot td { background: #f5f0e8; font-weight: 800; border-top: 2px solid #a8a29e; }
+    .hol { font-size: 9px; color: #be123c; font-weight: 700; }
+    .foot { font-size: 10px; color: #78716c; margin-top: 4px; }
+    @media print { .toolbar { display: none !important; } .page { padding: 0; } }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 份表格，可選列印機或另存為 PDF）</span>
+    <button onclick="window.print()">立即列印 / 另存 PDF</button>
+  </div>
+  ${pagesHtml.join('\n')}
+  <script>window.addEventListener('load', function(){ setTimeout(function(){ window.print(); }, 250); });</script>
+</body>
+</html>`
+
+    win.document.open()
+    win.document.write(html)
+    win.document.close()
+    toast.success(
+      scopeUp === 'ALL'
+        ? `已開啟全套列印頁（3/F + ${targetShops.length} 間分店，可直接列印或另存 PDF）`
+        : `已開啟 ${scopeUp === '3F' ? '3/F 總表' : scopeUp} 列印頁`,
+    )
+  }
+
+  /** Direct file download (never blocked by browser popup blockers). */
+  const handleDownloadFile = async (format: 'pdf' | 'xlsx', scope = 'all') => {
+    if (dateRangeInfo.error || days.length === 0) {
+      toast.error(dateRangeInfo.error || '請先揀有效日期')
       return
     }
     const key = `${format}:${scope}`
@@ -459,25 +686,23 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         scope,
       })
       const blobUrl = URL.createObjectURL(blob)
-      if (format === 'pdf') {
-        window.open(blobUrl, '_blank', 'noopener,noreferrer')
-        toast.success(
-          scope === 'all'
-            ? '已開啟全套可列印 PDF（第 1 頁 3/F 總表，其後每間分店獨立 1 頁）'
-            : `已開啟 ${scope === '3f' ? '3/F 總表' : scope} 可列印 PDF`,
-        )
-      } else {
-        const a = document.createElement('a')
-        a.href = blobUrl
-        a.download = `特別日落貨表_${startDate}_${endDate}.xlsx`
-        document.body.appendChild(a)
-        a.click()
-        a.remove()
-        toast.success('已下載 Excel 檔案（含 3F_總表及 5 間分店工作表）')
-      }
+      const a = document.createElement('a')
+      a.href = blobUrl
+      a.download =
+        format === 'pdf'
+          ? `特別日落貨表_${startDate}_${endDate}_${scope}.pdf`
+          : `特別日落貨表_${startDate}_${endDate}.xlsx`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      toast.success(
+        format === 'pdf'
+          ? '已下載全套 PDF 檔案（3/F 總表 + 5 間分店）'
+          : '已下載 Excel 檔案（含 3F_總表及 5 間分店工作表）',
+      )
       window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000)
     } catch (err) {
-      toast.error(`匯出失敗：${err instanceof Error ? err.message : String(err)}`)
+      toast.error(`下載失敗：${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setExporting(null)
     }
@@ -496,7 +721,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       <div className="px-5 py-2.5 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900">
         <span className="inline-flex items-center gap-1.5 font-semibold">
           <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0" />
-          這裡只做「節日／特別日臨時表」，點改都<strong>唔會影響</strong>平時嘅常規 Google Sheet；改完直接按「列印全套 PDF」派比 3/F 同各分店！
+          這裡只做「節日／特別日臨時表」，點改都<strong>唔會影響</strong>平時嘅常規 Google Sheet；改完直接按「一鍵列印」派比 3/F 同各分店！
         </span>
         {savedPlans.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
@@ -550,13 +775,39 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         )}
       </div>
 
-      {/* STEP 1 & STEP 3: Simple 2-Row Setup & Print Header */}
+      {/* STEP 1 & STEP 3: Simple Setup + Print/Export Bar */}
       <div className="p-5 bg-white space-y-4">
-        <div className="flex items-center gap-2 text-xs font-bold text-stone-900">
-          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-700 text-[11px] font-bold text-white">
-            1
-          </span>
-          <span>揀特別日期及標題（系統會自動預填常規數字及香港紅日）</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold text-stone-900">
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-700 text-[11px] font-bold text-white">
+              1
+            </span>
+            <span>揀特別日期及標題（自動預填常規數字及香港紅日）</span>
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px]">
+            <span className="text-stone-400">快速日期：</span>
+            <button
+              type="button"
+              onClick={() => setEndDate(startDate)}
+              className="rounded-lg border border-[#E7E1D8] bg-[#FAF8F5] px-2 py-0.5 font-semibold text-stone-700 hover:bg-amber-50"
+            >
+              只做單日
+            </button>
+            <button
+              type="button"
+              onClick={() => setEndDate(addDaysIso(startDate, 2))}
+              className="rounded-lg border border-[#E7E1D8] bg-[#FAF8F5] px-2 py-0.5 font-semibold text-stone-700 hover:bg-amber-50"
+            >
+              連續 3 日
+            </button>
+            <button
+              type="button"
+              onClick={() => setEndDate(addDaysIso(startDate, 6))}
+              className="rounded-lg border border-[#E7E1D8] bg-[#FAF8F5] px-2 py-0.5 font-semibold text-stone-700 hover:bg-amber-50"
+            >
+              連續 7 日
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
@@ -611,12 +862,46 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
             </span>
             <button
               type="button"
-              disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
-              onClick={() => handleExport('pdf', 'all')}
+              disabled={Boolean(dateRangeInfo.error)}
+              onClick={() => handleInstantPrint('all')}
               className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-amber-800 disabled:opacity-50 transition-colors"
             >
-              {exporting === 'pdf:all' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Printer className="h-3.5 w-3.5" />}
-              一鍵列印全套 PDF（3/F + 5 間分店）
+              <Printer className="h-3.5 w-3.5" />
+              一鍵列印全套紙本（3/F + 5 間分店）
+            </button>
+
+            <button
+              type="button"
+              disabled={Boolean(dateRangeInfo.error)}
+              onClick={() => handleInstantPrint(activeScope === '3F' ? '3f' : activeScope)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 transition-colors"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              只印 {activeScope === '3F' ? '3/F' : activeScope}
+            </button>
+
+            <button
+              type="button"
+              disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
+              onClick={() => handleDownloadFile('pdf', 'all')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
+            >
+              {exporting === 'pdf:all' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5 text-amber-700" />}
+              下載 PDF
+            </button>
+
+            <button
+              type="button"
+              disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
+              onClick={() => handleDownloadFile('xlsx', 'all')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 transition-colors"
+            >
+              {exporting === 'xlsx:all' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+              )}
+              下載 Excel
             </button>
 
             <button
@@ -628,30 +913,6 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
               {saveMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
               {activePlanId ? '更新草稿' : '儲存草稿'}
             </button>
-
-            <button
-              type="button"
-              disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
-              onClick={() => handleExport('pdf', activeScope === '3F' ? '3f' : activeScope)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
-            >
-              <Printer className="h-3.5 w-3.5 text-amber-700" />
-              只印 {activeScope === '3F' ? '3/F' : activeScope}
-            </button>
-
-            <button
-              type="button"
-              disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
-              onClick={() => handleExport('xlsx', 'all')}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 transition-colors"
-            >
-              {exporting === 'xlsx:all' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-              )}
-              下載 Excel
-            </button>
           </div>
 
           <div className="flex items-center gap-2 text-xs">
@@ -661,7 +922,10 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
             {computed.totalChanges > 0 && (
               <button
                 type="button"
-                onClick={() => setOverrides({})}
+                onClick={() => {
+                  setOverrides({})
+                  setDraftInputs({})
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E7E1D8] px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100"
               >
                 <RotateCcw className="h-3 w-3" /> 全部重設
@@ -717,7 +981,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                   }`}
                 >
                   <Layers className="h-3.5 w-3.5" />
-                  查看 3/F 廚房總表
+                  查看 3/F 廚房總表 ({fmtNum(computed.kfGrandTotal)} 件)
                 </button>
               </div>
 
@@ -747,7 +1011,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
               </div>
             </div>
 
-            {/* Quick Helpers Row (Keyboard Hint + 1-Click Bulk Scale for Active Shop) */}
+            {/* Quick Helpers Row */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
               <span className="inline-flex items-center gap-1.5">
                 <Keyboard className="h-3.5 w-3.5 text-amber-700" />
@@ -984,13 +1248,16 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                           </td>
                           <td className="py-2 px-3 text-[11px] text-stone-500">{row.dough}</td>
                           {row.cells.map((cell, cIdx) => {
+                            const draftKey = `${activeScope}|${cell.iso}|${row.key}`
                             const ovRaw = overrides[activeScope]?.[cell.iso]?.[row.key]
                             const displayVal =
-                              ovRaw !== undefined
-                                ? fmtNum(ovRaw)
-                                : cell.baseQty > 0
-                                  ? fmtNum(cell.baseQty)
-                                  : ''
+                              draftKey in draftInputs
+                                ? draftInputs[draftKey]
+                                : ovRaw !== undefined
+                                  ? fmtNum(ovRaw)
+                                  : cell.baseQty > 0
+                                    ? fmtNum(cell.baseQty)
+                                    : ''
                             return (
                               <td key={cell.iso} className="py-1.5 px-1.5 text-center">
                                 <div className="flex flex-col items-center">
@@ -1003,6 +1270,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                                     value={displayVal}
                                     placeholder="0"
                                     onFocus={(e) => e.currentTarget.select()}
+                                    onBlur={() => clearDraftKey(activeScope, cell.iso, row.key)}
                                     onKeyDown={(e) =>
                                       handleExcelGridKeyDown(
                                         e,
@@ -1031,6 +1299,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                                             targetRow.key,
                                             targetCell.baseQty,
                                             pVal,
+                                            true,
                                           )
                                         })
                                       })

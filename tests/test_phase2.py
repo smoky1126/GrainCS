@@ -452,6 +452,17 @@ def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_pa
     assert r_pdf_3f.status_code == 200
     assert r_pdf_3f.content.startswith(b"%PDF-")
 
+    # 4b. Verify 14-day landscape PDF renders cleanly with emoji in note stripped safely
+    long_payload = {
+        **payload,
+        "start_date": "2026-12-20",
+        "end_date": "2027-01-02",
+        "note": "🎄 聖誕及新年 14 日特別排班",
+    }
+    r_pdf_14 = client.post("/api/production-qty/special-plans/export-pdf", json={**long_payload, "scope": "all"})
+    assert r_pdf_14.status_code == 200
+    assert r_pdf_14.content.startswith(b"%PDF-")
+
     # 5. Export multi-tab Excel (.xlsx) and verify 3F_總表 + all shop sheets exist
     r_xlsx = client.post("/api/production-qty/special-plans/export-xlsx", json=payload)
     assert r_xlsx.status_code == 200

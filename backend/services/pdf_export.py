@@ -7,23 +7,7 @@ from typing import Any
 
 from fpdf import FPDF
 
-_CJK_FONT_CANDIDATES = [
-    # Linux (fonts-noto-cjk)
-    Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-    Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
-    Path("/usr/share/fonts/opentype/noto/NotoSansTC-Regular.otf"),
-    # Windows
-    Path(r"C:\Windows\Fonts\msjh.ttc"),
-    Path(r"C:\Windows\Fonts\kaiu.ttf"),
-    Path(r"C:\Windows\Fonts\mingliu.ttc"),
-]
-
-
-def _find_cjk_font() -> Path | None:
-    for candidate in _CJK_FONT_CANDIDATES:
-        if candidate.is_file():
-            return candidate
-    return None
+from backend.services.special_plan_service import _load_cjk_font_into_pdf, _pdf_safe_text
 
 
 def build_daily_kitchen_pdf(
@@ -38,12 +22,7 @@ def build_daily_kitchen_pdf(
     pdf.set_auto_page_break(auto=True, margin=12)
     pdf.add_page()
 
-    font_path = _find_cjk_font()
-    if font_path:
-        pdf.add_font("CJK", "", str(font_path))
-        font_family = "CJK"
-    else:
-        font_family = "Helvetica"
+    font_family = _load_cjk_font_into_pdf(pdf) or "Helvetica"
 
     pdf.set_font(font_family, "", 16)
     pdf.cell(0, 9, f"{company_name} — Kitchen Order Sheet ({target_date})", new_x="LMARGIN", new_y="NEXT")

@@ -407,6 +407,16 @@ export const api = {
     }
     if (!res.ok) {
       const txt = await res.text()
+      try {
+        const parsed = JSON.parse(txt) as { detail?: unknown }
+        if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
+          throw new Error(parsed.detail.trim())
+        }
+      } catch (e) {
+        if (e instanceof Error && e.message && !e.message.startsWith('Unexpected')) {
+          throw e
+        }
+      }
       throw new Error(txt || `HTTP ${res.status}`)
     }
     return res.blob()
