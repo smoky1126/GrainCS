@@ -509,10 +509,24 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       hour: '2-digit',
       minute: '2-digit',
     }).format(new Date())
-    const isLandscape = days.length > 4
+    const isLandscape = days.length > 5
     const scopeUp = scope.toUpperCase()
 
     const pagesHtml: string[] = []
+    const targetShops =
+      scopeUp === 'ALL'
+        ? sheet.shop_order
+        : sheet.shop_order.filter((s) => s.toUpperCase() === scopeUp)
+    const include3f = scopeUp === 'ALL' || scopeUp === '3F'
+    const totalPages = (include3f ? 2 : 0) + targetShops.length
+    let pageNo = 0
+
+    const densityClass = (rowCount: number): string => {
+      if (rowCount > 52) return 'dense-xl'
+      if (rowCount > 40) return 'dense-lg'
+      if (rowCount > 28) return 'dense-md'
+      return ''
+    }
 
     const dayHeadersHtml = days
       .map(
@@ -523,8 +537,8 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       )
       .join('')
 
-    // Page 1: 3/F Central Kitchen
-    if (scopeUp === 'ALL' || scopeUp === '3F') {
+    // Page 1 & 2: 3/F Central Kitchen (split cleanly into 1-page Dough + 1-page All-Shop Products)
+    if (include3f) {
       const doughRowsHtml = computed.kfDoughRows
         .map((dr) => {
           const tds = dr.qtys
@@ -552,19 +566,29 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 
       const totalTds = computed.kfDayTotals.map((t) => `<td>${fmtNum(t)}</td>`).join('')
 
+      pageNo += 1
       pagesHtml.push(`
-        <section class="page">
-          <div class="banner">3/F 廚房生產總表 ｜ ${escHtml(planTitle)}</div>
+        <section class="page ${densityClass(computed.kfDoughRows.length)}">
+          <div class="banner"><span>3/F 廚房 — 麵團數量匯總表 ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
           <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 全線 ${sheet.shop_order.length} 店合計：${fmtNum(computed.kfGrandTotal)} 件 ｜ 列印：${escHtml(printedAt)}</div>
           ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-          <h3>一、3/F 麵團數量匯總表（全線 5 店合計）</h3>
           <table>
             <thead><tr><th class="left">麵團名稱</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
             <tbody>${doughRowsHtml}</tbody>
+            <tfoot><tr><td class="left">全線每日總件數</td>${totalTds}<td class="right">${fmtNum(computed.kfGrandTotal)}</td></tr></tfoot>
           </table>
-          <h3>二、3/F 全線熟包生產總數表（5 店合計）</h3>
+          <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量（已加總全部 5 間分店）。</div>
+        </section>
+      `)
+
+      pageNo += 1
+      pagesHtml.push(`
+        <section class="page ${densityClass(computed.allKfProductRows.length)}">
+          <div class="banner"><span>3/F 廚房 — 全線熟包生產總數表 ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+          <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 全線 ${sheet.shop_order.length} 店合計：${fmtNum(computed.kfGrandTotal)} 件 ｜ 列印：${escHtml(printedAt)}</div>
+          ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
           <table>
-            <thead><tr><th>SKU</th><th class="left">產品名稱</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+            <thead><tr><th>SKU</th><th class="left">項目</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
             <tbody>${prodRowsHtml}</tbody>
             <tfoot><tr><td colspan="3" class="left">全線每日總件數</td>${totalTds}<td class="right">${fmtNum(computed.kfGrandTotal)}</td></tr></tfoot>
           </table>
@@ -573,19 +597,14 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       `)
     }
 
-    // Pages 2..6: One clean page per shop
-    const targetShops =
-      scopeUp === 'ALL'
-        ? sheet.shop_order
-        : sheet.shop_order.filter((s) => s.toUpperCase() === scopeUp)
-
+    // Dedicated Single-Page Handout per Retail Shop (exact 1 page per shop!)
     for (const sc of targetShops) {
       const mat = computed.shopMatrices[sc]
       const shopInfo = sheet.shops[sc]
       if (!mat || !shopInfo) continue
 
-      const rowsHtml = mat.rows
-        .filter((r) => r.total > 0 || r.hasChange)
+      const activeShopRows = mat.rows.filter((r) => r.total > 0 || r.hasChange)
+      const rowsHtml = activeShopRows
         .map((row) => {
           const tds = row.cells
             .map(
@@ -600,13 +619,14 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       const totalTds = mat.dayTotals.map((t) => `<td>${fmtNum(t)}</td>`).join('')
       const chgCount = computed.shopChangedCounts[sc] || 0
 
+      pageNo += 1
       pagesHtml.push(`
-        <section class="page">
-          <div class="banner">分店落貨表 — ${escHtml(shopInfo.shop_label)} ｜ ${escHtml(planTitle)}</div>
+        <section class="page ${densityClass(activeShopRows.length)}">
+          <div class="banner"><span>分店落貨表 — ${escHtml(shopInfo.shop_label)} ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
           <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 本店總計：${fmtNum(mat.grandTotal)} 件 ｜ 臨時調整 ${chgCount} 格 ｜ 列印：${escHtml(printedAt)}</div>
           ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
           <table>
-            <thead><tr><th>SKU</th><th class="left">產品名稱</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+            <thead><tr><th>SKU</th><th class="left">項目</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
             <tbody>${rowsHtml}</tbody>
             <tfoot><tr><td colspan="3" class="left">${escHtml(shopInfo.shop_label)} 每日合計</td>${totalTds}<td class="right">${fmtNum(mat.grandTotal)}</td></tr></tfoot>
           </table>
@@ -621,35 +641,41 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
   <meta charset="utf-8" />
   <title>${escHtml(planTitle)}</title>
   <style>
-    @page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: 10mm; }
+    @page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: 8mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-    body { margin: 0; font-family: "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", sans-serif; color: #1c1917; font-size: 11px; background: #fff; }
-    .toolbar { position: sticky; top: 0; background: #292524; color: #fff; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    body { margin: 0; font-family: "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", sans-serif; color: #1c1917; font-size: 10.5px; background: #fff; }
+    .toolbar { position: sticky; top: 0; background: #292524; color: #fff; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; z-index: 10; }
     .toolbar button { background: #b45309; color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; font-weight: 700; cursor: pointer; font-size: 12px; }
-    .page { padding: 12px 16px; page-break-after: always; }
-    .page:last-child { page-break-after: auto; }
-    .banner { background: #292524; color: #fff; font-weight: 700; font-size: 14px; padding: 7px 10px; border-radius: 4px; }
-    .meta { margin: 6px 0 8px; color: #57534e; font-size: 10.5px; }
-    .note { background: #fef3c7; border: 1px solid #f59e0b; color: #78350f; padding: 6px 10px; border-radius: 4px; margin-bottom: 8px; font-weight: 600; }
-    h3 { margin: 10px 0 5px; font-size: 12px; color: #92400e; }
-    table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
-    th, td { border: 1px solid #d6d3d1; padding: 3.5px 6px; text-align: center; }
-    th { background: #f5f0e8; font-weight: 700; font-size: 10.5px; }
+    .page { padding: 12px 16px; break-after: page; page-break-after: always; }
+    .page:last-child { break-after: auto; page-break-after: auto; }
+    .banner { background: #292524; color: #fff; font-weight: 700; font-size: 13px; padding: 6px 10px; border-radius: 4px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .banner .pg { font-size: 10px; font-weight: 600; opacity: 0.9; white-space: nowrap; }
+    .meta { margin: 4px 0 6px; color: #57534e; font-size: 9.5px; }
+    .note { background: #fef3c7; border: 1px solid #f59e0b; color: #78350f; padding: 4px 8px; border-radius: 4px; margin-bottom: 6px; font-weight: 600; font-size: 9.5px; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 6px; }
+    th, td { border: 1px solid #d6d3d1; padding: 3px 5px; text-align: center; line-height: 1.2; }
+    th { background: #f5f0e8; font-weight: 700; font-size: 9.5px; }
     td.left, th.left { text-align: left; }
     td.right, th.right { text-align: right; }
-    td.mono { font-family: ui-monospace, monospace; color: #57534e; font-size: 10px; width: 58px; }
+    td.mono { font-family: ui-monospace, monospace; color: #57534e; font-size: 9px; width: 52px; }
     td.bold { font-weight: 700; }
-    td.muted { color: #57534e; font-size: 10px; }
+    td.muted { color: #57534e; font-size: 9px; }
     td.chg { background: #fef3c7; color: #78350f; font-weight: 800; }
     tfoot td { background: #f5f0e8; font-weight: 800; border-top: 2px solid #a8a29e; }
-    .hol { font-size: 9px; color: #be123c; font-weight: 700; }
-    .foot { font-size: 10px; color: #78716c; margin-top: 4px; }
+    .hol { font-size: 8.5px; color: #be123c; font-weight: 700; }
+    .foot { font-size: 9px; color: #78716c; margin-top: 2px; }
+    /* Auto-compact densities so 40-65 product shops always fit cleanly on 1 single A4 page */
+    .dense-md th, .dense-md td { padding: 2px 4px; font-size: 9.5px; }
+    .dense-lg th, .dense-lg td { padding: 1.5px 4px; font-size: 8.5px; line-height: 1.12; }
+    .dense-lg td.mono, .dense-lg td.muted { font-size: 8px; }
+    .dense-xl th, .dense-xl td { padding: 1px 3px; font-size: 7.8px; line-height: 1.08; }
+    .dense-xl td.mono, .dense-xl td.muted { font-size: 7.3px; }
     @media print { .toolbar { display: none !important; } .page { padding: 0; } }
   </style>
 </head>
 <body>
   <div class="toolbar">
-    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 份表格，可選列印機或另存為 PDF）</span>
+    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 頁獨立單張：3/F 兩頁 + 每間分店各 1 頁，直接列印即可派發）</span>
     <button onclick="window.print()">立即列印 / 另存 PDF</button>
   </div>
   ${pagesHtml.join('\n')}

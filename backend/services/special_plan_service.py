@@ -562,17 +562,20 @@ def build_special_plan_pdf(
     note: str = "",
     scope: str = "all",  # "all" | "3f" | shop_code (e.g. "WC")
 ) -> bytes:
-    """Render a crisp, hard-copy printable A4 PDF packet for 3/F and each retail shop."""
+    """Render a crisp, hard-copy printable A4 PDF packet where 3/F and EVERY retail shop
+    each fit cleanly on their own dedicated single A4 page (matching Excel Fit-to-1-Page).
+    """
     days = matrix["days"]
-    use_landscape = len(days) > 4
+    use_landscape = len(days) > 5
     pdf = FPDF(orientation="L" if use_landscape else "P", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=10)
+    pdf.set_margins(8, 8, 8)
+    pdf.set_auto_page_break(auto=False)
 
     font_family = _load_cjk_font_into_pdf(pdf)
     if not font_family:
         raise RuntimeError(
             "伺服器尚未安裝中文字型 (fonts-noto-cjk)，無法生成中文 PDF。"
-            "請在伺服器執行 sudo apt-get install -y fonts-noto-cjk，或先使用「一鍵列印紙本」/「下載 Excel」。"
+            "請在伺服器執行 sudo apt-get install -y fonts-noto-cjk，或先使用「一鍵列印全套紙本」/「下載 Excel」。"
         )
 
     page_w = pdf.w - pdf.l_margin - pdf.r_margin
@@ -580,191 +583,227 @@ def build_special_plan_pdf(
     date_range_str = (
         days[0]["iso"] if len(days) == 1 else f"{matrix['start_date']} ~ {matrix['end_date']}"
     )
-    clean_title = _pdf_safe_text(title, 60) or f"特別日臨時落貨表 ({date_range_str})"
-    clean_company = _pdf_safe_text(company_name, 40)
-    clean_note = _pdf_safe_text(note, 220)
+    clean_title = _pdf_safe_text(title, 56) or f"特別日臨時落貨表 ({date_range_str})"
+    clean_company = _pdf_safe_text(company_name, 36)
+    clean_note = _pdf_safe_text(note, 200)
     scope_clean = (scope or "all").strip().upper()
-    compact_font = 6.8 if len(days) > 7 else 7.5
+    n_days = len(days)
+    total_w = 15.0 if n_days > 7 else 17.0
+
+    target_shops = (
+        list(matrix["shop_order"])
+        if scope_clean == "ALL"
+        else [s for s in matrix["shop_order"] if s.upper() == scope_clean]
+    )
+    include_3f = scope_clean in {"ALL", "3F"}
+    total_handouts = (2 if include_3f else 0) + sum(
+        1 for sc in target_shops if matrix["shops"].get(sc)
+    )
+    handout_idx = 0
 
     def _draw_page_header(section_badge: str, subtitle: str) -> None:
+        nonlocal handout_idx
+        handout_idx += 1
         pdf.add_page()
         pdf.set_fill_color(41, 37, 36)
         pdf.set_text_color(255, 255, 255)
-        pdf.set_font(font_family, "", 13)
-        pdf.cell(page_w, 9, _pdf_safe_text(f"  {section_badge}  |  {clean_title}", 90), fill=True, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font(font_family, "", 12)
+        left_w = page_w - 32.0
+        pdf.cell(left_w, 8.2, _pdf_safe_text(f"  {section_badge}  |  {clean_title}", 82), fill=True)
+        pdf.set_font(font_family, "", 8.5)
+        pdf.cell(
+            32.0,
+            8.2,
+            f"第 {handout_idx}/{max(total_handouts, 1)} 頁  ",
+            fill=True,
+            align="R",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
 
         pdf.set_text_color(60, 55, 50)
-        pdf.set_font(font_family, "", 8.5)
+        pdf.set_font(font_family, "", 8)
         meta_line = _pdf_safe_text(
-            f"{clean_company}  |  日期：{date_range_str}（共 {len(days)} 日）  |  {subtitle}  |  列印：{printed_at}",
-            130,
+            f"{clean_company}  |  日期：{date_range_str}（共 {n_days} 日）  |  {subtitle}  |  列印：{printed_at}",
+            135,
         )
-        pdf.cell(page_w, 5.5, meta_line, new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(page_w, 5.0, meta_line, new_x="LMARGIN", new_y="NEXT")
 
         if clean_note:
             pdf.set_fill_color(254, 243, 199)
             pdf.set_text_color(120, 53, 15)
-            pdf.set_font(font_family, "", 8.5)
-            pdf.multi_cell(page_w, 5, f"特別指示：{clean_note}", border=1, fill=True)
-            pdf.ln(1.5)
+            pdf.set_font(font_family, "", 8)
+            pdf.multi_cell(page_w, 4.6, f"特別指示：{clean_note}", border=1, fill=True)
+            pdf.ln(1.2)
         else:
-            pdf.ln(1)
+            pdf.ln(0.8)
         pdf.set_text_color(20, 20, 20)
 
-    # Compute dynamic column widths safely for 1..14 days
-    total_w = 16.0 if len(days) > 7 else 18.0
-    n_days = len(days)
+    def _fit_row_metrics(num_data_rows: int, has_footer_note: bool = True) -> tuple[float, float, float]:
+        """Compute (header_h, row_h, font_size) so the entire table fits cleanly on 1 single A4 page."""
+        bottom_reserve = 7.5 if has_footer_note else 2.5
+        avail_h = max(40.0, (pdf.h - 8.0) - pdf.get_y() - bottom_reserve)
+        total_lines = max(num_data_rows, 1) + 2  # table header + data rows + daily total row
+        raw_row_h = avail_h / total_lines
+        row_h = min(5.4, max(2.6, raw_row_h))
+        header_h = min(6.2, max(3.6, row_h * 1.15))
+        # Adjust row_h slightly for the slightly taller header + total rows
+        if num_data_rows > 0:
+            row_h = min(5.4, max(2.5, (avail_h - header_h - header_h) / num_data_rows))
+        max_font = 6.8 if n_days > 7 else 8.0
+        font_sz = min(max_font, max(5.6, row_h * 1.55))
+        return header_h, row_h, font_sz
 
-    # 1. 3/F Central Kitchen Section (Dough Totals + Combined All-Shop Products)
-    if scope_clean in {"ALL", "3F"}:
+    # 1. 3/F Central Kitchen — Page 1: 3/F 麵團總量表 (standalone 1-page handout)
+    if include_3f:
         kf = matrix["kitchen_3f"]
         _draw_page_header(
-            "3/F 廚房生產總表",
+            "3/F 廚房 — 麵團數量匯總表",
             f"全線 {len(matrix['shop_order'])} 店合計：{_fmt_qty(kf['grand_total'])} 件（* = 特別日臨時調整）",
         )
 
-        # Table A: 3/F 麵團總數表
-        pdf.set_font(font_family, "", 10.5)
-        pdf.set_text_color(146, 64, 14)
-        pdf.cell(page_w, 6.5, "一、3/F 麵團數量匯總表（全線 5 店合計）", new_x="LMARGIN", new_y="NEXT")
-        pdf.set_text_color(20, 20, 20)
-
-        dough_name_w = min(52.0, max(32.0, page_w * 0.24))
+        dough_rows = kf["dough_rows"]
+        hdr_h, row_h, fsz = _fit_row_metrics(len(dough_rows), has_footer_note=True)
+        dough_name_w = min(56.0, max(34.0, page_w * 0.28))
         day_w = (page_w - dough_name_w - total_w) / max(n_days, 1)
 
         pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", compact_font)
-        pdf.cell(dough_name_w, 6.5, "麵團名稱", border=1, fill=True)
+        pdf.set_font(font_family, "", min(8.2, fsz + 0.3))
+        pdf.cell(dough_name_w, hdr_h, "麵團名稱", border=1, fill=True)
         for d in days:
-            lbl = f"{d['short_date']}({d['dow_label']})"
+            lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
             if d["holiday"]:
                 lbl += "*"
-            pdf.cell(day_w, 6.5, lbl, border=1, align="C", fill=True)
-        pdf.cell(total_w, 6.5, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(day_w, hdr_h, lbl, border=1, align="C", fill=True)
+        pdf.cell(total_w, hdr_h, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-        for dr in kf["dough_rows"]:
-            pdf.set_font(font_family, "", compact_font)
-            pdf.cell(dough_name_w, 5.8, _pdf_safe_text(dr["dough"], 20), border=1)
+        for dr in dough_rows:
+            pdf.set_font(font_family, "", fsz)
+            pdf.cell(dough_name_w, row_h, _pdf_safe_text(dr["dough"], 22), border=1)
             for idx, q in enumerate(dr["qtys"]):
                 changed = dr["changed_days"][idx]
                 if changed:
                     pdf.set_fill_color(254, 243, 199)
-                    pdf.cell(day_w, 5.8, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
+                    pdf.cell(day_w, row_h, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
                 else:
-                    pdf.cell(day_w, 5.8, _fmt_qty(q) or "-", border=1, align="C")
-            pdf.cell(total_w, 5.8, _fmt_qty(dr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+                    pdf.cell(day_w, row_h, _fmt_qty(q) or "-", border=1, align="C")
+            pdf.cell(total_w, row_h, _fmt_qty(dr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
 
-        pdf.ln(3.5)
+        pdf.set_fill_color(245, 240, 232)
+        pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
+        pdf.cell(dough_name_w, hdr_h, "全線每日總件數", border=1, fill=True)
+        for dtot in kf["day_totals"]:
+            pdf.cell(day_w, hdr_h, _fmt_qty(dtot), border=1, align="C", fill=True)
+        pdf.cell(total_w, hdr_h, _fmt_qty(kf["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-        # Table B: 3/F All-Shop Product Totals
-        pdf.set_font(font_family, "", 10.5)
-        pdf.set_text_color(146, 64, 14)
-        pdf.cell(page_w, 6.5, "二、3/F 全線熟包生產總數表（5 店合計）", new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1.5)
+        pdf.set_font(font_family, "", 7.2)
+        pdf.set_text_color(110, 100, 90)
+        pdf.cell(page_w, 4.5, "備註：黃底及 * 號代表此特別日臨時調整（已加總全部 5 間分店）。", new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(20, 20, 20)
 
+        # Page 2: 3/F 全線熟包生產總數表 (standalone 1-page handout)
+        _draw_page_header(
+            "3/F 廚房 — 全線熟包生產總數表",
+            f"全線 {len(matrix['shop_order'])} 店合計：{_fmt_qty(kf['grand_total'])} 件（* = 特別日臨時調整）",
+        )
+        prod_rows = kf["product_rows"]
+        hdr_h, row_h, fsz = _fit_row_metrics(len(prod_rows), has_footer_note=True)
         sku_w = 14.0
         dough_w = 22.0 if use_landscape else 19.0
-        day_w_prod = min(24.0, max(12.0, (page_w - sku_w - dough_w - total_w - 40.0) / max(n_days, 1)))
+        day_w_prod = min(24.0, max(11.0, (page_w - sku_w - dough_w - total_w - 42.0) / max(n_days, 1)))
         name_w = max(28.0, page_w - sku_w - dough_w - total_w - (day_w_prod * n_days))
 
-        def _draw_prod_header() -> None:
-            pdf.set_fill_color(245, 240, 232)
-            pdf.set_font(font_family, "", compact_font)
-            pdf.cell(sku_w, 6.2, "SKU", border=1, fill=True)
-            pdf.cell(name_w, 6.2, "產品名稱", border=1, fill=True)
-            pdf.cell(dough_w, 6.2, "麵團", border=1, fill=True)
-            for d in days:
-                pdf.cell(day_w_prod, 6.2, f"{d['short_date']}({d['dow_label']})", border=1, align="C", fill=True)
-            pdf.cell(total_w, 6.2, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_fill_color(245, 240, 232)
+        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
+        pdf.cell(sku_w, hdr_h, "SKU", border=1, fill=True)
+        pdf.cell(name_w, hdr_h, "項目", border=1, fill=True)
+        pdf.cell(dough_w, hdr_h, "麵團", border=1, fill=True)
+        for d in days:
+            lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
+            pdf.cell(day_w_prod, hdr_h, lbl, border=1, align="C", fill=True)
+        pdf.cell(total_w, hdr_h, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-        _draw_prod_header()
-        for pr in kf["product_rows"]:
-            if pdf.get_y() > pdf.h - 18:
-                pdf.add_page()
-                _draw_prod_header()
-            pdf.set_font(font_family, "", compact_font)
-            pdf.cell(sku_w, 5.4, _pdf_safe_text(pr["sku"], 8), border=1)
-            pdf.cell(name_w, 5.4, _pdf_safe_text(pr["name"], 22), border=1)
-            pdf.cell(dough_w, 5.4, _pdf_safe_text(pr["dough"], 10), border=1)
+        for pr in prod_rows:
+            pdf.set_font(font_family, "", fsz)
+            pdf.cell(sku_w, row_h, _pdf_safe_text(pr["sku"], 8), border=1)
+            pdf.cell(name_w, row_h, _pdf_safe_text(pr["name"], 24), border=1)
+            pdf.cell(dough_w, row_h, _pdf_safe_text(pr["dough"], 10), border=1)
             for idx, q in enumerate(pr["qtys"]):
                 if pr["changed_days"][idx]:
                     pdf.set_fill_color(254, 243, 199)
-                    pdf.cell(day_w_prod, 5.4, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
+                    pdf.cell(day_w_prod, row_h, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
                 else:
-                    pdf.cell(day_w_prod, 5.4, _fmt_qty(q) if q > 0 else "-", border=1, align="C")
-            pdf.cell(total_w, 5.4, _fmt_qty(pr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+                    pdf.cell(day_w_prod, row_h, _fmt_qty(q) if q > 0 else "-", border=1, align="C")
+            pdf.cell(total_w, row_h, _fmt_qty(pr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
 
-        # Grand total footer row
         pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", compact_font)
-        pdf.cell(sku_w + name_w + dough_w, 6.2, "全線每日總件數", border=1, fill=True)
+        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
+        pdf.cell(sku_w + name_w + dough_w, hdr_h, "全線每日總件數", border=1, fill=True)
         for dtot in kf["day_totals"]:
-            pdf.cell(day_w_prod, 6.2, _fmt_qty(dtot), border=1, align="C", fill=True)
-        pdf.cell(total_w, 6.2, _fmt_qty(kf["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(day_w_prod, hdr_h, _fmt_qty(dtot), border=1, align="C", fill=True)
+        pdf.cell(total_w, hdr_h, _fmt_qty(kf["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-    # 2. Dedicated Printable Page per Retail Shop
-    target_shops = (
-        matrix["shop_order"]
-        if scope_clean == "ALL"
-        else [s for s in matrix["shop_order"] if s.upper() == scope_clean]
-    )
+        pdf.ln(1.2)
+        pdf.set_font(font_family, "", 7.0)
+        pdf.set_text_color(110, 100, 90)
+        pdf.cell(page_w, 4.2, "備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_text_color(20, 20, 20)
+
+    # 2. Dedicated Single-Page Handout per Retail Shop (matching 分店熟包落貨表_v3 format)
     for sc in target_shops:
         sdata = matrix["shops"].get(sc)
         if not sdata:
             continue
         _draw_page_header(
             f"分店落貨表 — {sdata['shop_label']}",
-            f"本分店總計：{_fmt_qty(sdata['grand_total'])} 件 | 臨時調整 {sdata['changed_count']} 格（底色 + * 標示）",
+            f"本店合計：{_fmt_qty(sdata['grand_total'])} 件 | 臨時調整 {sdata['changed_count']} 格（底色 + * 標示）",
         )
 
+        active_rows = [r for r in sdata["rows"] if r["total"] > 0 or r["changed"]]
+        hdr_h, row_h, fsz = _fit_row_metrics(len(active_rows), has_footer_note=True)
         sku_w = 14.0
         dough_w = 22.0 if use_landscape else 19.0
-        day_w_shop = min(24.0, max(12.0, (page_w - sku_w - dough_w - total_w - 40.0) / max(n_days, 1)))
+        day_w_shop = min(24.0, max(11.0, (page_w - sku_w - dough_w - total_w - 42.0) / max(n_days, 1)))
         name_w = max(28.0, page_w - sku_w - dough_w - total_w - (day_w_shop * n_days))
 
-        def _draw_shop_header() -> None:
-            pdf.set_fill_color(245, 240, 232)
-            pdf.set_font(font_family, "", compact_font)
-            pdf.cell(sku_w, 6.2, "SKU", border=1, fill=True)
-            pdf.cell(name_w, 6.2, "產品名稱", border=1, fill=True)
-            pdf.cell(dough_w, 6.2, "麵團", border=1, fill=True)
-            for d in days:
-                pdf.cell(day_w_shop, 6.2, f"{d['short_date']}({d['dow_label']})", border=1, align="C", fill=True)
-            pdf.cell(total_w, 6.2, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_fill_color(245, 240, 232)
+        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
+        pdf.cell(sku_w, hdr_h, "SKU", border=1, fill=True)
+        pdf.cell(name_w, hdr_h, "項目", border=1, fill=True)
+        pdf.cell(dough_w, hdr_h, "麵團", border=1, fill=True)
+        for d in days:
+            lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
+            pdf.cell(day_w_shop, hdr_h, lbl, border=1, align="C", fill=True)
+        pdf.cell(total_w, hdr_h, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-        _draw_shop_header()
-        for row in sdata["rows"]:
-            if row["total"] <= 0 and not row["changed"]:
-                continue
-            if pdf.get_y() > pdf.h - 18:
-                pdf.add_page()
-                _draw_shop_header()
-            pdf.set_font(font_family, "", compact_font)
-            pdf.cell(sku_w, 5.4, _pdf_safe_text(row["sku"], 8), border=1)
-            pdf.cell(name_w, 5.4, _pdf_safe_text(row["name"], 24), border=1)
-            pdf.cell(dough_w, 5.4, _pdf_safe_text(row["dough"], 10), border=1)
+        for row in active_rows:
+            pdf.set_font(font_family, "", fsz)
+            pdf.cell(sku_w, row_h, _pdf_safe_text(row["sku"], 8), border=1)
+            pdf.cell(name_w, row_h, _pdf_safe_text(row["name"], 26), border=1)
+            pdf.cell(dough_w, row_h, _pdf_safe_text(row["dough"], 10), border=1)
             for dcell in row["days"]:
                 q = dcell["qty"]
                 if dcell["changed"]:
                     pdf.set_fill_color(254, 243, 199)
-                    pdf.cell(day_w_shop, 5.4, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
+                    pdf.cell(day_w_shop, row_h, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
                 else:
-                    pdf.cell(day_w_shop, 5.4, _fmt_qty(q) if q > 0 else "-", border=1, align="C")
-            pdf.cell(total_w, 5.4, _fmt_qty(row["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+                    pdf.cell(day_w_shop, row_h, _fmt_qty(q) if q > 0 else "-", border=1, align="C")
+            pdf.cell(total_w, row_h, _fmt_qty(row["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
 
         pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", compact_font)
-        pdf.cell(sku_w + name_w + dough_w, 6.2, _pdf_safe_text(f"{sdata['shop_label']} 每日合計", 24), border=1, fill=True)
+        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
+        pdf.cell(sku_w + name_w + dough_w, hdr_h, _pdf_safe_text(f"{sdata['shop_label']} 每日合計", 24), border=1, fill=True)
         for dtot in sdata["day_totals"]:
-            pdf.cell(day_w_shop, 6.2, _fmt_qty(dtot), border=1, align="C", fill=True)
-        pdf.cell(total_w, 6.2, _fmt_qty(sdata["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(day_w_shop, hdr_h, _fmt_qty(dtot), border=1, align="C", fill=True)
+        pdf.cell(total_w, hdr_h, _fmt_qty(sdata["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-        pdf.ln(2)
-        pdf.set_font(font_family, "", 7.5)
+        pdf.ln(1.2)
+        pdf.set_font(font_family, "", 7.0)
         pdf.set_text_color(110, 100, 90)
         pdf.cell(
             page_w,
-            5,
+            4.2,
             "備註：黃底及 * 號代表此特別日臨時調整之落貨量（不影響常規每週落貨表）。",
             new_x="LMARGIN",
             new_y="NEXT",
@@ -801,11 +840,11 @@ def build_special_plan_xlsx(
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     def _style_sheet_print(ws: Any) -> None:
-        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE if n_days > 4 else ws.ORIENTATION_PORTRAIT
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE if n_days > 5 else ws.ORIENTATION_PORTRAIT
         ws.page_setup.paperSize = ws.PAPERSIZE_A4
         ws.sheet_properties.pageSetUpPr.fitToPage = True
         ws.page_setup.fitToWidth = 1
-        ws.page_setup.fitToHeight = 0
+        ws.page_setup.fitToHeight = 1
 
     # Tab 1: 3F_總表
     ws3 = wb.active

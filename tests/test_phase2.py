@@ -442,15 +442,24 @@ def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_pa
     assert kf_croissant["changed_days"][0] is True
     assert kf_croissant["qtys"][0] == kf_croissant["base_qtys"][0] + 20
 
-    # 4. Export full PDF packet (3/F + 5 shops) and single-shop PDF via API
+    # 4. Export full PDF packet (exact 1 page per handout: 2 for 3/F + 1 per shop)
     r_pdf = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "all"})
     assert r_pdf.status_code == 200
     assert r_pdf.headers["content-type"].startswith("application/pdf")
     assert r_pdf.content.startswith(b"%PDF-")
+    expected_pages = 2 + len(wb["shop_order"])
+    assert f"/Count {expected_pages}".encode() in r_pdf.content
+
+    r_pdf_wc = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "WC"})
+    assert r_pdf_wc.status_code == 200
+    assert r_pdf_wc.content.startswith(b"%PDF-")
+    # Single shop handout MUST be strictly 1 page (never spill onto page 2)
+    assert b"/Count 1" in r_pdf_wc.content
 
     r_pdf_3f = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "3f"})
     assert r_pdf_3f.status_code == 200
     assert r_pdf_3f.content.startswith(b"%PDF-")
+    assert b"/Count 2" in r_pdf_3f.content
 
     # 4b. Verify 14-day landscape PDF renders cleanly with emoji in note stripped safely
     long_payload = {
