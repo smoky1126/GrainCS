@@ -27,6 +27,7 @@ import type {
 } from './types'
 
 let devRoleOverride: UserRole | '' = ''
+let sessionReloadScheduled = false
 
 export function setDevRoleOverride(role: UserRole | '') {
   devRoleOverride = role
@@ -36,17 +37,65 @@ export function getDevRoleOverride(): UserRole | '' {
   return devRoleOverride
 }
 
+function triggerSessionExpiredReload(): never {
+  if (!sessionReloadScheduled) {
+    sessionReloadScheduled = true
+    window.setTimeout(() => {
+      window.location.reload()
+    }, 900)
+  }
+  throw new Error('登入工作階段已逾時，正在自動重新整理並返回登入頁面…')
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   if (devRoleOverride) {
     headers.set('X-Dev-Role', devRoleOverride)
   }
-  if (init?.body && !headers.has('Content-Type')) {
+  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData
+  if (init?.body && !isFormData && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  const res = await fetch(url, { ...init, headers })
+
+  let res: Response
+  try {
+    // Use redirect:'manual' so expired Cloudflare Access 302 redirects are detected cleanly
+    // instead of failing CORS with an opaque "Failed to fetch" TypeError.
+    res = await fetch(url, { ...init, headers, redirect: 'manual' })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+      throw new Error('無法連接伺服器（若長時間未操作，請按 F5 重新整理並重新登入）')
+    }
+    throw err
+  }
+
+  if (res.type === 'opaqueredirect' || res.status === 0) {
+    triggerSessionExpiredReload()
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase()
+  if (res.ok && contentType.includes('text/html')) {
+    triggerSessionExpiredReload()
+  }
+
   if (!res.ok) {
     const text = await res.text()
+    if (res.status === 401 && /cloudflare|access/i.test(text)) {
+      triggerSessionExpiredReload()
+    }
+    if (contentType.includes('application/json')) {
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown }
+        if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
+          throw new Error(parsed.detail.trim())
+        }
+      } catch (e) {
+        if (e instanceof Error && e.message && !e.message.startsWith('Unexpected')) {
+          throw e
+        }
+      }
+    }
     throw new Error(text || `HTTP ${res.status}`)
   }
   return res.json() as Promise<T>
@@ -217,19 +266,13 @@ export const api = {
       },
     ),
 
-  importForecastXlsx: async (formData: FormData) => {
-    const headers = new Headers()
-    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
-    const res = await fetch('/api/forecast/import-xlsx', {
+  importForecastXlsx: (formData: FormData) =>
+    apiFetch<{
+      imported: { shop_code: string; year: number; month: number; days_cached: number }
+    }>('/api/forecast/import-xlsx', {
       method: 'POST',
-      headers,
       body: formData,
-    })
-    if (!res.ok) {
-      throw new Error((await res.text()) || `HTTP ${res.status}`)
-    }
-    return res.json()
-  },
+    }),
 
   // ---------- Phase 2: Module 5 (Production Qty Editor) ----------
   getProductionSheet: (refresh = false) =>
@@ -410,25 +453,18 @@ export const api = {
       method: 'POST',
     }),
 
-  importWhatsappContacts: async (file: File) => {
+  importWhatsappContacts: (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    const headers = new Headers()
-    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
-    const res = await fetch('/api/inbox/whatsapp/import-contacts', {
-      method: 'POST',
-      headers,
-      body: fd,
-    })
-    if (!res.ok) {
-      throw new Error((await res.text()) || `HTTP ${res.status}`)
-    }
-    return res.json() as Promise<{
+    return apiFetch<{
       contacts_imported: number
       threads_updated: number
       total_saved_contacts: number
       status: string
-    }>
+    }>('/api/inbox/whatsapp/import-contacts', {
+      method: 'POST',
+      body: fd,
+    })
   },
 
   disconnectGmail: () =>
@@ -515,20 +551,16 @@ export const api = {
   syncShopifyProducts: () =>
     apiFetch<{ synced: number; status: string }>('/api/inbox/products/sync', { method: 'POST' }),
 
-  importProductCatalog: async (file: File) => {
+  importProductCatalog: (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    const headers = new Headers()
-    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
-    const res = await fetch('/api/inbox/products/import-catalog', {
-      method: 'POST',
-      headers,
-      body: fd,
-    })
-    if (!res.ok) {
-      throw new Error((await res.text()) || `HTTP ${res.status}`)
-    }
-    return res.json() as Promise<{ imported: number; engine: string; filename: string; status: string }>
+    return apiFetch<{ imported: number; engine: string; filename: string; status: string }>(
+      '/api/inbox/products/import-catalog',
+      {
+        method: 'POST',
+        body: fd,
+      },
+    )
   },
 
   deleteProduct: (productId: string) =>
@@ -557,20 +589,16 @@ export const api = {
   deleteStyleSample: (id: number) =>
     apiFetch<{ deleted: number }>(`/api/inbox/style-samples/${id}`, { method: 'DELETE' }),
 
-  importStyleMbox: async (file: File) => {
+  importStyleMbox: (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    const headers = new Headers()
-    if (devRoleOverride) headers.set('X-Dev-Role', devRoleOverride)
-    const res = await fetch('/api/inbox/style-samples/import-mbox', {
-      method: 'POST',
-      headers,
-      body: fd,
-    })
-    if (!res.ok) {
-      throw new Error((await res.text()) || `HTTP ${res.status}`)
-    }
-    return res.json() as Promise<{ imported: number; scanned: number; status: string }>
+    return apiFetch<{ imported: number; scanned: number; status: string }>(
+      '/api/inbox/style-samples/import-mbox',
+      {
+        method: 'POST',
+        body: fd,
+      },
+    )
   },
 }
 
