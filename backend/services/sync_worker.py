@@ -20,7 +20,7 @@ from backend.services.google_sync import (
     upsert_order_to_appsheet_google_sheet,
 )
 from backend.services.ops_watchdog import run_ops_watchdog
-from backend.services.shopify_client import ShopifyClient
+from backend.services.shopify_client import ShopifyClient, enrich_missing_order_creators
 from backend.services.zapiet_parser import parse_shopify_webhook_order
 
 HK_TZ = timezone(timedelta(hours=8))
@@ -102,6 +102,14 @@ async def run_sync() -> dict[str, int]:
                             unsynced_ids.append(oid)
             log_sync(conn, "shopify_reconcile", "ok", count, "Reconciled last 60m via Shopify Admin API")
 
+    # Resolve creating staff name for any Draft / POS orders missing created_by_staff
+    creators_enriched = 0
+    if client.is_configured:
+        try:
+            creators_enriched = await enrich_missing_order_creators(settings, limit=10)
+        except Exception:
+            creators_enriched = 0
+
     # Safety net: mirror any reconciled order whose webhook was missed when AUTO_MIRROR_SHEET=1
     if settings.auto_mirror_sheet and unsynced_ids:
         for oid in unsynced_ids[:10]:
@@ -156,6 +164,7 @@ async def run_sync() -> dict[str, int]:
 
     return {
         "reconciled": count,
+        "creators_enriched": creators_enriched,
         "mirrored": mirrored,
         "working_file_overrides": wf_synced,
         "gmail_synced": gmail_synced,

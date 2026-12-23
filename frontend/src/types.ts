@@ -78,6 +78,8 @@ export interface OrderRecord {
   post_prep_change_alert: boolean
   needs_check_reasons: string
   sheet_synced_at: string
+  order_channel?: string
+  created_by_staff?: string
   updated_at: string
   has_inbox_contact?: boolean
   inbox_channels?: string[]

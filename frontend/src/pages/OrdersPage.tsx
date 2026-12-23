@@ -10,14 +10,17 @@ import {
   ChevronUp,
   FileDown,
   Flame,
+  Globe,
   LayoutGrid,
   List,
   MessageCircle,
   Moon,
   Package,
+  PencilLine,
   RefreshCw,
   Search,
   ShieldCheck,
+  Store,
   X,
 } from 'lucide-react'
 import { api, shopBadgeClasses, shopDotColor } from '../api'
@@ -70,6 +73,7 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
     urlSlice && SLICE_TABS.some((t) => t.key === urlSlice) ? urlSlice : 'today',
   )
   const [shopFilter, setShopFilter] = useState(urlShop)
+  const [channelFilter, setChannelFilter] = useState('')
   const [q, setQ] = useState('')
   const [largeOnly, setLargeOnly] = useState(false)
   const [mooncakeOnly, setMooncakeOnly] = useState(false)
@@ -102,11 +106,12 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
   })
 
   const { data, isLoading } = useQuery({
-    queryKey: ['orders', slice, shopFilter, q, largeOnly, mooncakeOnly, needsCheckOnly, refDate],
+    queryKey: ['orders', slice, shopFilter, channelFilter, q, largeOnly, mooncakeOnly, needsCheckOnly, refDate],
     queryFn: () =>
       api.listOrders({
         slice,
         shop: shopFilter,
+        channel: channelFilter,
         q: q.trim(),
         largeOnly,
         mooncakeOnly,
@@ -174,6 +179,7 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
 
   const handleClearFilters = () => {
     setShopFilter('')
+    setChannelFilter('')
     setQ('')
     setLargeOnly(false)
     setMooncakeOnly(false)
@@ -213,7 +219,9 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
     all: dash?.counts.all,
   }
 
-  const hasActiveFilters = Boolean(shopFilter || q.trim() || largeOnly || mooncakeOnly || needsCheckOnly)
+  const hasActiveFilters = Boolean(
+    shopFilter || channelFilter || q.trim() || largeOnly || mooncakeOnly || needsCheckOnly,
+  )
 
   return (
     <div className="space-y-4 pb-24 md:pb-6">
@@ -358,6 +366,17 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
                   {s.label}
                 </option>
               ))}
+            </select>
+
+            <select
+              value={channelFilter}
+              onChange={(e) => setChannelFilter(e.target.value)}
+              className="rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs font-semibold text-stone-700 focus:border-amber-500 focus:bg-white focus:outline-none"
+            >
+              <option value="">全部來源</option>
+              <option value="online_store">網店</option>
+              <option value="draft_order">草稿單</option>
+              <option value="pos">門市 POS</option>
             </select>
 
             <button
@@ -583,6 +602,44 @@ export function OrdersPage({ me, refDate, onRefDateChange, onSelectOrder }: Orde
                             className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700"
                           >
                             <MessageCircle className="h-2.5 w-2.5" /> 曾聯絡
+                          </span>
+                        )}
+                        {order.order_channel === 'online_store' && (
+                          <span
+                            title="來源渠道：網店 (Online Store)"
+                            className="inline-flex items-center gap-0.5 rounded-full bg-stone-100 border border-stone-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600"
+                          >
+                            <Globe className="h-2.5 w-2.5" /> 網店
+                          </span>
+                        )}
+                        {order.order_channel === 'draft_order' && (
+                          <span
+                            title={
+                              order.created_by_staff
+                                ? `來源渠道：草稿單（建立員工：${order.created_by_staff}）`
+                                : '來源渠道：草稿單 (Shopify Draft Order)'
+                            }
+                            className="inline-flex items-center gap-0.5 rounded-full bg-violet-50 border border-violet-200 px-1.5 py-0.5 text-[10px] font-bold text-violet-700"
+                          >
+                            <PencilLine className="h-2.5 w-2.5 shrink-0" />
+                            <span>
+                              {order.created_by_staff ? `草稿單 · ${order.created_by_staff}` : '草稿單'}
+                            </span>
+                          </span>
+                        )}
+                        {order.order_channel === 'pos' && (
+                          <span
+                            title={
+                              order.created_by_staff
+                                ? `來源渠道：門市 POS（建立員工：${order.created_by_staff}）`
+                                : '來源渠道：門市 POS'
+                            }
+                            className="inline-flex items-center gap-0.5 rounded-full bg-teal-50 border border-teal-200 px-1.5 py-0.5 text-[10px] font-bold text-teal-700"
+                          >
+                            <Store className="h-2.5 w-2.5 shrink-0" />
+                            <span>
+                              {order.created_by_staff ? `POS · ${order.created_by_staff}` : '門市 POS'}
+                            </span>
                           </span>
                         )}
                       </div>

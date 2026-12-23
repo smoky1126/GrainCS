@@ -114,6 +114,7 @@ export const api = {
   listOrders: (params: {
     slice: OrderSlice
     shop?: string
+    channel?: string
     q?: string
     largeOnly?: boolean
     mooncakeOnly?: boolean
@@ -124,6 +125,7 @@ export const api = {
     const sp = new URLSearchParams()
     sp.set('slice', params.slice)
     if (params.shop) sp.set('shop', params.shop)
+    if (params.channel) sp.set('channel', params.channel)
     if (params.q) sp.set('q', params.q)
     if (params.largeOnly) sp.set('large_only', 'true')
     if (params.mooncakeOnly) sp.set('mooncake_only', 'true')

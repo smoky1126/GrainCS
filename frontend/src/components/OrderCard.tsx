@@ -4,10 +4,13 @@ import {
   Check,
   Clock,
   Flame,
+  Globe,
   MessageCircle,
   Moon,
+  PencilLine,
   ShieldCheck,
   StickyNote,
+  Store,
   Truck,
 } from 'lucide-react'
 import { shopBadgeClasses } from '../api'
@@ -146,6 +149,44 @@ export function OrderCard({ order, shopColor, onSelect, onToggleKitchenCheck }: 
                 className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700"
               >
                 <MessageCircle className="h-3 w-3" /> 曾聯絡
+              </span>
+            )}
+            {order.order_channel === 'online_store' && (
+              <span
+                title="來源渠道：網店 (Online Store)"
+                className="inline-flex items-center gap-0.5 rounded-full bg-stone-100 border border-stone-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600"
+              >
+                <Globe className="h-2.5 w-2.5" /> 網店
+              </span>
+            )}
+            {order.order_channel === 'draft_order' && (
+              <span
+                title={
+                  order.created_by_staff
+                    ? `來源渠道：草稿單（建立員工：${order.created_by_staff}）`
+                    : '來源渠道：草稿單 (Shopify Draft Order)'
+                }
+                className="inline-flex items-center gap-0.5 rounded-full bg-violet-50 border border-violet-200 px-1.5 py-0.5 text-[10px] font-bold text-violet-700 max-w-[160px]"
+              >
+                <PencilLine className="h-2.5 w-2.5 shrink-0" />
+                <span className="truncate">
+                  {order.created_by_staff ? `草稿單 · ${order.created_by_staff}` : '草稿單'}
+                </span>
+              </span>
+            )}
+            {order.order_channel === 'pos' && (
+              <span
+                title={
+                  order.created_by_staff
+                    ? `來源渠道：門市 POS（建立員工：${order.created_by_staff}）`
+                    : '來源渠道：門市 POS'
+                }
+                className="inline-flex items-center gap-0.5 rounded-full bg-teal-50 border border-teal-200 px-1.5 py-0.5 text-[10px] font-bold text-teal-700 max-w-[150px]"
+              >
+                <Store className="h-2.5 w-2.5 shrink-0" />
+                <span className="truncate">
+                  {order.created_by_staff ? `POS · ${order.created_by_staff}` : '門市 POS'}
+                </span>
               </span>
             )}
           </div>

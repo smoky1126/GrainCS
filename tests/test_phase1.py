@@ -806,6 +806,90 @@ def test_birthday_plate_bypass_alarm_shopify_writeback_and_contact_email(isolate
     )
 
 
+def test_order_channel_and_draft_creator_staff(isolated_env, monkeypatch):
+    """Verify Online Store vs Draft Order channel parsing, creator staff resolution, and API filter."""
+    import asyncio
+
+    from backend.main import app
+    from backend.services import shopify_client as sc_mod
+
+    settings = get_settings()
+    today_s = date.today().isoformat()
+    sku_map = {"G001": {"sku": "G001", "name_en": "Pistachio 1lb", "name_zh": "開心果 (1磅)", "category": ""}}
+
+    web_payload = {
+        "id": 920001,
+        "name": "#22001",
+        "source_name": "web",
+        "financial_status": "paid",
+        "fulfillment_status": None,
+        "note": "",
+        "tags": f"M=P&L=101&D={today_s}T12:00:00Z",
+        "note_attributes": [
+            {"name": "Checkout-Method", "value": "pickup"},
+            {"name": "Pickup-Location-Company", "value": "Jordan"},
+            {"name": "Pickup-Date", "value": today_s},
+        ],
+        "line_items": [{"sku": "G001", "title": "Pistachio 1lb", "quantity": 1}],
+    }
+    draft_payload = {
+        **web_payload,
+        "id": 920002,
+        "name": "#22002",
+        "source_name": "shopify_draft_order",
+    }
+
+    web_rec, web_items = parse_shopify_webhook_order(web_payload, settings, sku_map)
+    draft_rec, draft_items = parse_shopify_webhook_order(draft_payload, settings, sku_map)
+    assert web_rec["order_channel"] == "online_store"
+    assert draft_rec["order_channel"] == "draft_order"
+
+    with get_conn() as conn:
+        from backend.db import upsert_order
+
+        upsert_order(conn, web_rec, web_items)
+        upsert_order(conn, draft_rec, draft_items)
+
+    # Creator extractor ignores Zapiet/Shopify bot events and picks the earliest human creator
+    async def fake_events(self, oid, limit=25):
+        return [
+            {
+                "id": "ev_2",
+                "created_at": "2026-12-23T09:05:00Z",
+                "author": "Zapiet",
+                "message": "Zapiet added pickup tags.",
+                "verb": "updated",
+            },
+            {
+                "id": "ev_1",
+                "created_at": "2026-12-23T09:00:00Z",
+                "author": "Jordan Shop",
+                "message": "Jordan Shop created this order from draft order #D901.",
+                "verb": "placed",
+            },
+        ]
+
+    monkeypatch.setattr(sc_mod.ShopifyClient, "fetch_order_events", fake_events)
+    monkeypatch.setattr(sc_mod.ShopifyClient, "is_configured", property(lambda self: True))
+
+    updated = asyncio.run(sc_mod.enrich_missing_order_creators(settings, limit=5))
+    assert updated == 1
+
+    client = TestClient(app)
+    draft_list = client.get(f"/api/orders?slice=today&channel=draft_order&ref_date={today_s}").json()
+    assert draft_list["total"] == 1
+    assert draft_list["orders"][0]["order_name"] == "#22002"
+    assert draft_list["orders"][0]["order_channel"] == "draft_order"
+    assert draft_list["orders"][0]["created_by_staff"] == "Jordan Shop"
+
+    web_list = client.get(f"/api/orders?slice=today&channel=online_store&ref_date={today_s}").json()
+    assert web_list["total"] == 1
+    assert web_list["orders"][0]["order_name"] == "#22001"
+    assert web_list["orders"][0]["order_channel"] == "online_store"
+    assert web_list["orders"][0]["created_by_staff"] == ""
+
+
+
 
 
 

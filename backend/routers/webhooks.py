@@ -18,6 +18,7 @@ from backend.services.meta_service import (
     ingest_meta_webhook_payload,
     verify_meta_signature,
 )
+from backend.services.shopify_client import ShopifyClient, enrich_missing_order_creators
 from backend.services.ycloud_service import ingest_ycloud_webhook_payload, verify_ycloud_signature
 from backend.services.zapiet_parser import parse_shopify_webhook_order, verify_shopify_hmac
 
@@ -59,6 +60,16 @@ async def shopify_order_webhook(
         ).fetchone()
         saved = dict(saved_row) if saved_row else order_rec
         log_sync(conn, f"webhook:{x_shopify_topic}", "ok", 1, f"order={saved['order_name']}")
+
+    # Non-blocking creator staff resolution for Draft / POS orders
+    if (
+        str(saved.get("order_channel") or "") in {"draft_order", "pos"}
+        and not str(saved.get("created_by_staff") or "").strip()
+        and ShopifyClient(settings).is_configured
+    ):
+        asyncio.create_task(
+            enrich_missing_order_creators(settings, [str(saved["shopify_order_id"])], limit=1)
+        )
 
     # Non-blocking downstream mirror to AppSheet (Zapiet Sync) & CS BG Calendar when enabled
     sheet_status = "disabled_parallel_zapier"

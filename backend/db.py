@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS orders (
     post_prep_change_alert INTEGER NOT NULL DEFAULT 0,
     needs_check_reasons TEXT NOT NULL DEFAULT '',
     sheet_synced_at TEXT NOT NULL DEFAULT '',
+    order_channel TEXT NOT NULL DEFAULT '',
+    created_by_staff TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'shopify',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -362,6 +364,8 @@ def init_db(db_path: Path | None = None) -> None:
             ("post_prep_change_alert", "INTEGER NOT NULL DEFAULT 0"),
             ("needs_check_reasons", "TEXT NOT NULL DEFAULT ''"),
             ("sheet_synced_at", "TEXT NOT NULL DEFAULT ''"),
+            ("order_channel", "TEXT NOT NULL DEFAULT ''"),
+            ("created_by_staff", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {col_name} {ddl}")
@@ -459,7 +463,8 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
                sku_csv, qty_csv, birthday_plate, customer_note, payment_status, fulfillment_status,
                internal_note, dispatch_shop, kitchen_checked, kitchen_checked_by,
                kitchen_checked_at, gcal_event_id, manual_overrides_json,
-               shopify_conflict_json, post_prep_change_alert, sheet_synced_at, created_at
+               shopify_conflict_json, post_prep_change_alert, sheet_synced_at,
+               order_channel, created_by_staff, created_at
         FROM orders WHERE shopify_order_id = ?
         """,
         (order_id,),
@@ -540,9 +545,17 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
 
     gcal_event_id = merged.get("gcal_event_id") or (existing["gcal_event_id"] if existing else "")
     sheet_synced_at = merged.get("sheet_synced_at") or (existing["sheet_synced_at"] if existing else "")
+    order_channel = str(merged.get("order_channel") or "").strip() or (
+        str(existing["order_channel"] or "").strip() if existing else ""
+    )
+    created_by_staff = str(merged.get("created_by_staff") or "").strip() or (
+        str(existing["created_by_staff"] or "").strip() if existing else ""
+    )
     created_at = merged.get("created_at") or (existing["created_at"] if existing else now)
 
     merged["dispatch_shop"] = dispatch_shop
+    merged["order_channel"] = order_channel
+    merged["created_by_staff"] = created_by_staff
     merged["manual_overrides_json"] = json.dumps(overrides, ensure_ascii=False)
     merged["shopify_conflict_json"] = json.dumps(conflicts, ensure_ascii=False)
     merged["post_prep_change_alert"] = post_prep_alert
@@ -563,6 +576,7 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
             customer_name, customer_phone, customer_email, delivery_address,
             zapiet_raw_tag, gcal_event_id, manual_overrides_json, shopify_conflict_json,
             post_prep_change_alert, needs_check_reasons, sheet_synced_at,
+            order_channel, created_by_staff,
             source, created_at, updated_at
         ) VALUES (
             ?, ?, ?, ?, ?,
@@ -575,6 +589,7 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
             ?, ?, ?, ?,
             ?, ?, ?, ?,
             ?, ?, ?,
+            ?, ?,
             ?, ?, ?
         )
         ON CONFLICT(shopify_order_id) DO UPDATE SET
@@ -615,6 +630,8 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
             post_prep_change_alert = excluded.post_prep_change_alert,
             needs_check_reasons = excluded.needs_check_reasons,
             sheet_synced_at = excluded.sheet_synced_at,
+            order_channel = excluded.order_channel,
+            created_by_staff = excluded.created_by_staff,
             source = excluded.source,
             updated_at = excluded.updated_at
         """,
@@ -657,6 +674,8 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
             post_prep_alert,
             reasons,
             sheet_synced_at,
+            order_channel,
+            created_by_staff,
             merged.get("source") or "shopify",
             created_at,
             now,

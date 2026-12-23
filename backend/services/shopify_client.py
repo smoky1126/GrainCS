@@ -309,7 +309,117 @@ class ShopifyClient:
             )
         return cleaned
 
+    async def fetch_order_creator_name(self, shopify_order_id: str) -> str:
+        """Resolve the Shopify staff member who created a Draft or POS order from its earliest timeline event."""
+        events = await self.fetch_order_events(shopify_order_id, limit=25)
+        return extract_order_creator_from_events(events)
+
     def admin_order_url(self, shopify_order_id: str) -> str:
         if not self.domain or not shopify_order_id:
             return ""
         return f"https://{self.domain}/admin/orders/{shopify_order_id}"
+
+
+def _is_human_staff_author(author: str) -> bool:
+    clean = str(author or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if low in {"shopify", "system", "online store", "api", "zapiet", "shopify flow", "flow", "checkout"}:
+        return False
+    if any(tok in low for tok in ("zapiet", "shopify", "webhook", "flow", "zapier", "graincs")):
+        return False
+    return True
+
+
+def extract_order_creator_from_events(events: list[dict[str, Any]]) -> str:
+    """Pick the creating staff name from Shopify Order Timeline events (earliest creation event first)."""
+    if not events:
+        return ""
+    ordered = sorted(events, key=lambda e: str(e.get("created_at") or ""))
+
+    # Priority 1: Explicit creation / draft-conversion event
+    for ev in ordered:
+        author = str(ev.get("author") or "").strip()
+        msg = str(ev.get("message") or "").strip()
+        verb = str(ev.get("verb") or "").strip().lower()
+        msg_low = msg.lower()
+        is_creation_ev = (
+            verb in {"placed", "created", "confirmed"}
+            or "created this order" in msg_low
+            or "from draft order" in msg_low
+            or "placed this order" in msg_low
+        )
+        if not is_creation_ev:
+            continue
+        if _is_human_staff_author(author):
+            return author[:60]
+        m = re.match(r"^([^<>]{2,48}?)\s+(?:created|placed)\s+this\s+order", msg, flags=re.IGNORECASE)
+        if m and _is_human_staff_author(m.group(1)):
+            return m.group(1).strip()[:60]
+
+    # Priority 2: Earliest human staff event on the order (e.g. Draft order creator who marked paid)
+    for ev in ordered:
+        author = str(ev.get("author") or "").strip()
+        if _is_human_staff_author(author):
+            return author[:60]
+    return ""
+
+
+async def enrich_missing_order_creators(
+    settings: AppSettings,
+    order_ids: list[str] | None = None,
+    limit: int = 15,
+) -> int:
+    """Populate orders.created_by_staff for Draft/POS orders missing a creator name."""
+    from backend.db import get_conn
+
+    client = ShopifyClient(settings)
+    if not client.is_configured:
+        return 0
+
+    with get_conn() as conn:
+        if order_ids:
+            clean_ids = [str(x).strip() for x in order_ids if str(x).strip()]
+            if not clean_ids:
+                return 0
+            placeholders = ",".join("?" for _ in clean_ids)
+            rows = conn.execute(
+                f"""
+                SELECT shopify_order_id
+                FROM orders
+                WHERE shopify_order_id IN ({placeholders})
+                  AND order_channel IN ('draft_order', 'pos')
+                  AND created_by_staff = ''
+                LIMIT ?
+                """,
+                [*clean_ids, limit],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT shopify_order_id
+                FROM orders
+                WHERE order_channel IN ('draft_order', 'pos')
+                  AND created_by_staff = ''
+                ORDER BY order_number_int DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+    target_ids = [str(r["shopify_order_id"]) for r in rows]
+    updated = 0
+    for oid in target_ids:
+        try:
+            creator = await client.fetch_order_creator_name(oid)
+            if creator:
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE orders SET created_by_staff = ? WHERE shopify_order_id = ? AND created_by_staff = ''",
+                        (creator, oid),
+                    )
+                updated += 1
+        except Exception:
+            continue
+    return updated

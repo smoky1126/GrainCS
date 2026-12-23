@@ -331,6 +331,7 @@ def parse_shopify_webhook_order(
 
     payment_status = normalize_payment_status(payload.get("financial_status"))
     fulfillment_status = normalize_fulfillment_status(payload.get("fulfillment_status"), pickup_date)
+    order_channel = normalize_order_channel(payload.get("source_name"))
 
     order_record = {
         "shopify_order_id": order_id,
@@ -360,10 +361,26 @@ def parse_shopify_webhook_order(
         "customer_email": customer_email,
         "delivery_address": delivery_address,
         "zapiet_raw_tag": tag_info["raw_tag"],
+        "order_channel": order_channel,
+        "created_by_staff": "",
         "source": "shopify_webhook",
         "created_at": str(payload.get("created_at") or ""),
     }
     return order_record, items
+
+
+def normalize_order_channel(source_name: Any) -> str:
+    """Normalize Shopify order source_name into canonical channel codes."""
+    raw = str(source_name or "").strip().lower()
+    if not raw:
+        return ""
+    if raw in {"web", "online_store", "shopify_online_store", "checkout"}:
+        return "online_store"
+    if raw == "shopify_draft_order" or "draft" in raw:
+        return "draft_order"
+    if raw == "pos" or "pos" in raw:
+        return "pos"
+    return raw[:40]
 
 
 def parse_zapiet_sync_row(

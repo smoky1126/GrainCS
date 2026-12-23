@@ -24,7 +24,11 @@ from backend.services.google_sync import (
     upsert_order_to_gcal,
 )
 from backend.services.pdf_export import build_daily_kitchen_pdf
-from backend.services.shopify_client import ShopifyClient
+from backend.services.shopify_client import (
+    ShopifyClient,
+    enrich_missing_order_creators,
+    extract_order_creator_from_events,
+)
 from backend.services.zapiet_parser import compute_order_group, parse_shopify_webhook_order
 
 HK_TZ = timezone(timedelta(hours=8))
@@ -191,6 +195,8 @@ def _serialize_order(row: Any, today: date) -> dict[str, Any]:
     d["post_prep_change_alert"] = bool(d.get("post_prep_change_alert"))
     d["needs_check_reasons"] = str(d.get("needs_check_reasons") or "")
     d["sheet_synced_at"] = str(d.get("sheet_synced_at") or "")
+    d["order_channel"] = str(d.get("order_channel") or "")
+    d["created_by_staff"] = str(d.get("created_by_staff") or "")
     return d
 
 
@@ -341,6 +347,7 @@ def dashboard_summary(
 def list_orders(
     slice: str = Query(default="today", pattern="^(today|tomorrow|upcoming|unpaid|all)$"),
     shop: str = Query(default=""),
+    channel: str = Query(default=""),
     q: str = Query(default=""),
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),
@@ -359,6 +366,9 @@ def list_orders(
     if shop:
         clauses.append("(o.shop_code = ? OR o.shop_label = ?)")
         params.extend([shop, shop])
+    if channel:
+        clauses.append("o.order_channel = ?")
+        params.append(channel.strip().lower())
     if date_from:
         clauses.append("o.pickup_date >= ?")
         params.append(date_from[:10])
@@ -546,7 +556,7 @@ async def get_order_change_history(
     settings = get_settings()
     with get_conn() as conn:
         exists = conn.execute(
-            "SELECT shopify_order_id, order_name, created_at FROM orders WHERE shopify_order_id = ?",
+            "SELECT shopify_order_id, order_name, order_channel, created_by_staff, created_at FROM orders WHERE shopify_order_id = ?",
             (order_id,),
         ).fetchone()
         if not exists:
@@ -625,6 +635,19 @@ async def get_order_change_history(
         if shopify.is_configured:
             sh_events = await shopify.fetch_order_events(order_id, limit=25)
             shopify_events_loaded = True
+            # Opportunistically cache creator staff name for Draft/POS orders when events are fetched
+            if (
+                str(exists["order_channel"] or "") in {"draft_order", "pos"}
+                and not str(exists["created_by_staff"] or "").strip()
+                and sh_events
+            ):
+                inferred_creator = extract_order_creator_from_events(sh_events)
+                if inferred_creator:
+                    with get_conn() as conn:
+                        conn.execute(
+                            "UPDATE orders SET created_by_staff = ? WHERE shopify_order_id = ? AND created_by_staff = ''",
+                            (inferred_creator, order_id),
+                        )
             for ev in sh_events:
                 author = ev["author"] or "Shopify"
                 is_zapiet = "zapiet" in author.lower() or "zapiet" in ev["message"].lower()
@@ -1401,6 +1424,11 @@ async def trigger_shopify_sync(
             len(synced_names),
             f"minutes_back={minutes_back}",
         )
+    creators_enriched = 0
+    try:
+        creators_enriched = await enrich_missing_order_creators(settings, limit=25)
+    except Exception:
+        creators_enriched = 0
     wf_synced = 0
     try:
         wf_res = await sync_working_file_overrides_from_sheet(settings, tail_rows=300)
@@ -1410,6 +1438,7 @@ async def trigger_shopify_sync(
     return {
         "ok": True,
         "synced_count": len(synced_names),
+        "creators_enriched": creators_enriched,
         "working_file_overrides": wf_synced,
         "sample_orders": synced_names[:10],
     }
