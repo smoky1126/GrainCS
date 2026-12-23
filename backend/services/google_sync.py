@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
+import weakref
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,16 @@ from backend.config import ROOT, AppSettings
 from backend.db import compute_needs_check_reasons_db, get_conn, log_sync, utc_now_iso
 
 _TOKEN_CACHE: dict[str, Any] = {"token": "", "exp": 0.0, "sa_path": ""}
+_SHEET_WRITE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_sheet_write_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _SHEET_WRITE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SHEET_WRITE_LOCKS[loop] = lock
+    return lock
 
 
 def _resolve_sa_path(raw: str) -> Path:
@@ -50,6 +62,13 @@ def build_zapiet_sync_row(order: dict[str, Any]) -> list[Any]:
     else:
         shop_val = order.get("raw_shop") or order.get("shop_label") or ""
 
+    raw_fulfill = str(order.get("fulfillment_status") or "").strip().lower()
+    fulfill_val = {
+        "fulfilled": "Fulfilled",
+        "partial": "Partial",
+        "restocked": "Restocked",
+    }.get(raw_fulfill, "Unfulfilled")
+
     return [
         str(order["shopify_order_id"]),
         str(order["order_name"]),
@@ -61,7 +80,7 @@ def build_zapiet_sync_row(order: dict[str, Any]) -> list[Any]:
         tag_value,
         str(order.get("customer_note") or ""),
         str(order.get("payment_status") or "pending").lower(),
-        str(order.get("fulfillment_status") or ""),
+        fulfill_val,
     ]
 
 
@@ -364,6 +383,7 @@ async def upsert_order_to_appsheet_google_sheet(
 ) -> dict[str, Any]:
     """Upsert an order's 11-column row into 'Zapiet Sync' tab of Shopify Order Summary.gsheet.
     Matches by column A (Order ID) or column B (Order Name), updates in place, or appends if new.
+    Serialized via an asyncio lock so simultaneous Shopify create/paid/update webhooks never double-append.
     """
     if not google_service_account_ready(settings) or not settings.order_summary_sheet_id:
         return {
@@ -372,6 +392,14 @@ async def upsert_order_to_appsheet_google_sheet(
             "detail": "尚未設定 GCP Service Account，更改已儲存至本地 SQLite（連線 Google 後將自動寫入 AppSheet 試算表）",
         }
 
+    async with _get_sheet_write_lock():
+        return await _upsert_order_to_appsheet_google_sheet_unlocked(order, settings)
+
+
+async def _upsert_order_to_appsheet_google_sheet_unlocked(
+    order: dict[str, Any],
+    settings: AppSettings,
+) -> dict[str, Any]:
     token = _get_google_access_token(settings)
     sheet_id = settings.order_summary_sheet_id
     tab = settings.order_summary_tab or "Zapiet Sync"
