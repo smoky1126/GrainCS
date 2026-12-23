@@ -942,12 +942,30 @@ def test_shopify_writeback_updates_zapiet_location_id_and_company(isolated_env, 
             return False
 
         async def get(self, url, headers=None, params=None):
+            if url.endswith("/locations.json"):
+                return FakeResp(
+                    {
+                        "locations": [
+                            {"id": 5001, "name": "Jordan", "active": True, "address1": "Shop J, Jordan", "city": "Hong Kong"},
+                            {"id": 5002, "name": "Wan Chai", "active": True, "address1": "Shop W, Wan Chai", "city": "Hong Kong", "phone": "+852 2111 2222"},
+                        ]
+                    }
+                )
+            if url.endswith("/fulfillment_orders.json"):
+                return FakeResp(
+                    {
+                        "fulfillment_orders": [
+                            {"id": 7001, "status": "open", "assigned_location_id": 5001}
+                        ]
+                    }
+                )
             return FakeResp(
                 {
                     "order": {
                         "id": 930002,
                         "note": "",
                         "tags": "Happy Bday,M=P&L=227780&D=2026-12-26T12:30:00Z",
+                        "shipping_address": {"first_name": "Alex", "last_name": "Test", "company": "Jordan", "address1": "Shop J, Jordan"},
                         "note_attributes": [
                             {"name": "Checkout-Method", "value": "pickup"},
                             {"name": "Pickup-Location-Company", "value": "Jordan"},
@@ -961,6 +979,11 @@ def test_shopify_writeback_updates_zapiet_location_id_and_company(isolated_env, 
         async def put(self, url, headers=None, json=None):
             captured["put"] = json
             return FakeResp({"order": {"id": 930002}})
+
+        async def post(self, url, headers=None, json=None):
+            captured["move_url"] = url
+            captured["move_body"] = json
+            return FakeResp({"moved_fulfillment_order": {"id": 7001}})
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
     monkeypatch.setattr(ShopifyClient, "is_configured", property(lambda self: True))
@@ -984,13 +1007,21 @@ def test_shopify_writeback_updates_zapiet_location_id_and_company(isolated_env, 
         )
     )
     assert res["synced"] is True
+    assert res["fulfillment_moved"] is True
+    assert res["fulfillment_move_status"] == "moved"
+    assert captured["move_url"].endswith("/fulfillment_orders/7001/move.json")
+    assert captured["move_body"] == {"fulfillment_order": {"new_location_id": 5002}}
     put_order = captured["put"]["order"]
     assert "M=P&L=227781&D=2026-12-27T14:00:00Z&E=15:00" in put_order["tags"]
     attrs = {a["name"]: a["value"] for a in put_order["note_attributes"]}
     assert attrs["Pickup-Location-Id"] == "227781"
     assert attrs["Pickup-Location-Company"] == "Wan Chai"
+    assert attrs["Pickup-Location-Address-Line-1"] == "Shop W, Wan Chai"
     assert attrs["Pickup-Date"] == "2026-12-27"
     assert attrs["Pickup-Time"] == "14:00-15:00"
+    assert put_order["shipping_address"]["company"] == "Wan Chai"
+    assert put_order["shipping_address"]["address1"] == "Shop W, Wan Chai"
+    assert put_order["shipping_address"]["first_name"] == "Alex"
 
 
 

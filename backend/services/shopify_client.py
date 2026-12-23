@@ -16,6 +16,7 @@ from backend.config import AppSettings
 
 SHOPIFY_API_VERSION = "2025-01"
 _TOKEN_CACHE: dict[str, Any] = {"token": "", "exp": 0.0, "domain": ""}
+_LOCATIONS_CACHE: dict[str, Any] = {"locations": [], "exp": 0.0, "domain": ""}
 _ZAPIET_TAG_RE = re.compile(r"M=[A-Za-z]&[^\s,]+")
 
 
@@ -154,9 +155,121 @@ class ShopifyClient:
             clean_company = raw_shop if raw_shop and not re.match(r"^\d+\.", raw_shop) else (shop_cfg.code or shop_label)
         return loc_id, clean_company
 
+    async def _fetch_shopify_locations(
+        self, client: httpx.AsyncClient, headers: dict[str, str]
+    ) -> list[dict[str, Any]]:
+        """Fetch and cache Shopify Store Locations (used to move FulfillmentOrders & update pickup store addresses)."""
+        now = time.time()
+        if (
+            _LOCATIONS_CACHE["locations"]
+            and _LOCATIONS_CACHE["domain"] == self.domain
+            and now < float(_LOCATIONS_CACHE["exp"])
+        ):
+            return list(_LOCATIONS_CACHE["locations"])
+        try:
+            resp = await client.get(f"{self._base_url()}/locations.json", headers=headers)
+            if not resp.is_success:
+                return []
+            locs = list(resp.json().get("locations") or [])
+            _LOCATIONS_CACHE["locations"] = locs
+            _LOCATIONS_CACHE["domain"] = self.domain
+            _LOCATIONS_CACHE["exp"] = now + 600.0
+            return locs
+        except Exception:
+            return []
+
+    def _match_shopify_location(
+        self,
+        locations: list[dict[str, Any]],
+        order: dict[str, Any],
+        target_company: str,
+    ) -> dict[str, Any] | None:
+        if not locations:
+            return None
+        shop_code = str(order.get("shop_code") or "").strip().upper()
+        shop_label = str(order.get("shop_label") or "").strip()
+        shop_cfg = self.settings.resolve_shop(shop_code or shop_label)
+        candidates: list[str] = []
+        for s in (target_company, *shop_cfg.aliases, shop_cfg.code, shop_cfg.label):
+            clean = str(s or "").strip().lower()
+            if clean and not clean.isdigit() and clean not in candidates:
+                candidates.append(clean)
+
+        # Priority 1: Exact name match
+        for loc in locations:
+            if not loc.get("active", True):
+                continue
+            lname = str(loc.get("name") or "").strip().lower()
+            if lname in candidates:
+                return loc
+        # Priority 2: Substring match (e.g. "Shop - Tsuen Wan" matches "tsuen wan")
+        for loc in locations:
+            if not loc.get("active", True):
+                continue
+            lname = str(loc.get("name") or "").strip().lower()
+            if any(c in lname or lname in c for c in candidates if len(c) >= 2):
+                return loc
+        return None
+
+    async def _move_open_fulfillment_orders(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        oid: str,
+        new_location_id: int,
+    ) -> tuple[bool, str]:
+        """Move any open/unfulfilled FulfillmentOrders on Shopify to new_location_id."""
+        try:
+            fo_resp = await client.get(
+                f"{self._base_url()}/orders/{oid}/fulfillment_orders.json",
+                headers=headers,
+            )
+            if fo_resp.status_code in {401, 403}:
+                return False, "missing_fulfillment_scope"
+            if not fo_resp.is_success:
+                return False, f"fo_read_http_{fo_resp.status_code}"
+            fos = list(fo_resp.json().get("fulfillment_orders") or [])
+        except Exception as exc:
+            return False, f"fo_read_err:{str(exc)[:80]}"
+
+        moved_any = False
+        already_ok = False
+        last_err = ""
+        for fo in fos:
+            status = str(fo.get("status") or "").lower()
+            if status not in {"open", "in_progress", "scheduled", "on_hold"}:
+                continue
+            fo_id = fo.get("id")
+            cur_loc = fo.get("assigned_location_id")
+            if cur_loc == new_location_id:
+                already_ok = True
+                continue
+            if not fo_id:
+                continue
+            try:
+                mv_resp = await client.post(
+                    f"{self._base_url()}/fulfillment_orders/{fo_id}/move.json",
+                    headers=headers,
+                    json={"fulfillment_order": {"new_location_id": int(new_location_id)}},
+                )
+                if mv_resp.is_success:
+                    moved_any = True
+                elif mv_resp.status_code in {401, 403}:
+                    return False, "missing_fulfillment_scope"
+                else:
+                    last_err = f"move_http_{mv_resp.status_code}:{mv_resp.text[:80]}"
+            except Exception as exc:
+                last_err = f"move_err:{str(exc)[:80]}"
+
+        if moved_any:
+            return True, "moved"
+        if already_ok:
+            return True, "already_at_location"
+        return False, last_err or "no_open_fo"
+
     async def sync_order_edits_to_shopify(self, order: dict[str, Any]) -> dict[str, Any]:
-        """Push CS order edits (note, Zapiet tags, note_attributes) back to Shopify Admin API
-        so Shopify & Zapiet stay aligned with GrainCS as the master controller.
+        """Push CS order edits (note, Zapiet tags, note_attributes, pickup address & fulfillment location)
+        back to Shopify Admin API so Shopify & Zapiet stay aligned with GrainCS as the master controller.
         Preserves unrelated existing tags and note_attributes.
         """
         oid = str(order.get("shopify_order_id") or "").strip()
@@ -166,7 +279,11 @@ class ShopifyClient:
         headers = await self._headers()
         url = f"{self._base_url()}/orders/{oid}.json"
         async with httpx.AsyncClient(timeout=20.0) as client:
-            get_resp = await client.get(url, headers=headers, params={"fields": "id,note,tags,note_attributes"})
+            get_resp = await client.get(
+                url,
+                headers=headers,
+                params={"fields": "id,note,tags,note_attributes,shipping_address"},
+            )
             if not get_resp.is_success:
                 return {
                     "synced": False,
@@ -176,6 +293,7 @@ class ShopifyClient:
             live = get_resp.json().get("order") or {}
             live_tags_str = str(live.get("tags") or "")
             live_attrs = list(live.get("note_attributes") or [])
+            live_shipping = dict(live.get("shipping_address") or {})
 
             # 1. Rebuild tags: preserve unrelated non-Zapiet tags, update Zapiet tag + birthday plate
             pickup_date = str(order.get("pickup_date") or "").strip()[:10]
@@ -281,12 +399,26 @@ class ShopifyClient:
                     attr_order.append(k)
                 attr_map[k] = v
 
+            # Match Shopify Location for pickup orders (gives store address + FulfillmentOrder location_id)
+            matched_location: dict[str, Any] | None = None
+            if method != "delivery":
+                locations = await self._fetch_shopify_locations(client, headers)
+                matched_location = self._match_shopify_location(locations, order, target_company)
+
             _set_attr("Checkout-Method", method)
             if method == "delivery":
                 _set_attr("Delivery-Date", pickup_date)
                 if time_slot:
                     _set_attr("Delivery-Time", time_slot)
-                for stale_k in ("Pickup-Date", "Pickup-Time", "Pickup-Location-Company", "Pickup-Location-Id"):
+                for stale_k in (
+                    "Pickup-Date",
+                    "Pickup-Time",
+                    "Pickup-Location-Company",
+                    "Pickup-Location-Id",
+                    "Pickup-Location-Address-Line-1",
+                    "Pickup-Location-Address-Line-2",
+                    "Pickup-Location-City",
+                ):
                     attr_map.pop(stale_k, None)
                     if stale_k in attr_order:
                         attr_order.remove(stale_k)
@@ -298,6 +430,13 @@ class ShopifyClient:
                     _set_attr("Pickup-Location-Company", target_company)
                 if target_loc_id:
                     _set_attr("Pickup-Location-Id", target_loc_id)
+                if matched_location:
+                    if matched_location.get("address1"):
+                        _set_attr("Pickup-Location-Address-Line-1", str(matched_location["address1"]))
+                    if matched_location.get("address2"):
+                        _set_attr("Pickup-Location-Address-Line-2", str(matched_location["address2"]))
+                    if matched_location.get("city"):
+                        _set_attr("Pickup-Location-City", str(matched_location["city"]))
                 for stale_k in ("Delivery-Date", "Delivery-Time"):
                     attr_map.pop(stale_k, None)
                     if stale_k in attr_order:
@@ -305,17 +444,47 @@ class ShopifyClient:
 
             merged_attrs = [{"name": k, "value": attr_map[k]} for k in attr_order]
 
-            put_payload = {
-                "order": {
-                    "id": int(oid),
-                    "note": str(order.get("customer_note") or ""),
-                    "tags": final_tags,
-                    "note_attributes": merged_attrs,
-                }
+            order_body: dict[str, Any] = {
+                "id": int(oid),
+                "note": str(order.get("customer_note") or ""),
+                "tags": final_tags,
+                "note_attributes": merged_attrs,
             }
+            # Update pickup store address in Shopify shipping_address (pickup orders ONLY, never delivery!)
+            if method != "delivery" and matched_location and matched_location.get("address1"):
+                updated_ship = dict(live_shipping)
+                updated_ship["company"] = str(matched_location.get("name") or target_company)
+                updated_ship["address1"] = str(matched_location.get("address1") or "")
+                updated_ship["address2"] = str(matched_location.get("address2") or "")
+                if matched_location.get("city"):
+                    updated_ship["city"] = str(matched_location["city"])
+                if matched_location.get("province"):
+                    updated_ship["province"] = str(matched_location["province"])
+                if matched_location.get("country_code"):
+                    updated_ship["country_code"] = str(matched_location["country_code"])
+                if matched_location.get("phone"):
+                    updated_ship["phone"] = str(matched_location["phone"])
+                order_body["shipping_address"] = updated_ship
+
+            put_payload = {"order": order_body}
             put_resp = await client.put(url, headers=headers, json=put_payload)
             if put_resp.is_success:
-                return {"synced": True, "status": "updated"}
+                fo_status = "skipped"
+                fo_moved = False
+                if method != "delivery" and matched_location and matched_location.get("id"):
+                    fo_moved, fo_status = await self._move_open_fulfillment_orders(
+                        client, headers, oid, int(matched_location["id"])
+                    )
+                detail = ""
+                if fo_status == "missing_fulfillment_scope":
+                    detail = "已更新標籤與自取資料（若需同時轉移 Shopify Store Pickup 分店位置，請在 Shopify App 開啟 write_merchant_managed_fulfillment_orders 權限）"
+                return {
+                    "synced": True,
+                    "status": "updated",
+                    "fulfillment_moved": fo_moved,
+                    "fulfillment_move_status": fo_status,
+                    "detail": detail,
+                }
             if put_resp.status_code in {401, 403}:
                 return {
                     "synced": False,
