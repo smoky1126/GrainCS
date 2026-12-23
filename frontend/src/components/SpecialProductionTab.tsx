@@ -560,7 +560,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
               return `<td class="${chg ? 'chg' : ''}">${q > 0 || chg ? `${fmtNum(q)}${chg ? '*' : ''}` : '-'}</td>`
             })
             .join('')
-          return `<tr><td class="mono">${escHtml(pr.sku)}</td><td class="left bold">${escHtml(pr.name)}</td><td class="left muted">${escHtml(pr.dough)}</td>${tds}<td class="right bold">${fmtNum(pr.total)}</td></tr>`
+          return `<tr><td class="mono">${escHtml(pr.sku)}</td><td class="left bold">${escHtml(pr.name)}</td>${tds}<td class="right bold">${fmtNum(pr.total)}</td></tr>`
         })
         .join('')
 
@@ -588,9 +588,9 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
           <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 全線 ${sheet.shop_order.length} 店合計：${fmtNum(computed.kfGrandTotal)} 件 ｜ 列印：${escHtml(printedAt)}</div>
           ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
           <table>
-            <thead><tr><th>SKU</th><th class="left">項目</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+            <thead><tr><th>SKU</th><th class="left">項目</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
             <tbody>${prodRowsHtml}</tbody>
-            <tfoot><tr><td colspan="3" class="left">全線每日總件數</td>${totalTds}<td class="right">${fmtNum(computed.kfGrandTotal)}</td></tr></tfoot>
+            <tfoot><tr><td colspan="2" class="left">全線每日總件數</td>${totalTds}<td class="right">${fmtNum(computed.kfGrandTotal)}</td></tr></tfoot>
           </table>
           <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。</div>
         </section>
@@ -612,7 +612,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 `<td class="${c.changed ? 'chg' : ''}">${c.qty > 0 || c.changed ? `${fmtNum(c.qty)}${c.changed ? '*' : ''}` : '-'}</td>`,
             )
             .join('')
-          return `<tr><td class="mono">${escHtml(row.sku)}</td><td class="left bold">${escHtml(row.name)}</td><td class="left muted">${escHtml(row.dough)}</td>${tds}<td class="right bold">${fmtNum(row.total)}</td></tr>`
+          return `<tr><td class="mono">${escHtml(row.sku)}</td><td class="left bold">${escHtml(row.name)}</td>${tds}<td class="right bold">${fmtNum(row.total)}</td></tr>`
         })
         .join('')
 
@@ -626,9 +626,9 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
           <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 本店總計：${fmtNum(mat.grandTotal)} 件 ｜ 臨時調整 ${chgCount} 格 ｜ 列印：${escHtml(printedAt)}</div>
           ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
           <table>
-            <thead><tr><th>SKU</th><th class="left">項目</th><th class="left">麵團</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+            <thead><tr><th>SKU</th><th class="left">項目</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
             <tbody>${rowsHtml}</tbody>
-            <tfoot><tr><td colspan="3" class="left">${escHtml(shopInfo.shop_label)} 每日合計</td>${totalTds}<td class="right">${fmtNum(mat.grandTotal)}</td></tr></tfoot>
+            <tfoot><tr><td colspan="2" class="left">${escHtml(shopInfo.shop_label)} 每日合計</td>${totalTds}<td class="right">${fmtNum(mat.grandTotal)}</td></tr></tfoot>
           </table>
           <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。</div>
         </section>

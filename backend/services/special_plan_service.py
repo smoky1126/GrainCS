@@ -709,16 +709,14 @@ def build_special_plan_pdf(
         )
         prod_rows = kf["product_rows"]
         hdr_h, row_h, fsz = _fit_row_metrics(len(prod_rows), has_footer_note=True)
-        sku_w = 14.0
-        dough_w = 22.0 if use_landscape else 19.0
-        day_w_prod = min(24.0, max(11.0, (page_w - sku_w - dough_w - total_w - 42.0) / max(n_days, 1)))
-        name_w = max(28.0, page_w - sku_w - dough_w - total_w - (day_w_prod * n_days))
+        sku_w = 15.0
+        day_w_prod = min(26.0, max(12.0, (page_w - sku_w - total_w - 50.0) / max(n_days, 1)))
+        name_w = max(36.0, page_w - sku_w - total_w - (day_w_prod * n_days))
 
         pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
+        pdf.set_font(font_family, "", min(8.2, fsz + 0.3))
         pdf.cell(sku_w, hdr_h, "SKU", border=1, fill=True)
         pdf.cell(name_w, hdr_h, "項目", border=1, fill=True)
-        pdf.cell(dough_w, hdr_h, "麵團", border=1, fill=True)
         for d in days:
             lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
             pdf.cell(day_w_prod, hdr_h, lbl, border=1, align="C", fill=True)
@@ -727,8 +725,7 @@ def build_special_plan_pdf(
         for pr in prod_rows:
             pdf.set_font(font_family, "", fsz)
             pdf.cell(sku_w, row_h, _pdf_safe_text(pr["sku"], 8), border=1)
-            pdf.cell(name_w, row_h, _pdf_safe_text(pr["name"], 24), border=1)
-            pdf.cell(dough_w, row_h, _pdf_safe_text(pr["dough"], 10), border=1)
+            pdf.cell(name_w, row_h, _pdf_safe_text(pr["name"], 30), border=1)
             for idx, q in enumerate(pr["qtys"]):
                 if pr["changed_days"][idx]:
                     pdf.set_fill_color(254, 243, 199)
@@ -738,8 +735,8 @@ def build_special_plan_pdf(
             pdf.cell(total_w, row_h, _fmt_qty(pr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
 
         pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
-        pdf.cell(sku_w + name_w + dough_w, hdr_h, "全線每日總件數", border=1, fill=True)
+        pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
+        pdf.cell(sku_w + name_w, hdr_h, "全線每日總件數", border=1, fill=True)
         for dtot in kf["day_totals"]:
             pdf.cell(day_w_prod, hdr_h, _fmt_qty(dtot), border=1, align="C", fill=True)
         pdf.cell(total_w, hdr_h, _fmt_qty(kf["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
@@ -750,7 +747,7 @@ def build_special_plan_pdf(
         pdf.cell(page_w, 4.2, "備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。", new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(20, 20, 20)
 
-    # 2. Dedicated Single-Page Handout per Retail Shop (matching 分店熟包落貨表_v3 format)
+    # 2. Dedicated Single-Page Handout per Retail Shop (SKU | 項目 | Dates | 合計 — no 麵團 column)
     for sc in target_shops:
         sdata = matrix["shops"].get(sc)
         if not sdata:
@@ -762,16 +759,14 @@ def build_special_plan_pdf(
 
         active_rows = [r for r in sdata["rows"] if r["total"] > 0 or r["changed"]]
         hdr_h, row_h, fsz = _fit_row_metrics(len(active_rows), has_footer_note=True)
-        sku_w = 14.0
-        dough_w = 22.0 if use_landscape else 19.0
-        day_w_shop = min(24.0, max(11.0, (page_w - sku_w - dough_w - total_w - 42.0) / max(n_days, 1)))
-        name_w = max(28.0, page_w - sku_w - dough_w - total_w - (day_w_shop * n_days))
+        sku_w = 15.0
+        day_w_shop = min(26.0, max(12.0, (page_w - sku_w - total_w - 50.0) / max(n_days, 1)))
+        name_w = max(36.0, page_w - sku_w - total_w - (day_w_shop * n_days))
 
         pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
+        pdf.set_font(font_family, "", min(8.2, fsz + 0.3))
         pdf.cell(sku_w, hdr_h, "SKU", border=1, fill=True)
         pdf.cell(name_w, hdr_h, "項目", border=1, fill=True)
-        pdf.cell(dough_w, hdr_h, "麵團", border=1, fill=True)
         for d in days:
             lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
             pdf.cell(day_w_shop, hdr_h, lbl, border=1, align="C", fill=True)
@@ -780,8 +775,7 @@ def build_special_plan_pdf(
         for row in active_rows:
             pdf.set_font(font_family, "", fsz)
             pdf.cell(sku_w, row_h, _pdf_safe_text(row["sku"], 8), border=1)
-            pdf.cell(name_w, row_h, _pdf_safe_text(row["name"], 26), border=1)
-            pdf.cell(dough_w, row_h, _pdf_safe_text(row["dough"], 10), border=1)
+            pdf.cell(name_w, row_h, _pdf_safe_text(row["name"], 32), border=1)
             for dcell in row["days"]:
                 q = dcell["qty"]
                 if dcell["changed"]:
@@ -792,8 +786,8 @@ def build_special_plan_pdf(
             pdf.cell(total_w, row_h, _fmt_qty(row["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
 
         pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(7.8, fsz + 0.2))
-        pdf.cell(sku_w + name_w + dough_w, hdr_h, _pdf_safe_text(f"{sdata['shop_label']} 每日合計", 24), border=1, fill=True)
+        pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
+        pdf.cell(sku_w + name_w, hdr_h, _pdf_safe_text(f"{sdata['shop_label']} 每日合計", 28), border=1, fill=True)
         for dtot in sdata["day_totals"]:
             pdf.cell(day_w_shop, hdr_h, _fmt_qty(dtot), border=1, align="C", fill=True)
         pdf.cell(total_w, hdr_h, _fmt_qty(sdata["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
@@ -957,7 +951,7 @@ def build_special_plan_xlsx(
             continue
         ws = wb.create_sheet(title=sc[:31])
         _style_sheet_print(ws)
-        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=4 + n_days)
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=3 + n_days)
         c1 = ws.cell(1, 1, f"{sdata['shop_label']} 特別日落貨表 — {clean_title}")
         c1.fill = hdr_fill
         c1.font = hdr_font
@@ -966,13 +960,13 @@ def build_special_plan_xlsx(
         ws.cell(2, 1, f"日期：{date_range_str}（黃底為特別日臨時調整數量）" + (f" | {note.strip()}" if note.strip() else ""))
         ws.cell(2, 1).font = Font(italic=True, color="78350F", size=10)
 
-        headers_s = ["SKU", "產品名稱", "麵團", *[f"{d['short_date']} ({d['dow_label']})" for d in days], "合計"]
+        headers_s = ["SKU", "項目", *[f"{d['short_date']} ({d['dow_label']})" for d in days], "合計"]
         for c_idx, h in enumerate(headers_s, start=1):
             hc = ws.cell(4, c_idx, h)
             hc.font = th_font
             hc.fill = sub_fill
             hc.border = border
-            if c_idx >= 4:
+            if c_idx >= 3:
                 hc.alignment = Alignment(horizontal="center")
 
         r = 5
@@ -982,17 +976,16 @@ def build_special_plan_xlsx(
                 continue
             ws.cell(r, 1, row["sku"]).border = border
             ws.cell(r, 2, row["name"]).border = border
-            ws.cell(r, 3, row["dough"]).border = border
             for idx, dcell in enumerate(row["days"]):
-                c = ws.cell(r, 4 + idx, dcell["qty"])
+                c = ws.cell(r, 3 + idx, dcell["qty"])
                 c.alignment = Alignment(horizontal="center")
                 c.border = border
                 if dcell["changed"]:
                     c.fill = chg_fill
                     c.font = bold_font
-            scol = get_column_letter(4)
-            ecol = get_column_letter(3 + n_days)
-            tc = ws.cell(r, 4 + n_days, f"=SUM({scol}{r}:{ecol}{r})")
+            scol = get_column_letter(3)
+            ecol = get_column_letter(2 + n_days)
+            tc = ws.cell(r, 3 + n_days, f"=SUM({scol}{r}:{ecol}{r})")
             tc.font = bold_font
             tc.alignment = Alignment(horizontal="right")
             tc.border = border
@@ -1000,11 +993,11 @@ def build_special_plan_xlsx(
 
         if r > start_r:
             ws.cell(r, 1, "每日合計").font = bold_font
-            for c_idx in range(1, 4):
+            for c_idx in range(1, 3):
                 ws.cell(r, c_idx).fill = sub_fill
                 ws.cell(r, c_idx).border = border
             for idx in range(n_days + 1):
-                col = 4 + idx
+                col = 3 + idx
                 col_l = get_column_letter(col)
                 tc = ws.cell(r, col, f"=SUM({col_l}{start_r}:{col_l}{r - 1})")
                 tc.font = bold_font
@@ -1013,10 +1006,9 @@ def build_special_plan_xlsx(
                 tc.border = border
 
         ws.column_dimensions["A"].width = 12
-        ws.column_dimensions["B"].width = 24
-        ws.column_dimensions["C"].width = 16
+        ws.column_dimensions["B"].width = 28
         for idx in range(n_days + 1):
-            ws.column_dimensions[get_column_letter(4 + idx)].width = 12
+            ws.column_dimensions[get_column_letter(3 + idx)].width = 12
 
     buf = io.BytesIO()
     wb.save(buf)
