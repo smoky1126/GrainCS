@@ -12,10 +12,12 @@ import {
   Loader2,
   Mail,
   MapPin,
+  MessageCircle,
   PencilLine,
   Phone,
   RotateCcw,
   Save,
+  Send,
   Sheet,
   ShieldCheck,
   User,
@@ -44,6 +46,55 @@ const FIELD_LABELS_ZH: Record<string, string> = {
   fulfillment_method: '取貨方式',
 }
 
+type ContactTemplateKey = 'unpaid' | 'plate_fee' | 'general'
+
+function normalizeWaDigits(rawPhone: string): string {
+  const digits = (rawPhone || '').replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.length === 8) return `852${digits}`
+  return digits
+}
+
+function buildContactTemplate(
+  key: ContactTemplateKey,
+  order: {
+    order_name: string
+    customer_name?: string
+    pickup_date?: string
+    time_slot?: string
+    shop_label?: string
+    birthday_plate?: string
+  },
+): { subject: string; body: string } {
+  const greet = order.customer_name ? `${order.customer_name} 您好😊` : '您好😊'
+  const when = [order.pickup_date, order.time_slot].filter(Boolean).join(' ')
+  const where = order.shop_label || ''
+  if (key === 'unpaid') {
+    return {
+      subject: `訂單 ${order.order_name} 付款確認提醒`,
+      body:
+        `${greet} 我們收到您的訂單 ${order.order_name}` +
+        `${when ? `（${when}${where ? ` · ${where}` : ''}）` : ''}，` +
+        `但系統顯示訂單尚未完成付款。如已透過 FPS / PayMe / 銀行轉帳付款，麻煩發送入數截圖給我們核對；如需重新付款，請告知我們為您跟進，謝謝🙏`,
+    }
+  }
+  if (key === 'plate_fee') {
+    return {
+      subject: `訂單 ${order.order_name} 生日牌加購確認 (+HK$20)`,
+      body:
+        `${greet} 關於您的訂單 ${order.order_name}，我們見到您填寫了生日牌字句「${order.birthday_plate || ''}」，` +
+        `但訂單內未包含朱古力生日牌項目（每塊 +HK$20）。請問您是否需要加購生日牌並補付 HK$20（可經 FPS / PayMe 入數），還是不需要生日牌呢？麻煩回覆我們確認，謝謝🙏`,
+    }
+  }
+  return {
+    subject: `訂單 ${order.order_name} 客服跟進`,
+    body:
+      `${greet} 關於您的訂單 ${order.order_name}` +
+      `${when ? `（${when}${where ? ` · ${where}` : ''}）` : ''}，` +
+      `想與您確認訂單安排，麻煩回覆我們，謝謝🙏`,
+  }
+}
+
 export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerProps) {
   const qc = useQueryClient()
   const toast = useToast()
@@ -57,6 +108,10 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
   const [internalNote, setInternalNote] = useState('')
   const [dispatchShop, setDispatchShop] = useState('')
   const [copiedSummary, setCopiedSummary] = useState(false)
+  const [contactOpen, setContactOpen] = useState(false)
+  const [contactKey, setContactKey] = useState<ContactTemplateKey>('general')
+  const [contactSubject, setContactSubject] = useState('')
+  const [contactBody, setContactBody] = useState('')
 
   const canEditCs = userRole === 'admin' || userRole === 'cs'
 
@@ -90,8 +145,34 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       setInternalNote(o.internal_note || '')
       setDispatchShop(o.dispatch_shop || '')
       setCopiedSummary(false)
+      const hasPlateBypass = (o.needs_check_reasons || '').includes('未加購牌')
+      const isUnpaid = (o.payment_status || '').toUpperCase() === 'PENDING'
+      const defaultKey: ContactTemplateKey = hasPlateBypass
+        ? 'plate_fee'
+        : isUnpaid
+          ? 'unpaid'
+          : 'general'
+      setContactKey(defaultKey)
+      setContactOpen(hasPlateBypass || isUnpaid)
+      const tpl = buildContactTemplate(defaultKey, o)
+      setContactSubject(tpl.subject)
+      setContactBody(tpl.body)
     }
   }, [data?.order])
+
+  const contactEmailMut = useMutation({
+    mutationFn: () =>
+      api.contactOrderByEmail(orderId!, {
+        subject: contactSubject,
+        body_text: contactBody,
+      }),
+    onSuccess: (res) => {
+      toast.success(`已透過 Gmail 發送提醒至 ${res.to}`)
+    },
+    onError: (err) => {
+      toast.error(`發送電郵失敗：${err instanceof Error ? err.message : String(err)}`)
+    },
+  })
 
   const patchMut = useMutation({
     mutationFn: (payload: Parameters<typeof api.patchOrder>[1]) => api.patchOrder(orderId!, payload),
@@ -104,7 +185,12 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       } else if (res.sheet_sync?.status === 'partial_working_file_only') {
         toast.info(res.sheet_sync.detail || `已更新 Working File 分店（第 ${res.sheet_sync.row} 列），但 Zapiet Sync 受保護未同步`)
       } else if (res.sheet_sync?.synced) {
-        toast.success(`已儲存並同步至 AppSheet 試算表（第 ${res.sheet_sync.row} 列）`)
+        const shopifyNote = res.shopify_sync?.synced
+          ? '及 Shopify'
+          : res.shopify_sync?.status === 'missing_write_scope'
+            ? '（Shopify 缺少 write_orders 權限未寫回）'
+            : ''
+        toast.success(`已儲存並同步至 AppSheet 試算表（第 ${res.sheet_sync.row} 列）${shopifyNote}`)
       } else if (res.sheet_sync?.status === 'sheet_protected' || res.sheet_sync?.status === 'error') {
         toast.error(res.sheet_sync.detail || '本地已儲存，但同步至 Google Sheet 失敗')
       } else if (res.sheet_sync?.status === 'pending_google_config') {
@@ -209,7 +295,17 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
       internal_note: internalNote,
       dispatch_shop: dispatchShop,
       sync_to_sheet: syncToSheet,
+      sync_to_shopify: syncToSheet,
     })
+  }
+
+  const switchContactTemplate = (nextKey: ContactTemplateKey) => {
+    setContactKey(nextKey)
+    if (order) {
+      const tpl = buildContactTemplate(nextKey, order)
+      setContactSubject(tpl.subject)
+      setContactBody(tpl.body)
+    }
   }
 
   const conflictEntries = order?.shopify_conflicts ? Object.entries(order.shopify_conflicts) : []
@@ -377,7 +473,100 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                     在 Shopify 開啟
                   </a>
                 )}
+
+                {canEditCs && (order.customer_phone || order.customer_email) && (
+                  <button
+                    type="button"
+                    onClick={() => setContactOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                      contactOpen
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                        : 'border-[#E7E1D8] bg-white text-stone-700 hover:border-emerald-400 hover:text-emerald-700'
+                    }`}
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    聯絡客人
+                  </button>
+                )}
               </div>
+
+              {/* Quick 1-Click Customer Contact (Unpaid Reminder / +$20 Plate Top-Up / General) */}
+              {canEditCs && contactOpen && (order.customer_phone || order.customer_email) && (
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-950">
+                      <MessageCircle className="h-4 w-4 text-emerald-700" />
+                      快速聯絡客人（WhatsApp / Gmail）
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          { k: 'unpaid', label: '催款提醒' },
+                          { k: 'plate_fee', label: '生日牌補費 (+$20)' },
+                          { k: 'general', label: '一般聯絡' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.k}
+                          type="button"
+                          onClick={() => switchContactTemplate(opt.k)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            contactKey === opt.k
+                              ? 'bg-emerald-700 text-white'
+                              : 'bg-white border border-emerald-200 text-emerald-900 hover:bg-emerald-100/60'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <textarea
+                    rows={3}
+                    value={contactBody}
+                    onChange={(e) => setContactBody(e.target.value)}
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs text-stone-800 leading-relaxed focus:border-emerald-500 focus:outline-none"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {normalizeWaDigits(order.customer_phone || '') && (
+                      <a
+                        href={`https://wa.me/${normalizeWaDigits(order.customer_phone || '')}?text=${encodeURIComponent(contactBody)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        WhatsApp 聯絡
+                      </a>
+                    )}
+                    {order.customer_email && (
+                      <button
+                        type="button"
+                        disabled={contactEmailMut.isPending || !contactBody.trim()}
+                        onClick={() => contactEmailMut.mutate()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50 transition-colors"
+                      >
+                        {contactEmailMut.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Send className="h-3.5 w-3.5" />
+                        )}
+                        直接發送 Gmail
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => copyText(contactBody, '聯絡訊息')}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-emerald-50 transition-colors"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      複製訊息
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Customer & Delivery Contact Card */}
               {hasCustomerInfo && (
@@ -694,7 +883,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                 ) : (
                   <Sheet className="h-3.5 w-3.5" />
                 )}
-                儲存並同步至 Sheet
+                儲存並同步 Sheet & Shopify
               </button>
             </div>
           </div>

@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
 from backend.config import get_settings
 from backend.db import compute_needs_check_reasons_db, get_conn, get_sku_map, log_audit, log_sync, upsert_order, utc_now_iso
+from backend.services.gmail_service import send_direct_gmail
 from backend.services.google_sync import (
     build_gcal_event_payload,
     build_zapiet_sync_row,
@@ -375,6 +376,7 @@ class OrderUpdatePayload(BaseModel):
     fulfillment_status: str | None = None
     clear_overrides: bool = False
     sync_to_sheet: bool = False
+    sync_to_shopify: bool = False
 
 
 _CS_ONLY_FIELDS = (
@@ -448,6 +450,34 @@ async def _safe_sync_order_to_sheet(
     return sheet_sync
 
 
+async def _safe_sync_order_to_shopify(
+    serialized: dict[str, Any],
+    settings: Any,
+    context_label: str,
+) -> dict[str, Any]:
+    """Best-effort write-back of CS edits (note, Zapiet tags, note_attributes) to Shopify Admin API."""
+    client = ShopifyClient(settings)
+    if not client.is_configured:
+        return {"synced": False, "status": "not_configured"}
+    try:
+        res = await client.sync_order_edits_to_shopify(serialized)
+    except Exception as exc:
+        err_msg = f"Shopify 反向寫入失敗：{str(exc)[:200]}"
+        with get_conn() as conn:
+            log_sync(conn, "shopify_writeback", "error", 0, f"{context_label} order={serialized['order_name']} {err_msg}")
+        return {"synced": False, "status": "error", "detail": err_msg}
+
+    with get_conn() as conn:
+        log_sync(
+            conn,
+            "shopify_writeback",
+            "ok" if res.get("synced") else "warn",
+            1 if res.get("synced") else 0,
+            f"{context_label} order={serialized['order_name']} ({res.get('status')}): {str(res.get('detail') or '')[:140]}",
+        )
+    return res
+
+
 @router.patch("/orders/{order_id}")
 async def update_order_local(
     order_id: str,
@@ -458,7 +488,7 @@ async def update_order_local(
     settings = get_settings()
 
     if user.role in {"production", "shop"}:
-        if body.clear_overrides or body.sync_to_sheet or any(
+        if body.clear_overrides or body.sync_to_sheet or body.sync_to_shopify or any(
             getattr(body, f) is not None for f in _CS_ONLY_FIELDS
         ):
             raise HTTPException(status_code=403, detail="廚房/分店權限只可更新備貨狀態")
@@ -616,7 +646,62 @@ async def update_order_local(
     if body.sync_to_sheet:
         sheet_sync = await _safe_sync_order_to_sheet(serialized, settings, order_id, "patch")
 
-    return {"order": serialized, "sheet_sync": sheet_sync}
+    shopify_sync: dict[str, Any] | None = None
+    if body.sync_to_shopify:
+        shopify_sync = await _safe_sync_order_to_shopify(serialized, settings, "patch")
+
+    return {"order": serialized, "sheet_sync": sheet_sync, "shopify_sync": shopify_sync}
+
+
+class OrderContactEmailPayload(BaseModel):
+    subject: str
+    body_text: str
+    from_alias: str = ""
+
+
+@router.post("/orders/{order_id}/contact-email")
+async def contact_order_customer_by_email(
+    order_id: str,
+    body: OrderContactEmailPayload,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Send a quick 1-click reminder email (e.g. unpaid order or +$20 birthday plate) via connected CS Gmail."""
+    if not body.body_text.strip():
+        raise HTTPException(status_code=400, detail="郵件內容不能為空")
+    settings = get_settings()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT order_name, customer_email, customer_name FROM orders WHERE shopify_order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        to_email = str(row["customer_email"] or "").strip()
+        order_name = str(row["order_name"] or order_id)
+    if not to_email:
+        raise HTTPException(status_code=400, detail="此訂單沒有客人電郵地址")
+
+    try:
+        res = await send_direct_gmail(
+            settings,
+            to_email=to_email,
+            subject=body.subject.strip() or f"{settings.short_name} 訂單 {order_name} 跟進通知",
+            body_text=body.body_text.strip(),
+            from_alias=body.from_alias.strip(),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"發送電郵失敗：{exc}") from exc
+
+    with get_conn() as conn:
+        log_audit(
+            conn,
+            actor_email=user.email,
+            action="order_contact_email",
+            target_type="order",
+            target_id=order_id,
+            after={"to": to_email, "subject": body.subject.strip()[:120]},
+        )
+    return res
 
 
 @router.post("/orders/{order_id}/sync-sheet")

@@ -345,6 +345,31 @@ def init_db(db_path: Path | None = None) -> None:
         ):
             if col_name not in inbox_cols:
                 conn.execute(f"ALTER TABLE inbox_threads ADD COLUMN {col_name} {ddl}")
+
+        # Refresh needs_check_reasons on active unfulfilled orders so newly added triggers
+        # (e.g. Trigger #7 birthday-plate bypass detection) surface immediately after upgrades.
+        active_rows = conn.execute(
+            """
+            SELECT * FROM orders
+            WHERE LOWER(fulfillment_status) != 'fulfilled'
+              AND (pickup_date = '' OR pickup_date >= date('now', '-7 days'))
+            """
+        ).fetchall()
+        for row in active_rows:
+            rd = dict(row)
+            items = [
+                dict(ir)
+                for ir in conn.execute(
+                    "SELECT sku, title_en, title_zh, quantity FROM order_items WHERE shopify_order_id = ?",
+                    (rd["shopify_order_id"],),
+                ).fetchall()
+            ]
+            new_reasons = compute_needs_check_reasons_db(rd, items)
+            if new_reasons != str(rd.get("needs_check_reasons") or ""):
+                conn.execute(
+                    "UPDATE orders SET needs_check_reasons = ? WHERE shopify_order_id = ?",
+                    (new_reasons, rd["shopify_order_id"]),
+                )
         conn.commit()
     finally:
         conn.close()
@@ -668,10 +693,15 @@ def compute_needs_check_reasons_db(order: dict[str, Any], items: list[dict[str, 
     has_plate_item = any(
         str(it.get("sku") or "").upper() == "P013"
         or "greeting plate" in str(it.get("title_en") or "").lower()
+        or "生日牌" in str(it.get("title_zh") or "")
+        or "生日牌" in str(it.get("title_en") or "")
         for it in items
     )
-    if has_plate_item and not str(order.get("birthday_plate") or "").strip():
+    has_plate_text = bool(str(order.get("birthday_plate") or "").strip())
+    if has_plate_item and not has_plate_text:
         reasons.append("已訂生日牌但漏填字句")
+    elif has_plate_text and not has_plate_item:
+        reasons.append("寫了生日牌字但未加購牌 (+$20)")
 
     # Trigger #4: Shopify conflict on locked field
     try:

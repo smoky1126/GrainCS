@@ -574,5 +574,140 @@ def test_protected_zapiet_sync_falls_back_to_working_file_and_patch_never_500s(i
     assert "simulated Google network outage" in body["sheet_sync"]["detail"]
 
 
+def test_birthday_plate_bypass_alarm_shopify_writeback_and_contact_email(isolated_env, monkeypatch):
+    """Verify Trigger #7 (+$20 birthday plate bypass), Shopify write-back, and 1-click contact email."""
+    import asyncio
+    from backend.main import app
+    from backend.routers import orders as orders_router
+    from backend.services import shopify_client as sc_mod
+
+    client = TestClient(app)
+    today_s = date.today().isoformat()
+
+    # 1. Customer typed a birthday plate message but deleted P013 (+$20) from cart -> Trigger #7 fires!
+    bypass_payload = {
+        "id": 910001,
+        "name": "#15901",
+        "financial_status": "pending",
+        "fulfillment_status": None,
+        "note": "",
+        "tags": f"Happy Birthday Cheater,M=P&L=227780&D={today_s}T15:00:00Z",
+        "note_attributes": [
+            {"name": "Checkout-Method", "value": "pickup"},
+            {"name": "Pickup-Location-Company", "value": "Jordan"},
+            {"name": "Pickup-Date", "value": today_s},
+        ],
+        "line_items": [{"sku": "G007", "title": "Pistachio 1lb", "quantity": 1}],
+        "customer": {"first_name": "Alex", "last_name": "Ng", "phone": "98887777", "email": "alex@example.com"},
+    }
+    raw = json.dumps(bypass_payload).encode("utf-8")
+    sig = base64.b64encode(hmac.new(b"test-secret-key-123", raw, hashlib.sha256).digest()).decode("ascii")
+    assert client.post(
+        "/webhooks/shopify",
+        content=raw,
+        headers={"X-Shopify-Hmac-Sha256": sig, "Content-Type": "application/json"},
+    ).status_code == 200
+
+    o_bypass = client.get("/api/orders/910001").json()["order"]
+    assert o_bypass["birthday_plate"] == "Happy Birthday Cheater"
+    assert "寫了生日牌字但未加購牌 (+$20)" in o_bypass["needs_check_reasons"]
+
+    # 2. Verify Shopify Admin write-back preserves unrelated tags/attributes & updates Zapiet fields
+    captured_puts: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        @property
+        def is_success(self) -> bool:
+            return 200 <= self.status_code < 300
+
+        def json(self) -> dict:
+            return self._body
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers=None, params=None):
+            return FakeResp(
+                200,
+                {
+                    "order": {
+                        "id": 910001,
+                        "note": "",
+                        "tags": f"Happy Birthday Cheater,M=P&L=227780&D={today_s}T15:00:00Z,VIP",
+                        "note_attributes": [
+                            {"name": "Checkout-Method", "value": "pickup"},
+                            {"name": "Pickup-Date", "value": today_s},
+                            {"name": "Custom-Attr", "value": "keep-me"},
+                        ],
+                    }
+                },
+            )
+
+        async def put(self, url: str, headers=None, json=None):
+            captured_puts.append(json or {})
+            return FakeResp(200, {"order": {"id": 910001}})
+
+    monkeypatch.setattr(sc_mod.httpx, "AsyncClient", FakeAsyncClient)
+    base_s = get_settings()
+    fake_s = base_s.__class__(
+        **{**base_s.__dict__, "shopify_store_domain": "demo.myshopify.com", "shopify_admin_token": "shpat_test"}
+    )
+    sc = sc_mod.ShopifyClient(fake_s)
+    wb_res = asyncio.run(
+        sc.sync_order_edits_to_shopify(
+            {
+                "shopify_order_id": "910001",
+                "pickup_date": "2026-12-28",
+                "time_slot": "16:00-17:00",
+                "fulfillment_method": "pickup",
+                "raw_shop": "Wan Chai",
+                "shop_label": "3.WC自取",
+                "birthday_plate": "Happy Birthday Alex",
+                "customer_note": "Call on arrival",
+            }
+        )
+    )
+    assert wb_res["synced"] is True
+    assert len(captured_puts) == 1
+    sent_order = captured_puts[0]["order"]
+    assert sent_order["note"] == "Call on arrival"
+    assert "Happy Birthday Alex,M=P&L=227780&D=2026-12-28T16:00:00Z&E=17:00" in sent_order["tags"]
+    assert "VIP" in sent_order["tags"]
+    attrs_dict = {a["name"]: a["value"] for a in sent_order["note_attributes"]}
+    assert attrs_dict["Pickup-Date"] == "2026-12-28"
+    assert attrs_dict["Pickup-Time"] == "16:00-17:00"
+    assert attrs_dict["Pickup-Location-Company"] == "Wan Chai"
+    assert attrs_dict["Custom-Attr"] == "keep-me"
+
+    # 3. 1-click order contact email endpoint sends via Gmail & logs audit
+    sent_emails: list[dict] = []
+
+    async def fake_send_direct(_settings, *, to_email, subject, body_text, from_alias=""):
+        sent_emails.append({"to": to_email, "subject": subject, "body": body_text})
+        return {"sent": True, "to": to_email, "external_message_id": "gm_out_1"}
+
+    monkeypatch.setattr(orders_router, "send_direct_gmail", fake_send_direct)
+    r_mail = client.post(
+        "/api/orders/910001/contact-email",
+        json={"subject": "訂單 #15901 生日牌確認", "body_text": "您好，請問需要加購 HK$20 生日牌嗎？"},
+    )
+    assert r_mail.status_code == 200
+    assert r_mail.json()["sent"] is True
+    assert sent_emails[0]["to"] == "alex@example.com"
+
+
+
 
 

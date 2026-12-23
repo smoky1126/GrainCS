@@ -1210,6 +1210,42 @@ async def fetch_gmail_attachment_bytes(
     return _b64url_decode(data)
 
 
+async def send_direct_gmail(
+    settings: AppSettings,
+    *,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    from_alias: str = "",
+) -> dict[str, Any]:
+    """Send a standalone outbound customer email via connected CS Gmail OAuth."""
+    to_addr = (to_email or "").strip()
+    if not to_addr:
+        raise ValueError("缺少客人電郵地址，無法透過 Gmail 發送")
+    if not gmail_connected(settings):
+        raise RuntimeError("尚未連線 Gmail 客服帳號，請先於「AI 統一收件箱」完成 Gmail 連線")
+
+    token = await _get_gmail_access_token(settings)
+    clean_subject = (subject or "訂單跟進通知").strip()
+    mime = MIMEText((body_text or "").strip(), "plain", "utf-8")
+    mime["To"] = to_addr
+    mime["Subject"] = str(Header(clean_subject, "utf-8"))
+    alias = (from_alias or (settings.gmail_cs_mailboxes[0] if settings.gmail_cs_mailboxes else "")).strip()
+    if alias:
+        mime["From"] = alias
+
+    raw_b64 = base64.urlsafe_b64encode(mime.as_bytes()).decode("ascii")
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        r = await client.post(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"raw": raw_b64},
+        )
+        r.raise_for_status()
+        sent = r.json()
+    return {"sent": True, "to": to_addr, "external_message_id": str(sent.get("id") or "")}
+
+
 async def send_gmail_reply(
     settings: AppSettings,
     thread: dict[str, Any],

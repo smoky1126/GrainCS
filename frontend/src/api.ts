@@ -151,15 +151,29 @@ export const api = {
       fulfillment_status?: string
       clear_overrides?: boolean
       sync_to_sheet?: boolean
+      sync_to_shopify?: boolean
     },
   ) =>
     apiFetch<{
       order: OrderRecord
       sheet_sync?: { synced: boolean; status: string; detail?: string; row?: number } | null
+      shopify_sync?: { synced: boolean; status: string; detail?: string } | null
     }>(`/api/orders/${encodeURIComponent(orderId)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+
+  contactOrderByEmail: (
+    orderId: string,
+    payload: { subject: string; body_text: string; from_alias?: string },
+  ) =>
+    apiFetch<{ sent: boolean; to: string; external_message_id?: string }>(
+      `/api/orders/${encodeURIComponent(orderId)}/contact-email`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   resolveConflict: (orderId: string, decision: 'accept_shopify' | 'keep_cs') =>
     apiFetch<{
