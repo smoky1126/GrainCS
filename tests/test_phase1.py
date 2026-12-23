@@ -889,6 +889,111 @@ def test_order_channel_and_draft_creator_staff(isolated_env, monkeypatch):
     assert web_list["orders"][0]["created_by_staff"] == ""
 
 
+def test_shopify_writeback_updates_zapiet_location_id_and_company(isolated_env, monkeypatch):
+    """Verify changing pickup shop in GrainCS swaps L=<loc_id>, Pickup-Location-Id, and Pickup-Location-Company on Shopify."""
+    import asyncio
+    import httpx
+    from backend.db import upsert_order
+    from backend.services.shopify_client import ShopifyClient
+
+    settings = get_settings()
+    sku_map = {"G001": {"sku": "G001", "name_en": "Pistachio 1lb", "name_zh": "開心果 (1磅)", "category": ""}}
+
+    # Seed one existing WC order so GrainCS knows WC's Zapiet Location ID (227781)
+    wc_seed, wc_items = parse_shopify_webhook_order(
+        {
+            "id": 930001,
+            "name": "#23001",
+            "financial_status": "paid",
+            "tags": "M=P&L=227781&D=2026-12-26T12:00:00Z",
+            "note_attributes": [
+                {"name": "Checkout-Method", "value": "pickup"},
+                {"name": "Pickup-Location-Company", "value": "Wan Chai"},
+                {"name": "Pickup-Date", "value": "2026-12-26"},
+            ],
+            "line_items": [{"sku": "G001", "title": "Pistachio 1lb", "quantity": 1}],
+        },
+        settings,
+        sku_map,
+    )
+    with get_conn() as conn:
+        upsert_order(conn, wc_seed, wc_items)
+
+    captured: dict = {}
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self.is_success = True
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None, params=None):
+            return FakeResp(
+                {
+                    "order": {
+                        "id": 930002,
+                        "note": "",
+                        "tags": "Happy Bday,M=P&L=227780&D=2026-12-26T12:30:00Z",
+                        "note_attributes": [
+                            {"name": "Checkout-Method", "value": "pickup"},
+                            {"name": "Pickup-Location-Company", "value": "Jordan"},
+                            {"name": "Pickup-Location-Id", "value": "227780"},
+                            {"name": "Pickup-Date", "value": "2026-12-26"},
+                        ],
+                    }
+                }
+            )
+
+        async def put(self, url, headers=None, json=None):
+            captured["put"] = json
+            return FakeResp({"order": {"id": 930002}})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(ShopifyClient, "is_configured", property(lambda self: True))
+    monkeypatch.setattr(ShopifyClient, "_headers", lambda self: asyncio.sleep(0, result={"X-Shopify-Access-Token": "tok"}))
+
+    client = ShopifyClient(settings)
+    res = asyncio.run(
+        client.sync_order_edits_to_shopify(
+            {
+                "shopify_order_id": "930002",
+                "pickup_date": "2026-12-27",
+                "time_slot": "14:00-15:00",
+                "fulfillment_method": "pickup",
+                "shop_code": "WC",
+                "shop_label": "3.WC自取",
+                "raw_shop": "3.WC自取",
+                "birthday_plate": "Happy Bday",
+                "customer_note": "Changed to WC",
+                "zapiet_raw_tag": "M=P&L=227780&D=2026-12-26T12:30:00Z",
+            }
+        )
+    )
+    assert res["synced"] is True
+    put_order = captured["put"]["order"]
+    assert "M=P&L=227781&D=2026-12-27T14:00:00Z&E=15:00" in put_order["tags"]
+    attrs = {a["name"]: a["value"] for a in put_order["note_attributes"]}
+    assert attrs["Pickup-Location-Id"] == "227781"
+    assert attrs["Pickup-Location-Company"] == "Wan Chai"
+    assert attrs["Pickup-Date"] == "2026-12-27"
+    assert attrs["Pickup-Time"] == "14:00-15:00"
+
+
+
 
 
 

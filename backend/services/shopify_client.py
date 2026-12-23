@@ -104,6 +104,56 @@ class ShopifyClient:
             resp.raise_for_status()
             return dict(resp.json().get("order") or {})
 
+    def _resolve_zapiet_location_for_order(self, order: dict[str, Any]) -> tuple[str, str]:
+        """Resolve (zapiet_location_id, clean_company_name) for the order's target shop."""
+        from backend.db import get_conn
+
+        shop_code = str(order.get("shop_code") or "").strip().upper()
+        shop_label = str(order.get("shop_label") or "").strip()
+        raw_shop = str(order.get("raw_shop") or "").strip()
+        shop_cfg = self.settings.resolve_shop(shop_code or shop_label or raw_shop)
+
+        loc_id = ""
+        clean_company = ""
+        for alias in shop_cfg.aliases:
+            a = str(alias or "").strip()
+            if not a:
+                continue
+            if a.isdigit() and not loc_id:
+                loc_id = a
+            elif not a.isdigit() and not clean_company and len(a) >= 2:
+                clean_company = a
+
+        # Fallback: learn the exact Zapiet L=<id> for this shop_code from existing synced orders
+        if not loc_id and shop_cfg.code and shop_cfg.code not in {"UNASSIGNED", "DELIVERY"}:
+            try:
+                with get_conn() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT zapiet_raw_tag
+                        FROM orders
+                        WHERE shop_code = ? AND zapiet_raw_tag LIKE '%L=%'
+                        ORDER BY order_number_int DESC
+                        LIMIT 15
+                        """,
+                        (shop_cfg.code,),
+                    ).fetchall()
+                counts: dict[str, int] = {}
+                for r in rows:
+                    m = re.search(r"(?:^|&)L=(\d+)", str(r["zapiet_raw_tag"] or ""))
+                    if m:
+                        lid = m.group(1)
+                        counts[lid] = counts.get(lid, 0) + 1
+                if counts:
+                    loc_id = max(counts.items(), key=lambda kv: kv[1])[0]
+            except Exception:
+                pass
+
+        if not clean_company:
+            # Strip numbered/Chinese prefix if raw_shop was set to e.g. "3.WC自取"
+            clean_company = raw_shop if raw_shop and not re.match(r"^\d+\.", raw_shop) else (shop_cfg.code or shop_label)
+        return loc_id, clean_company
+
     async def sync_order_edits_to_shopify(self, order: dict[str, Any]) -> dict[str, Any]:
         """Push CS order edits (note, Zapiet tags, note_attributes) back to Shopify Admin API
         so Shopify & Zapiet stay aligned with GrainCS as the master controller.
@@ -135,12 +185,16 @@ class ShopifyClient:
             plate = str(order.get("birthday_plate") or "").strip()
             raw_z_tag = str(order.get("zapiet_raw_tag") or "").strip()
 
-            # Preserve existing L= (location) and time if present in existing Zapiet tag
+            # Resolve target shop's Zapiet Location ID & clean English company name
+            target_loc_id, target_company = self._resolve_zapiet_location_for_order(order)
+
+            # Update Zapiet tag (M=, L=, D=, E=) using the NEW shop's location ID when available
             existing_z_match = _ZAPIET_TAG_RE.search(live_tags_str) or _ZAPIET_TAG_RE.search(raw_z_tag)
             z_params: list[tuple[str, str]] = []
             if existing_z_match:
                 parsed_z = parse_qs(existing_z_match.group(0), keep_blank_values=True)
-                loc_id = (parsed_z.get("L") or [""])[0]
+                old_loc_id = (parsed_z.get("L") or [""])[0]
+                loc_id = target_loc_id or old_loc_id
                 old_d = (parsed_z.get("D") or [""])[0]
                 old_e = (parsed_z.get("E") or [""])[0]
                 start_hm = ""
@@ -175,7 +229,10 @@ class ShopifyClient:
                         start_hm = p1
                     if re.match(r"^\d{2}:\d{2}$", p2):
                         end_hm = p2
-                z_params = [("M", m_code), ("D", f"{pickup_date}T{start_hm}:00Z")]
+                z_params = [("M", m_code)]
+                if target_loc_id:
+                    z_params.append(("L", target_loc_id))
+                z_params.append(("D", f"{pickup_date}T{start_hm}:00Z"))
                 if end_hm:
                     z_params.append(("E", end_hm))
 
@@ -229,13 +286,22 @@ class ShopifyClient:
                 _set_attr("Delivery-Date", pickup_date)
                 if time_slot:
                     _set_attr("Delivery-Time", time_slot)
+                for stale_k in ("Pickup-Date", "Pickup-Time", "Pickup-Location-Company", "Pickup-Location-Id"):
+                    attr_map.pop(stale_k, None)
+                    if stale_k in attr_order:
+                        attr_order.remove(stale_k)
             else:
                 _set_attr("Pickup-Date", pickup_date)
                 if time_slot:
                     _set_attr("Pickup-Time", time_slot)
-                shop_company = str(order.get("raw_shop") or order.get("shop_label") or "").strip()
-                if shop_company:
-                    _set_attr("Pickup-Location-Company", shop_company)
+                if target_company:
+                    _set_attr("Pickup-Location-Company", target_company)
+                if target_loc_id:
+                    _set_attr("Pickup-Location-Id", target_loc_id)
+                for stale_k in ("Delivery-Date", "Delivery-Time"):
+                    attr_map.pop(stale_k, None)
+                    if stale_k in attr_order:
+                        attr_order.remove(stale_k)
 
             merged_attrs = [{"name": k, "value": attr_map[k]} for k in attr_order]
 
