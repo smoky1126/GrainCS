@@ -1243,7 +1243,12 @@ async def send_direct_gmail(
         )
         r.raise_for_status()
         sent = r.json()
-    return {"sent": True, "to": to_addr, "external_message_id": str(sent.get("id") or "")}
+    return {
+        "sent": True,
+        "to": to_addr,
+        "external_message_id": str(sent.get("id") or ""),
+        "thread_id": str(sent.get("threadId") or ""),
+    }
 
 
 async def send_gmail_reply(

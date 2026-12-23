@@ -691,12 +691,12 @@ def test_birthday_plate_bypass_alarm_shopify_writeback_and_contact_email(isolate
     assert attrs_dict["Pickup-Location-Company"] == "Wan Chai"
     assert attrs_dict["Custom-Attr"] == "keep-me"
 
-    # 3. 1-click order contact email endpoint sends via Gmail & logs audit
+    # 3. 1-click order contact email endpoint sends via Gmail, records in Unified Inbox & audit history
     sent_emails: list[dict] = []
 
     async def fake_send_direct(_settings, *, to_email, subject, body_text, from_alias=""):
         sent_emails.append({"to": to_email, "subject": subject, "body": body_text})
-        return {"sent": True, "to": to_email, "external_message_id": "gm_out_1"}
+        return {"sent": True, "to": to_email, "external_message_id": "gm_out_1", "thread_id": "gm_thread_910001"}
 
     monkeypatch.setattr(orders_router, "send_direct_gmail", fake_send_direct)
     r_mail = client.post(
@@ -705,7 +705,56 @@ def test_birthday_plate_bypass_alarm_shopify_writeback_and_contact_email(isolate
     )
     assert r_mail.status_code == 200
     assert r_mail.json()["sent"] is True
+    assert r_mail.json()["inbox_thread_id"] is not None
     assert sent_emails[0]["to"] == "alex@example.com"
+
+    # Verify outbound Gmail reminder appears in Unified Inbox thread
+    gm_tid = r_mail.json()["inbox_thread_id"]
+    gm_det = client.get(f"/api/inbox/threads/{gm_tid}").json()
+    assert gm_det["thread"]["channel"] == "gmail"
+    assert gm_det["thread"]["matched_order_id"] == "910001"
+    assert len(gm_det["messages"]) == 1
+    assert gm_det["messages"][0]["direction"] == "out"
+
+    # 4. 1-click WhatsApp contact: log_only when outside 24h, and direct YCloud send when within 24h!
+    r_wa_log = client.post(
+        "/api/orders/910001/contact-whatsapp",
+        json={"body_text": "您好，請問需要加購生日牌嗎？", "mode": "log_only"},
+    )
+    assert r_wa_log.status_code == 200
+    assert r_wa_log.json()["sent_via"] == "wa_me_logged"
+
+    from backend.services.inbox_service import upsert_inbound_message
+
+    wa_in = upsert_inbound_message(
+        channel="whatsapp",
+        external_thread_id="wa_85298887777",
+        external_message_id="wamid_in_910001",
+        sender_name="Alex Ng",
+        sender_address="+85298887777",
+        customer_phone="+852 9888 7777",
+        customer_handle="+85298887777",
+        body_text="請問我張單點樣比錢？",
+    )
+    monkeypatch.setattr(orders_router, "ycloud_is_configured", lambda _s: True)
+
+    async def fake_ycloud_send(_settings, _thread, text):
+        return {"sent": True, "external_message_id": "wamid_out_910001"}
+
+    monkeypatch.setattr(orders_router, "send_ycloud_whatsapp_reply", fake_ycloud_send)
+
+    det_after = client.get("/api/orders/910001").json()
+    assert det_after["whatsapp_direct_ready"] is True
+    assert len(det_after["contact_history"]) >= 2
+
+    r_wa_direct = client.post(
+        "/api/orders/910001/contact-whatsapp",
+        json={"body_text": "您好！可以經 FPS 轉數快付款並發送截圖比我哋確認🙏", "mode": "auto"},
+    )
+    assert r_wa_direct.status_code == 200
+    assert r_wa_direct.json()["sent_via"] == "ycloud_api"
+    wa_det = client.get(f"/api/inbox/threads/{wa_in['thread_id']}").json()
+    assert [m["direction"] for m in wa_det["messages"]] == ["in", "out"]
 
 
 

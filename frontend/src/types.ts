@@ -107,6 +107,14 @@ export interface OrdersListResponse {
   sku_totals: SkuTotal[]
 }
 
+export interface OrderContactRecord {
+  channel: 'gmail' | 'whatsapp'
+  actor_email: string
+  created_at: string
+  via: string
+  preview: string
+}
+
 export interface OrderDetailResponse {
   order: OrderRecord
   items: OrderItem[]
@@ -118,6 +126,9 @@ export interface OrderDetailResponse {
     start: { date?: string }
   }
   zapiet_sync_row_preview: (string | number)[]
+  contact_history?: OrderContactRecord[]
+  whatsapp_direct_ready?: boolean
+  whatsapp_thread_id?: number | null
 }
 
 export interface DashboardSummary {

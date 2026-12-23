@@ -167,10 +167,38 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
         body_text: contactBody,
       }),
     onSuccess: (res) => {
-      toast.success(`已透過 Gmail 發送提醒至 ${res.to}`)
+      qc.invalidateQueries({ queryKey: ['order-detail', orderId] })
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      toast.success(`已透過 Gmail 發送提醒至 ${res.to}，並記錄於 AI 統一收件箱`)
     },
     onError: (err) => {
       toast.error(`發送電郵失敗：${err instanceof Error ? err.message : String(err)}`)
+    },
+  })
+
+  const contactWaMut = useMutation({
+    mutationFn: (mode: 'auto' | 'log_only') =>
+      api.contactOrderByWhatsapp(orderId!, {
+        body_text: contactBody,
+        mode,
+      }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['order-detail', orderId] })
+      qc.invalidateQueries({ queryKey: ['inbox-threads'] })
+      if (res.sent_via === 'ycloud_api') {
+        toast.success('已直接經 WhatsApp 發送訊息，並同步記錄至 AI 統一收件箱')
+      } else if (res.sent_via === 'wa_me_fallback') {
+        const waDigits = normalizeWaDigits(order?.customer_phone || '')
+        if (waDigits) {
+          window.open(`https://wa.me/${waDigits}?text=${encodeURIComponent(contactBody)}`, '_blank', 'noopener,noreferrer')
+        }
+        toast.info('已逾 24 小時 API 時限，已為您開啟 WhatsApp 預填訊息（送出後將自動同步至 AI 統一收件箱）')
+      } else {
+        toast.info('已開啟 WhatsApp 並標記聯絡紀錄（送出後將自動同步至 AI 統一收件箱）')
+      }
+    },
+    onError: (err) => {
+      toast.error(`WhatsApp 聯絡失敗：${err instanceof Error ? err.message : String(err)}`)
     },
   })
 
@@ -530,17 +558,35 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                   />
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {normalizeWaDigits(order.customer_phone || '') && (
-                      <a
-                        href={`https://wa.me/${normalizeWaDigits(order.customer_phone || '')}?text=${encodeURIComponent(contactBody)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
-                      >
-                        <MessageCircle className="h-3.5 w-3.5" />
-                        WhatsApp 聯絡
-                      </a>
-                    )}
+                    {normalizeWaDigits(order.customer_phone || '') &&
+                      (data?.whatsapp_direct_ready ? (
+                        <button
+                          type="button"
+                          disabled={contactWaMut.isPending || !contactBody.trim()}
+                          onClick={() => contactWaMut.mutate('auto')}
+                          title="此客人 24 小時內曾發 WhatsApp 訊息，可直接經 YCloud 發送並記錄於 AI 統一收件箱"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+                        >
+                          {contactWaMut.isPending ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Send className="h-3.5 w-3.5" />
+                          )}
+                          直接經 WhatsApp 發送
+                        </button>
+                      ) : (
+                        <a
+                          href={`https://wa.me/${normalizeWaDigits(order.customer_phone || '')}?text=${encodeURIComponent(contactBody)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={() => contactWaMut.mutate('log_only')}
+                          title="開啟 WhatsApp 預填訊息，發送後 YCloud 會自動同步到 AI 統一收件箱"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          WhatsApp 聯絡
+                        </a>
+                      ))}
                     {order.customer_email && (
                       <button
                         type="button"
@@ -565,6 +611,28 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                       複製訊息
                     </button>
                   </div>
+
+                  {data?.contact_history && data.contact_history.length > 0 && (
+                    <div className="border-t border-emerald-200/70 pt-2 space-y-1">
+                      <div className="text-[11px] font-bold text-emerald-900">
+                        已聯絡紀錄（避免同事重複提醒）
+                      </div>
+                      {data.contact_history.slice(0, 3).map((ch, idx) => (
+                        <div
+                          key={`${ch.created_at}-${idx}`}
+                          className="flex items-center justify-between gap-2 text-[11px] text-emerald-900/80"
+                        >
+                          <span className="truncate">
+                            {ch.channel === 'gmail' ? 'Gmail' : 'WhatsApp'} · {ch.actor_email.split('@')[0]}
+                            {ch.preview ? `：${ch.preview}` : ''}
+                          </span>
+                          <span className="shrink-0 tabular-nums text-emerald-800/70">
+                            {ch.created_at.replace('T', ' ').slice(5, 16)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 

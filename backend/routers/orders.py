@@ -13,6 +13,9 @@ from backend.auth import AuthenticatedUser, get_current_user, require_roles
 from backend.config import get_settings
 from backend.db import compute_needs_check_reasons_db, get_conn, get_sku_map, log_audit, log_sync, upsert_order, utc_now_iso
 from backend.services.gmail_service import send_direct_gmail
+from backend.services.inbox_service import record_outbound_message
+from backend.services.ycloud_service import send_ycloud_whatsapp_reply, ycloud_is_configured
+from backend.services.zapiet_parser import normalize_hk_phone
 from backend.services.google_sync import (
     build_gcal_event_payload,
     build_zapiet_sync_row,
@@ -332,6 +335,38 @@ def export_kitchen_pdf(
     )
 
 
+def _find_whatsapp_thread_for_phone(conn: Any, raw_phone: str) -> Any | None:
+    digits = "".join(ch for ch in (raw_phone or "") if ch.isdigit())
+    if len(digits) < 8:
+        return None
+    tail = digits[-8:]
+    return conn.execute(
+        """
+        SELECT * FROM inbox_threads
+        WHERE channel = 'whatsapp'
+          AND (
+            REPLACE(REPLACE(REPLACE(customer_phone, ' ', ''), '-', ''), '+', '') LIKE ?
+            OR REPLACE(REPLACE(REPLACE(customer_handle, ' ', ''), '-', ''), '+', '') LIKE ?
+          )
+        ORDER BY last_message_at DESC
+        LIMIT 1
+        """,
+        (f"%{tail}", f"%{tail}"),
+    ).fetchone()
+
+
+def _is_within_24h_iso(iso_ts: str) -> bool:
+    if not iso_ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt) <= timedelta(hours=24)
+    except Exception:
+        return False
+
+
 @router.get("/orders/{order_id}")
 def get_order_detail(
     order_id: str,
@@ -348,6 +383,41 @@ def get_order_detail(
             "SELECT id, sku, title_en, title_zh, quantity FROM order_items WHERE shopify_order_id = ? ORDER BY id ASC",
             (order_id,),
         ).fetchall()
+        contact_rows = conn.execute(
+            """
+            SELECT actor_email, action, after_json, created_at
+            FROM audit_log
+            WHERE target_type = 'order' AND target_id = ?
+              AND action IN ('order_contact_email', 'order_contact_whatsapp')
+            ORDER BY id DESC
+            LIMIT 5
+            """,
+            (order_id,),
+        ).fetchall()
+        wa_thread = _find_whatsapp_thread_for_phone(conn, str(row["customer_phone"] or ""))
+
+    contact_history: list[dict[str, Any]] = []
+    for cr in contact_rows:
+        try:
+            meta = json.loads(cr["after_json"] or "{}") or {}
+        except Exception:
+            meta = {}
+        contact_history.append(
+            {
+                "channel": "gmail" if cr["action"] == "order_contact_email" else "whatsapp",
+                "actor_email": str(cr["actor_email"] or ""),
+                "created_at": str(cr["created_at"] or ""),
+                "via": str(meta.get("via") or ("gmail" if cr["action"] == "order_contact_email" else "wa_me")),
+                "preview": str(meta.get("preview") or meta.get("subject") or "")[:90],
+            }
+        )
+
+    wa_direct_ready = bool(
+        wa_thread
+        and ycloud_is_configured(settings)
+        and _is_within_24h_iso(str(wa_thread["last_inbound_at"] or ""))
+    )
+
     order = _serialize_order(row, today)
     return {
         "order": order,
@@ -355,6 +425,9 @@ def get_order_detail(
         "shopify_admin_url": shopify.admin_order_url(order_id),
         "gcal_preview": build_gcal_event_payload(order, settings),
         "zapiet_sync_row_preview": build_zapiet_sync_row(order),
+        "contact_history": contact_history,
+        "whatsapp_direct_ready": wa_direct_ready,
+        "whatsapp_thread_id": int(wa_thread["id"]) if wa_thread else None,
     }
 
 
@@ -671,37 +744,190 @@ async def contact_order_customer_by_email(
     settings = get_settings()
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT order_name, customer_email, customer_name FROM orders WHERE shopify_order_id = ?",
+            "SELECT order_name, customer_email, customer_name, customer_phone FROM orders WHERE shopify_order_id = ?",
             (order_id,),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="找不到此訂單")
         to_email = str(row["customer_email"] or "").strip()
         order_name = str(row["order_name"] or order_id)
+        cust_name = str(row["customer_name"] or "").strip() or to_email
+        cust_phone = str(row["customer_phone"] or "").strip()
     if not to_email:
         raise HTTPException(status_code=400, detail="此訂單沒有客人電郵地址")
 
+    final_subject = body.subject.strip() or f"{settings.short_name} 訂單 {order_name} 跟進通知"
     try:
         res = await send_direct_gmail(
             settings,
             to_email=to_email,
-            subject=body.subject.strip() or f"{settings.short_name} 訂單 {order_name} 跟進通知",
+            subject=final_subject,
             body_text=body.body_text.strip(),
             from_alias=body.from_alias.strip(),
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"發送電郵失敗：{exc}") from exc
 
+    # Record outbound reminder in Unified Inbox using Gmail's real threadId so customer replies thread cleanly
+    inbox_thread_id: int | None = None
+    gmail_tid = str(res.get("thread_id") or "").strip() or f"order_email_{order_id}"
+    now = utc_now_iso()
     with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id FROM inbox_threads WHERE channel = 'gmail' AND external_thread_id = ?",
+            (gmail_tid,),
+        ).fetchone()
+        if existing:
+            inbox_thread_id = int(existing["id"])
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO inbox_threads (
+                    channel, external_thread_id, subject, mailbox_tag,
+                    customer_name, customer_email, customer_phone, customer_handle,
+                    status, is_payment_proof, matched_order_id, unread_count,
+                    last_message_preview, last_message_at, last_inbound_at, created_at, updated_at
+                ) VALUES ('gmail', ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, 0, ?, ?, '', ?, ?)
+                """,
+                (
+                    gmail_tid,
+                    final_subject,
+                    body.from_alias.strip() or (settings.gmail_cs_mailboxes[0] if settings.gmail_cs_mailboxes else "cs@"),
+                    cust_name,
+                    to_email.lower(),
+                    cust_phone,
+                    to_email.lower(),
+                    order_id,
+                    f"你：{body.body_text.strip()[:120]}",
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            inbox_thread_id = int(cur.lastrowid)
+
         log_audit(
             conn,
             actor_email=user.email,
             action="order_contact_email",
             target_type="order",
             target_id=order_id,
-            after={"to": to_email, "subject": body.subject.strip()[:120]},
+            after={
+                "to": to_email,
+                "subject": final_subject[:120],
+                "via": "gmail",
+                "preview": body.body_text.strip()[:90],
+                "inbox_thread_id": inbox_thread_id,
+            },
         )
-    return res
+
+    if inbox_thread_id is not None:
+        record_outbound_message(
+            thread_id=inbox_thread_id,
+            body_text=body.body_text.strip(),
+            actor_email=user.email,
+            actor_name=user.name or user.email,
+            external_message_id=str(res.get("external_message_id") or ""),
+            resolve_thread=False,
+            created_at=now,
+            log_audit_entry=False,
+        )
+
+    return {**res, "inbox_thread_id": inbox_thread_id}
+
+
+class OrderContactWhatsappPayload(BaseModel):
+    body_text: str
+    mode: str = "auto"  # "auto" (direct via YCloud if within 24h else wa_me_fallback) | "log_only"
+
+
+@router.post("/orders/{order_id}/contact-whatsapp")
+async def contact_order_customer_by_whatsapp(
+    order_id: str,
+    body: OrderContactWhatsappPayload,
+    user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Send a WhatsApp reminder directly via YCloud (when within 24h customer window) and record
+    in Unified Inbox, or log a wa.me outbound reminder so staff never double-contact the customer.
+    """
+    text = body.body_text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="訊息內容不能為空")
+    settings = get_settings()
+
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT order_name, customer_phone, customer_name FROM orders WHERE shopify_order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        raw_phone = str(row["customer_phone"] or "").strip()
+        wa_thread = _find_whatsapp_thread_for_phone(conn, raw_phone)
+
+    if not raw_phone:
+        raise HTTPException(status_code=400, detail="此訂單沒有客人電話號碼")
+
+    wa_direct_ok = bool(
+        body.mode != "log_only"
+        and wa_thread
+        and ycloud_is_configured(settings)
+        and _is_within_24h_iso(str(wa_thread["last_inbound_at"] or ""))
+    )
+
+    if wa_direct_ok and wa_thread is not None:
+        thread_dict = dict(wa_thread)
+        try:
+            send_res = await send_ycloud_whatsapp_reply(settings, thread_dict, text)
+            tid = int(thread_dict["id"])
+            record_outbound_message(
+                thread_id=tid,
+                body_text=text,
+                actor_email=user.email,
+                actor_name=user.name or user.email,
+                external_message_id=str(send_res.get("external_message_id") or ""),
+                resolve_thread=False,
+                log_audit_entry=False,
+            )
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE inbox_threads SET matched_order_id = CASE WHEN matched_order_id = '' THEN ? ELSE matched_order_id END WHERE id = ?",
+                    (order_id, tid),
+                )
+                log_audit(
+                    conn,
+                    actor_email=user.email,
+                    action="order_contact_whatsapp",
+                    target_type="order",
+                    target_id=order_id,
+                    after={"phone": normalize_hk_phone(raw_phone), "via": "ycloud_api", "preview": text[:90], "inbox_thread_id": tid},
+                )
+            return {"sent": True, "sent_via": "ycloud_api", "inbox_thread_id": tid}
+        except Exception as exc:
+            # Fall back smoothly to wa.me if Meta rejects outside 24h window
+            return {"sent": False, "sent_via": "wa_me_fallback", "detail": str(exc)[:180]}
+
+    # Outside 24h window (or log_only right when staff clicks wa.me):
+    # Log contact audit so other staff immediately see "already reminded"; YCloud echo will record the exact message once sent.
+    with get_conn() as conn:
+        log_audit(
+            conn,
+            actor_email=user.email,
+            action="order_contact_whatsapp",
+            target_type="order",
+            target_id=order_id,
+            after={
+                "phone": normalize_hk_phone(raw_phone),
+                "via": "wa_me",
+                "preview": text[:90],
+                "inbox_thread_id": int(wa_thread["id"]) if wa_thread else None,
+            },
+        )
+    return {
+        "sent": True,
+        "sent_via": "wa_me_logged",
+        "inbox_thread_id": int(wa_thread["id"]) if wa_thread else None,
+    }
 
 
 @router.post("/orders/{order_id}/sync-sheet")

@@ -233,8 +233,8 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
                                     channel, external_thread_id, subject, mailbox_tag,
                                     customer_name, customer_email, customer_phone, customer_handle,
                                     status, is_payment_proof, matched_order_id, unread_count,
-                                    last_message_preview, last_message_at, last_inbound_at, updated_at
-                                ) VALUES (?, ?, '', '', ?, '', '', ?, 'pending', 0, '', 0, ?, ?, '', ?)
+                                    last_message_preview, last_message_at, last_inbound_at, created_at, updated_at
+                                ) VALUES (?, ?, '', '', ?, '', '', ?, 'pending', 0, '', 0, ?, ?, '', ?, ?)
                                 """,
                                 (
                                     channel,
@@ -242,6 +242,7 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
                                     f"{'IG' if channel == 'instagram' else 'FB'} 客人 {customer_id[-4:]}",
                                     customer_id,
                                     f"你：{body[:120]}",
+                                    ts_iso,
                                     ts_iso,
                                     utc_now_iso(),
                                 ),
@@ -519,10 +520,10 @@ async def sync_meta_conversations(
                                             channel, external_thread_id, subject, mailbox_tag,
                                             customer_name, customer_email, customer_phone, customer_handle,
                                             status, is_payment_proof, matched_order_id, unread_count,
-                                            last_message_preview, last_message_at, last_inbound_at, updated_at
-                                        ) VALUES (?, ?, '', '', ?, '', '', ?, 'pending', 0, '', 0, ?, ?, '', ?)
+                                            last_message_preview, last_message_at, last_inbound_at, created_at, updated_at
+                                        ) VALUES (?, ?, '', '', ?, '', '', ?, 'pending', 0, '', 0, ?, ?, '', ?, ?)
                                         """,
-                                        (channel, ext_tid, cust_name, cust_id, f"你：{body[:120]}", ts_iso, utc_now_iso()),
+                                        (channel, ext_tid, cust_name, cust_id, f"你：{body[:120]}", ts_iso, ts_iso, utc_now_iso()),
                                     )
                                     thread_id = int(cur.lastrowid)
                         record_outbound_message(

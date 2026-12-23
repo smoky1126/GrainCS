@@ -167,13 +167,27 @@ export const api = {
     orderId: string,
     payload: { subject: string; body_text: string; from_alias?: string },
   ) =>
-    apiFetch<{ sent: boolean; to: string; external_message_id?: string }>(
+    apiFetch<{ sent: boolean; to: string; external_message_id?: string; inbox_thread_id?: number | null }>(
       `/api/orders/${encodeURIComponent(orderId)}/contact-email`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
     ),
+
+  contactOrderByWhatsapp: (
+    orderId: string,
+    payload: { body_text: string; mode?: 'auto' | 'log_only' },
+  ) =>
+    apiFetch<{
+      sent: boolean
+      sent_via: 'ycloud_api' | 'wa_me_fallback' | 'wa_me_logged'
+      inbox_thread_id?: number | null
+      detail?: string
+    }>(`/api/orders/${encodeURIComponent(orderId)}/contact-whatsapp`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   resolveConflict: (orderId: string, decision: 'accept_shopify' | 'keep_cs') =>
     apiFetch<{
