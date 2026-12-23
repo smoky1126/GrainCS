@@ -10,6 +10,7 @@ import {
   Copy,
   ExternalLink,
   Flame,
+  History,
   Loader2,
   Mail,
   MapPin,
@@ -113,6 +114,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
   const [contactKey, setContactKey] = useState<ContactTemplateKey>('general')
   const [contactSubject, setContactSubject] = useState('')
   const [contactBody, setContactBody] = useState('')
+  const [historyOpen, setHistoryOpen] = useState(false)
 
   const canEditCs = userRole === 'admin' || userRole === 'cs'
 
@@ -120,6 +122,16 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
     queryKey: ['order-detail', orderId],
     queryFn: () => api.getOrderDetail(orderId!),
     enabled: Boolean(orderId),
+  })
+
+  const {
+    data: historyData,
+    isFetching: historyLoading,
+    refetch: refetchHistory,
+  } = useQuery({
+    queryKey: ['order-history', orderId],
+    queryFn: () => api.getOrderHistory(orderId!),
+    enabled: Boolean(orderId && historyOpen),
   })
 
   useEffect(() => {
@@ -155,6 +167,7 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
           : 'general'
       setContactKey(defaultKey)
       setContactOpen(hasPlateBypass || isUnpaid)
+      setHistoryOpen(false)
       const tpl = buildContactTemplate(defaultKey, o)
       setContactSubject(tpl.subject)
       setContactBody(tpl.body)
@@ -964,6 +977,114 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                   )}
                 </>
               )}
+
+              {/* Collapsible Order Change History (GrainCS + Google Sheet + Shopify / Zapiet) */}
+              <div className="rounded-2xl border border-[#E7E1D8] bg-white overflow-hidden text-xs">
+                <button
+                  type="button"
+                  onClick={() => setHistoryOpen((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 px-4 py-3 font-semibold text-stone-700 hover:bg-[#FAF8F5] transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <History className="h-3.5 w-3.5 text-amber-700" />
+                    訂單變更紀錄（GrainCS / Google Sheet / Shopify · Zapiet）
+                  </span>
+                  <span className="text-[11px] text-stone-400">
+                    {historyOpen ? '收起' : '展開查看'}
+                  </span>
+                </button>
+
+                {historyOpen && (
+                  <div className="border-t border-[#E7E1D8]/70 px-4 py-3 space-y-2.5 bg-[#FAF8F5]/50">
+                    <div className="flex items-center justify-between text-[11px] text-stone-500">
+                      <span>顯示同事修正、試算表修改及 Shopify / Zapiet 時間軸</span>
+                      <button
+                        type="button"
+                        disabled={historyLoading}
+                        onClick={() => refetchHistory()}
+                        className="font-semibold text-amber-800 hover:underline disabled:opacity-50"
+                      >
+                        {historyLoading ? '讀取中…' : '重新整理'}
+                      </button>
+                    </div>
+
+                    {historyLoading && !historyData ? (
+                      <div className="flex items-center gap-2 py-4 text-stone-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-700" />
+                        正在讀取訂單變更紀錄…
+                      </div>
+                    ) : !historyData?.entries?.length ? (
+                      <div className="rounded-xl bg-white border border-[#E7E1D8] px-3 py-3 text-stone-400 text-center">
+                        暫無變更紀錄
+                      </div>
+                    ) : (
+                      <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                        {historyData.entries.map((ev) => {
+                          const badge =
+                            ev.source === 'graincs'
+                              ? { label: 'GrainCS', cls: 'bg-amber-100 text-amber-900' }
+                              : ev.source === 'sheet'
+                                ? { label: 'Google Sheet', cls: 'bg-sky-100 text-sky-800' }
+                                : ev.source === 'zapiet'
+                                  ? { label: 'Zapiet', cls: 'bg-violet-100 text-violet-800' }
+                                  : { label: 'Shopify', cls: 'bg-emerald-100 text-emerald-800' }
+                          let hkTime = ev.created_at.replace('T', ' ').slice(5, 16)
+                          try {
+                            const dt = new Date(ev.created_at)
+                            if (!Number.isNaN(dt.getTime())) {
+                              hkTime = new Intl.DateTimeFormat('zh-HK', {
+                                timeZone: 'Asia/Hong_Kong',
+                                month: '2-digit',
+                                day: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                hour12: false,
+                              }).format(dt)
+                            }
+                          } catch {
+                            // fallback above
+                          }
+                          return (
+                            <div
+                              key={ev.id}
+                              className="rounded-xl border border-[#E7E1D8] bg-white p-2.5 space-y-1"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                                    {badge.label}
+                                  </span>
+                                  <span className="font-bold text-stone-900">{ev.actor}</span>
+                                </div>
+                                <span className="text-[10px] text-stone-400 tabular-nums">{hkTime}</span>
+                              </div>
+                              <div className="text-[11px] text-stone-700 leading-relaxed">
+                                {ev.summary}
+                              </div>
+                              {ev.changes.length > 0 && (
+                                <div className="mt-1 space-y-0.5 border-t border-stone-100 pt-1 text-[11px]">
+                                  {ev.changes.map((c, idx) => (
+                                    <div key={`${c.field}-${idx}`} className="text-stone-600 break-words">
+                                      <span className="font-semibold text-stone-500">{c.label}：</span>
+                                      <span className="line-through text-stone-400 mr-1">
+                                        {c.before || '（空）'}
+                                      </span>
+                                      <span className="text-stone-400 mr-1">→</span>
+                                      <span className="font-bold text-stone-900">
+                                        {c.after || '（空）'}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* Collapsed Technical Sync Preview */}
               {canEditCs && (

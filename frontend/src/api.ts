@@ -12,6 +12,7 @@ import type {
   M18MatrixResponse,
   MeResponse,
   OrderDetailResponse,
+  OrderHistoryResponse,
   OrderRecord,
   OrderSlice,
   OrdersListResponse,
@@ -134,6 +135,9 @@ export const api = {
 
   getOrderDetail: (orderId: string) =>
     apiFetch<OrderDetailResponse>(`/api/orders/${encodeURIComponent(orderId)}`),
+
+  getOrderHistory: (orderId: string) =>
+    apiFetch<OrderHistoryResponse>(`/api/orders/${encodeURIComponent(orderId)}/history`),
 
   patchOrder: (
     orderId: string,

@@ -504,6 +504,164 @@ def _is_within_24h_iso(iso_ts: str) -> bool:
         return False
 
 
+_HISTORY_FIELD_LABELS = {
+    "pickup_date": "取貨 / 送貨日期",
+    "time_slot": "時段",
+    "shop_label": "分店 / 方式",
+    "shop_code": "分店代碼",
+    "fulfillment_method": "取貨方式",
+    "birthday_plate": "生日牌",
+    "customer_note": "客人備註",
+    "internal_note": "內部備註",
+    "dispatch_shop": "出車分店",
+    "payment_status": "付款狀態",
+    "fulfillment_status": "出貨狀態",
+    "kitchen_checked": "廚房備貨",
+    "sku_csv": "產品 SKU",
+    "qty_csv": "數量",
+}
+
+_HISTORY_ACTION_LABELS = {
+    "order_cs_correction": "修正訂單資料",
+    "order_update": "更新訂單狀態",
+    "shopify_zapiet_update": "Shopify / Zapiet 資料更新",
+    "working_file_sheet_edit": "Google Sheet (Working File) 手動修改",
+    "conflict_accept_shopify": "衝突處理：套用 Shopify 最新資料",
+    "conflict_keep_cs": "衝突處理：保留 CS 人工修正",
+    "order_contact_email": "發送 Gmail 聯絡客人",
+    "order_contact_whatsapp": "透過 WhatsApp 聯絡客人",
+    "watchdog_auto_heal": "Watchdog 一鍵修復試算表同步",
+}
+
+
+@router.get("/orders/{order_id}/history")
+async def get_order_change_history(
+    order_id: str,
+    include_shopify_events: bool = Query(default=True),
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return unified change history for an order: GrainCS staff edits + Google Sheet edits
+    + Shopify/Zapiet webhook diffs + live Shopify native Order Timeline events.
+    """
+    settings = get_settings()
+    with get_conn() as conn:
+        exists = conn.execute(
+            "SELECT shopify_order_id, order_name, created_at FROM orders WHERE shopify_order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="找不到此訂單")
+        audit_rows = conn.execute(
+            """
+            SELECT id, actor_email, action, before_json, after_json, created_at
+            FROM audit_log
+            WHERE target_type = 'order' AND target_id = ?
+            ORDER BY id DESC
+            LIMIT 60
+            """,
+            (order_id,),
+        ).fetchall()
+
+    entries: list[dict[str, Any]] = []
+    for r in audit_rows:
+        actor_raw = str(r["actor_email"] or "").strip()
+        action = str(r["action"] or "")
+        try:
+            before_d = json.loads(r["before_json"] or "{}") or {}
+        except Exception:
+            before_d = {}
+        try:
+            after_d = json.loads(r["after_json"] or "{}") or {}
+        except Exception:
+            after_d = {}
+
+        if action == "shopify_zapiet_update" or actor_raw == "shopify@webhook":
+            source = "shopify_webhook"
+            actor_label = "Shopify / Zapiet"
+        elif action == "working_file_sheet_edit" or actor_raw == "sheet@working_file":
+            source = "sheet"
+            actor_label = "Google Sheet (Working File)"
+        else:
+            source = "graincs"
+            u_cfg = settings.users.get(actor_raw.lower())
+            actor_label = u_cfg.name if u_cfg else (actor_raw.split("@")[0] if "@" in actor_raw else actor_raw or "CS")
+
+        changes: list[dict[str, str]] = []
+        if isinstance(after_d, dict):
+            for k, new_val in after_d.items():
+                if k in _HISTORY_FIELD_LABELS:
+                    old_val = before_d.get(k) if isinstance(before_d, dict) else ""
+                    changes.append(
+                        {
+                            "field": k,
+                            "label": _HISTORY_FIELD_LABELS[k],
+                            "before": "" if old_val is None else str(old_val),
+                            "after": "" if new_val is None else str(new_val),
+                        }
+                    )
+
+        summary = _HISTORY_ACTION_LABELS.get(action, action)
+        if action in {"order_contact_email", "order_contact_whatsapp"} and isinstance(after_d, dict):
+            prev = str(after_d.get("preview") or after_d.get("subject") or "").strip()
+            if prev:
+                summary = f"{summary}：{prev[:80]}"
+
+        entries.append(
+            {
+                "id": f"audit_{r['id']}",
+                "source": source,
+                "actor": actor_label,
+                "actor_email": actor_raw if source == "graincs" else "",
+                "action": action,
+                "summary": summary,
+                "changes": changes,
+                "created_at": str(r["created_at"] or ""),
+            }
+        )
+
+    shopify_events_loaded = False
+    if include_shopify_events:
+        shopify = ShopifyClient(settings)
+        if shopify.is_configured:
+            sh_events = await shopify.fetch_order_events(order_id, limit=25)
+            shopify_events_loaded = True
+            for ev in sh_events:
+                author = ev["author"] or "Shopify"
+                is_zapiet = "zapiet" in author.lower() or "zapiet" in ev["message"].lower()
+                entries.append(
+                    {
+                        "id": ev["id"],
+                        "source": "zapiet" if is_zapiet else "shopify_event",
+                        "actor": author,
+                        "actor_email": "",
+                        "action": ev["verb"] or "shopify_event",
+                        "summary": ev["message"] or ev["verb"] or "Shopify 事件",
+                        "changes": [],
+                        "created_at": ev["created_at"],
+                    }
+                )
+
+    def _sort_key(item: dict[str, Any]) -> str:
+        ts = str(item.get("created_at") or "")
+        if not ts:
+            return ""
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+        except Exception:
+            return ts
+
+    entries.sort(key=_sort_key, reverse=True)
+    return {
+        "order_id": order_id,
+        "order_name": str(exists["order_name"] or ""),
+        "shopify_events_loaded": shopify_events_loaded,
+        "entries": entries[:60],
+    }
+
+
 @router.get("/orders/{order_id}")
 def get_order_detail(
     order_id: str,

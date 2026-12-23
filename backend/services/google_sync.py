@@ -19,7 +19,7 @@ from urllib.parse import quote
 import httpx
 
 from backend.config import ROOT, AppSettings
-from backend.db import compute_needs_check_reasons_db, get_conn, log_sync, utc_now_iso
+from backend.db import compute_needs_check_reasons_db, get_conn, log_audit, log_sync, utc_now_iso
 
 _TOKEN_CACHE: dict[str, Any] = {"token": "", "exp": 0.0, "sa_path": ""}
 _SHEET_WRITE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
@@ -700,6 +700,28 @@ async def sync_working_file_overrides_from_sheet(
                 "shopify_conflict_json": json.dumps(conflicts, ensure_ascii=False),
             }
             reasons = compute_needs_check_reasons_db(merged, items)
+
+            wf_before: dict[str, Any] = {}
+            wf_after: dict[str, Any] = {}
+            if new_shop_label != ex["shop_label"]:
+                wf_before["shop_label"] = ex["shop_label"]
+                wf_after["shop_label"] = new_shop_label
+            if new_date != ex["pickup_date"]:
+                wf_before["pickup_date"] = ex["pickup_date"]
+                wf_after["pickup_date"] = new_date
+            if new_plate != ex["birthday_plate"]:
+                wf_before["birthday_plate"] = ex["birthday_plate"]
+                wf_after["birthday_plate"] = new_plate
+            if wf_after:
+                log_audit(
+                    conn,
+                    actor_email="sheet@working_file",
+                    action="working_file_sheet_edit",
+                    target_type="order",
+                    target_id=str(ex["shopify_order_id"]),
+                    before=wf_before,
+                    after=wf_after,
+                )
 
             conn.execute(
                 """

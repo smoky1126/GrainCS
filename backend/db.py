@@ -663,6 +663,37 @@ def upsert_order(conn: sqlite3.Connection, order: dict[str, Any], items: list[di
         ),
     )
 
+    # Record Shopify / Zapiet field-level change history in audit_log when an existing order changes
+    if existing is not None and is_live_shopify:
+        sh_before: dict[str, Any] = {}
+        sh_after: dict[str, Any] = {}
+        for tracked in (
+            "pickup_date",
+            "time_slot",
+            "shop_label",
+            "birthday_plate",
+            "customer_note",
+            "payment_status",
+            "fulfillment_status",
+            "sku_csv",
+            "qty_csv",
+        ):
+            old_v = str(existing[tracked] or "").strip()
+            new_v = str(merged.get(tracked) or "").strip()
+            if old_v != new_v:
+                sh_before[tracked] = old_v
+                sh_after[tracked] = new_v
+        if sh_after:
+            log_audit(
+                conn,
+                actor_email="shopify@webhook",
+                action="shopify_zapiet_update",
+                target_type="order",
+                target_id=order_id,
+                before=sh_before,
+                after=sh_after,
+            )
+
     conn.execute("DELETE FROM order_items WHERE shopify_order_id = ?", (order_id,))
     for it in items:
         conn.execute(

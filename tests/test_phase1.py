@@ -756,6 +756,55 @@ def test_birthday_plate_bypass_alarm_shopify_writeback_and_contact_email(isolate
     wa_det = client.get(f"/api/inbox/threads/{wa_in['thread_id']}").json()
     assert [m["direction"] for m in wa_det["messages"]] == ["in", "out"]
 
+    # 5. Order Change History merges GrainCS edits + Shopify/Zapiet webhook diffs + live Shopify events
+    # Trigger a GrainCS edit + a Shopify/Zapiet webhook update (payment pending -> paid)
+    assert client.patch(
+        "/api/orders/910001",
+        json={"customer_note": "CS added delivery instructions", "sync_to_sheet": False},
+    ).status_code == 200
+
+    paid_update = {**bypass_payload, "financial_status": "paid"}
+    raw_paid = json.dumps(paid_update).encode("utf-8")
+    sig_paid = base64.b64encode(hmac.new(b"test-secret-key-123", raw_paid, hashlib.sha256).digest()).decode("ascii")
+    assert client.post(
+        "/webhooks/shopify",
+        content=raw_paid,
+        headers={"X-Shopify-Hmac-Sha256": sig_paid, "Content-Type": "application/json"},
+    ).status_code == 200
+
+    async def fake_events(self, oid, limit=25):
+        return [
+            {
+                "id": "shopify_ev_1",
+                "created_at": "2026-12-23T08:00:00Z",
+                "author": "Mary",
+                "message": "Mary marked this order as paid.",
+                "verb": "confirmed",
+            },
+            {
+                "id": "shopify_ev_2",
+                "created_at": "2026-12-23T07:55:00Z",
+                "author": "Zapiet",
+                "message": "Zapiet updated pickup date.",
+                "verb": "updated",
+            },
+        ]
+
+    monkeypatch.setattr(sc_mod.ShopifyClient, "fetch_order_events", fake_events)
+    monkeypatch.setattr(sc_mod.ShopifyClient, "is_configured", property(lambda self: True))
+
+    hist = client.get("/api/orders/910001/history").json()
+    sources = {e["source"] for e in hist["entries"]}
+    assert "graincs" in sources
+    assert "shopify_webhook" in sources
+    assert "shopify_event" in sources
+    assert "zapiet" in sources
+    assert any(e["actor"] == "Mary" for e in hist["entries"])
+    assert any(
+        any(c["field"] == "payment_status" and c["after"] == "PAID" for c in e["changes"])
+        for e in hist["entries"]
+    )
+
 
 
 

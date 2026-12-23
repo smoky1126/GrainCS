@@ -272,6 +272,43 @@ class ShopifyClient:
             resp.raise_for_status()
             return list(resp.json().get("products") or [])
 
+    async def fetch_order_events(self, shopify_order_id: str, limit: int = 25) -> list[dict[str, Any]]:
+        """Fetch Shopify's native Order Timeline events (includes staff names & Zapiet/app actions)."""
+        oid = str(shopify_order_id or "").strip()
+        if not self.is_configured or not oid.isdigit():
+            return []
+        try:
+            headers = await self._headers()
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.get(
+                    f"{self._base_url()}/orders/{oid}/events.json",
+                    headers=headers,
+                    params={"limit": min(limit, 50)},
+                )
+                if not resp.is_success:
+                    return []
+                raw_events = resp.json().get("events") or []
+        except Exception:
+            return []
+
+        cleaned: list[dict[str, Any]] = []
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                continue
+            raw_msg = str(ev.get("message") or ev.get("description") or "").strip()
+            plain_msg = re.sub(r"<[^>]+>", "", raw_msg).strip()
+            author = str(ev.get("author") or "Shopify").strip()
+            cleaned.append(
+                {
+                    "id": f"shopify_ev_{ev.get('id')}",
+                    "created_at": str(ev.get("created_at") or ""),
+                    "author": author,
+                    "message": plain_msg,
+                    "verb": str(ev.get("verb") or ""),
+                }
+            )
+        return cleaned
+
     def admin_order_url(self, shopify_order_id: str) -> str:
         if not self.domain or not shopify_order_id:
             return ""

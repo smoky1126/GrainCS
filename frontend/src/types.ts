@@ -135,6 +135,31 @@ export interface LinkedInboxThread {
   messages: LinkedInboxMessage[]
 }
 
+export interface OrderHistoryChange {
+  field: string
+  label: string
+  before: string
+  after: string
+}
+
+export interface OrderHistoryEntry {
+  id: string
+  source: 'graincs' | 'sheet' | 'shopify_webhook' | 'shopify_event' | 'zapiet' | string
+  actor: string
+  actor_email: string
+  action: string
+  summary: string
+  changes: OrderHistoryChange[]
+  created_at: string
+}
+
+export interface OrderHistoryResponse {
+  order_id: string
+  order_name: string
+  shopify_events_loaded: boolean
+  entries: OrderHistoryEntry[]
+}
+
 export interface OrderDetailResponse {
   order: OrderRecord
   items: OrderItem[]
