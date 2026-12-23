@@ -168,10 +168,10 @@ async def _audit_sheet_sync_drift(settings: AppSettings, today_hk: date) -> tupl
         # Col J: Payment Status
         if _norm_cmp(expected[9]).lower() != _norm_cmp(zrow[9]).lower():
             diffs.append(f"付款狀態（系統 {expected[9]} ≠ Sheet {zrow[9] or '空'}）")
-        # Col H: Birthday plate text inside Tag
+        # Col H: Birthday plate text inside Tag (don't false-alarm if staff already put it in Col I Note)
         exp_plate = _norm_cmp(order.get("birthday_plate"))
         sh_plate = _norm_cmp(_extract_plate_from_tag(zrow[7]))
-        if exp_plate and exp_plate != sh_plate:
+        if exp_plate and exp_plate != sh_plate and exp_plate.lower() not in sh_note.lower():
             diffs.append(f"生日牌字句（系統「{exp_plate[:24]}」≠ Sheet「{sh_plate[:24] or '空'}」）")
 
         # Working File Col D delivery branch check
