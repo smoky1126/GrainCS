@@ -60,15 +60,46 @@ async def run_sync() -> dict[str, int]:
             sku_map = get_sku_map(conn)
             for raw in raw_orders:
                 order_rec, items = parse_shopify_webhook_order(raw, settings, sku_map)
+                oid = str(order_rec["shopify_order_id"])
+                prev = conn.execute(
+                    "SELECT pickup_date, shop_label, raw_shop, payment_status, fulfillment_status, birthday_plate, customer_note, sheet_synced_at FROM orders WHERE shopify_order_id = ?",
+                    (oid,),
+                ).fetchone()
+                prev_sig = (
+                    (
+                        str(prev["pickup_date"] or ""),
+                        str(prev["shop_label"] or ""),
+                        str(prev["raw_shop"] or ""),
+                        str(prev["payment_status"] or ""),
+                        str(prev["fulfillment_status"] or ""),
+                        str(prev["birthday_plate"] or ""),
+                        str(prev["customer_note"] or ""),
+                    )
+                    if prev
+                    else None
+                )
                 upsert_order(conn, order_rec, items)
                 count += 1
                 if settings.auto_mirror_sheet and int(order_rec.get("item_count") or 0) > 0:
-                    chk = conn.execute(
-                        "SELECT sheet_synced_at FROM orders WHERE shopify_order_id = ?",
-                        (order_rec["shopify_order_id"],),
+                    after = conn.execute(
+                        "SELECT pickup_date, shop_label, raw_shop, payment_status, fulfillment_status, birthday_plate, customer_note, sheet_synced_at FROM orders WHERE shopify_order_id = ?",
+                        (oid,),
                     ).fetchone()
-                    if chk and not str(chk["sheet_synced_at"] or "").strip():
-                        unsynced_ids.append(str(order_rec["shopify_order_id"]))
+                    if after:
+                        after_sig = (
+                            str(after["pickup_date"] or ""),
+                            str(after["shop_label"] or ""),
+                            str(after["raw_shop"] or ""),
+                            str(after["payment_status"] or ""),
+                            str(after["fulfillment_status"] or ""),
+                            str(after["birthday_plate"] or ""),
+                            str(after["customer_note"] or ""),
+                        )
+                        needs_mirror = (not str(after["sheet_synced_at"] or "").strip()) or (
+                            prev_sig is not None and after_sig != prev_sig
+                        )
+                        if needs_mirror and oid not in unsynced_ids:
+                            unsynced_ids.append(oid)
             log_sync(conn, "shopify_reconcile", "ok", count, "Reconciled last 60m via Shopify Admin API")
 
     # Safety net: mirror any reconciled order whose webhook was missed when AUTO_MIRROR_SHEET=1
