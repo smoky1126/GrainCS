@@ -181,18 +181,19 @@ class ShopifyClient:
 
             new_z_tag = "&".join(f"{k}={v}" for k, v in z_params) if z_params else ""
 
-            # Filter out old Zapiet tag and old birthday-plate prefix before M=
+            # Filter out old Zapiet tag and old birthday-plate tag immediately preceding M=
             existing_tag_parts = [t.strip() for t in live_tags_str.split(",") if t.strip()]
-            old_plate_prefix = ""
-            m_pos = live_tags_str.find("M=")
-            if m_pos > 0:
-                old_plate_prefix = live_tags_str[:m_pos].rstrip(" ,").strip()
+            old_plate_tag = ""
+            for idx, t in enumerate(existing_tag_parts):
+                if _ZAPIET_TAG_RE.search(t) and idx > 0:
+                    old_plate_tag = existing_tag_parts[idx - 1]
+                    break
 
             kept_other_tags: list[str] = []
             for t in existing_tag_parts:
                 if _ZAPIET_TAG_RE.search(t):
                     continue
-                if old_plate_prefix and t == old_plate_prefix:
+                if old_plate_tag and t == old_plate_tag:
                     continue
                 if plate and t == plate:
                     continue

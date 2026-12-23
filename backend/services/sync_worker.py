@@ -62,7 +62,7 @@ async def run_sync() -> dict[str, int]:
                 order_rec, items = parse_shopify_webhook_order(raw, settings, sku_map)
                 upsert_order(conn, order_rec, items)
                 count += 1
-                if settings.auto_mirror_sheet:
+                if settings.auto_mirror_sheet and int(order_rec.get("item_count") or 0) > 0:
                     chk = conn.execute(
                         "SELECT sheet_synced_at FROM orders WHERE shopify_order_id = ?",
                         (order_rec["shopify_order_id"],),

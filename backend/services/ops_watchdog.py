@@ -24,6 +24,7 @@ from backend.db import get_conn, log_audit, log_sync, utc_now_iso
 from backend.services.gemini_client import gemini_is_configured, generate_gemini_content
 from backend.services.gmail_service import gmail_connected
 from backend.services.google_sync import (
+    _parse_sheet_date,
     batch_read_sheet_values,
     build_zapiet_sync_row,
     google_service_account_ready,
@@ -154,8 +155,9 @@ async def _audit_sheet_sync_drift(settings: AppSettings, today_hk: date) -> tupl
             continue
 
         diffs: list[str] = []
-        # Col C: Pick-up Date
-        if _norm_cmp(expected[2]) and _norm_cmp(zrow[2])[:10] != _norm_cmp(expected[2])[:10]:
+        # Col C: Pick-up Date (normalize Google Sheets date formats like 2026/12/26 or 12/26/2026)
+        sh_date = _parse_sheet_date(zrow[2]) or _norm_cmp(zrow[2])[:10]
+        if _norm_cmp(expected[2]) and sh_date != _norm_cmp(expected[2])[:10]:
             diffs.append(f"取貨日期（系統 {expected[2]} ≠ Sheet {zrow[2] or '空'}）")
         # Col I: Customer Note
         if _norm_cmp(expected[8]) != _norm_cmp(zrow[8]):
@@ -230,10 +232,12 @@ def _audit_channel_heartbeats(settings: AppSettings, now_hk: datetime) -> tuple[
         sheet_errs = _recent_errors("appsheet_sheet_sync")
 
         today_s = now_hk.date().isoformat()
+        yesterday_s = (now_hk.date() - timedelta(days=1)).isoformat()
+        # M18 daily exports process yesterday's closed sales
         m18_uploaded = int(
             conn.execute(
                 "SELECT COUNT(*) FROM m18_export_log WHERE target_date = ? AND status = 'uploaded'",
-                (today_s,),
+                (yesterday_s,),
             ).fetchone()[0]
         )
 
@@ -325,14 +329,14 @@ def _audit_channel_heartbeats(settings: AppSettings, now_hk: datetime) -> tuple[
             }
         )
 
-    # M18 daily submission cutoff check (after 14:30 HK time)
-    if (now_hk.hour > 14 or (now_hk.hour == 14 and now_hk.minute >= 30)) and m18_uploaded < 15:
+    # M18 daily submission cutoff check (yesterday's sales due by 14:30 HK time)
+    if (now_hk.hour > 14 or (now_hk.hour == 14 and now_hk.minute >= 30)) and 0 < m18_uploaded < 15:
         findings.append(
             {
-                "fingerprint": f"m18_cutoff:{today_s}:{m18_uploaded}",
+                "fingerprint": f"m18_cutoff:{yesterday_s}:{m18_uploaded}",
                 "category": "m18_cutoff",
                 "severity": "warning",
-                "title": f"今日 M18 每日匯出進度：{m18_uploaded} / 15",
+                "title": f"{yesterday_s} M18 每日匯出進度：{m18_uploaded} / 15",
                 "detail": f"已過香港時間 14:30，尚有 {15 - m18_uploaded} 份分店 M18 檔案未標記已上傳。",
                 "order_id": "",
                 "order_name": "",
