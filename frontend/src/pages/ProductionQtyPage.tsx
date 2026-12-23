@@ -516,8 +516,8 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
           <div className="px-5 py-3.5 border-b border-[#E7E1D8] bg-[#FAF8F5]/80 flex flex-wrap items-center justify-between gap-3">
             <div className="inline-flex flex-wrap rounded-xl border border-[#E7E1D8] bg-white p-0.5">
               {[
-                { id: 'shop' as const, label: '按分店編輯' },
-                { id: 'special' as const, label: '特別日臨時表' },
+                { id: 'shop' as const, label: '常規每週表（按分店）' },
+                { id: 'special' as const, label: '節日／特別日臨時表' },
                 { id: 'next_week' as const, label: '下星期預覽' },
                 { id: 'product' as const, label: '跨 5 店單品對比' },
                 { id: 'baked' as const, label: '熟包落貨表' },

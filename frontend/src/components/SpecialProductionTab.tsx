@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Calendar,
   FileSpreadsheet,
+  Filter,
   Keyboard,
   Layers,
   Loader2,
@@ -11,7 +12,7 @@ import {
   RotateCcw,
   Save,
   Search,
-  Sparkles,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react'
 import { api } from '../api'
@@ -63,16 +64,16 @@ const HK_PUBLIC_HOLIDAYS: Record<string, string> = {
 }
 
 const TEMPLATE_OPTIONS = [
-  { key: 'mon', label: '參考星期一' },
-  { key: 'tue', label: '參考星期二' },
-  { key: 'wed', label: '參考星期三' },
-  { key: 'thu', label: '參考星期四' },
-  { key: 'fri', label: '參考星期五' },
-  { key: 'sat', label: '參考星期六' },
-  { key: 'sun', label: '參考日/假' },
-  { key: 'rain_wkday', label: '參考平日大雨' },
-  { key: 'rain_sat', label: '參考週六大雨' },
-  { key: 'rain_sun', label: '參考週日大雨' },
+  { key: 'mon', label: '跟星期一' },
+  { key: 'tue', label: '跟星期二' },
+  { key: 'wed', label: '跟星期三' },
+  { key: 'thu', label: '跟星期四' },
+  { key: 'fri', label: '跟星期五' },
+  { key: 'sat', label: '跟星期六' },
+  { key: 'sun', label: '跟日/假' },
+  { key: 'rain_wkday', label: '跟平日大雨' },
+  { key: 'rain_sat', label: '跟週六大雨' },
+  { key: 'rain_sun', label: '跟週日大雨' },
 ]
 
 const DOW_LABELS = ['日', '一', '二', '三', '四', '五', '六']
@@ -114,6 +115,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
   const [dayTemplates, setDayTemplates] = useState<Record<string, string>>({})
   const [activeScope, setActiveScope] = useState<string>(sheet.shop_order[0] || 'WC')
   const [searchTerm, setSearchTerm] = useState<string>('')
+  const [changedOnly, setChangedOnly] = useState<boolean>(false)
   const [exporting, setExporting] = useState<string | null>(null)
 
   const { data: savedPlansData } = useQuery({
@@ -137,7 +139,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       setActivePlanId(res.plan.id)
       setTitle(res.plan.title)
       qc.invalidateQueries({ queryKey: ['special-production-plans'] })
-      toast.success(`已儲存臨時方案「${res.plan.title}」（常規落貨表完全不受影響）`)
+      toast.success(`已儲存「${res.plan.title}」（常規落貨表完全唔受影響）`)
     },
     onError: (err) => {
       toast.error(`儲存失敗：${err instanceof Error ? err.message : String(err)}`)
@@ -151,7 +153,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         setActivePlanId(null)
       }
       qc.invalidateQueries({ queryKey: ['special-production-plans'] })
-      toast.info('已刪除特別日臨時方案')
+      toast.info('已刪除臨時方案')
     },
     onError: (err) => {
       toast.error(`刪除失敗：${err instanceof Error ? err.message : String(err)}`)
@@ -166,7 +168,8 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     setNote(plan.note || '')
     setOverrides(plan.overrides || {})
     setDayTemplates(plan.day_templates || {})
-    toast.info(`已載入臨時方案「${plan.title}」`)
+    setChangedOnly(false)
+    toast.info(`已開啟「${plan.title}」`)
   }
 
   const startNewPlan = () => {
@@ -177,21 +180,22 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     setNote('')
     setOverrides({})
     setDayTemplates({})
+    setChangedOnly(false)
   }
 
   // Build date columns (1..14 days)
   const dateRangeInfo = useMemo(() => {
-    if (!startDate || !endDate) return { days: [], error: '請選擇開始及結束日期' }
+    if (!startDate || !endDate) return { days: [], error: '請先揀開始同結束日期' }
     const [y1, m1, d1] = startDate.split('-').map(Number)
     const [y2, m2, d2] = endDate.split('-').map(Number)
     const dt1 = new Date(Date.UTC(y1, m1 - 1, d1))
     const dt2 = new Date(Date.UTC(y2, m2 - 1, d2))
     const diffDays = Math.round((dt2.getTime() - dt1.getTime()) / 86400000) + 1
     if (Number.isNaN(diffDays) || diffDays < 1) {
-      return { days: [], error: '結束日期不能早於開始日期' }
+      return { days: [], error: '結束日期不能早過開始日期' }
     }
     if (diffDays > 14) {
-      return { days: [], error: '單次特別落貨表最多支援連續 14 日，請縮短日期範圍' }
+      return { days: [], error: '一次最多支援連續 14 日，請縮短日期範圍' }
     }
     const days = Array.from({ length: diffDays }, (_, i) => {
       const dt = new Date(dt1.getTime())
@@ -247,6 +251,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
           dough: string
           cells: { iso: string; baseQty: number; qty: number; changed: boolean; diff: number }[]
           total: number
+          hasChange: boolean
         }[]
         dayTotals: number[]
         grandTotal: number
@@ -262,6 +267,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         const itemKey = prod.sku || prod.name
         const dough = prod.dough_name || '其他'
         let rowTot = 0
+        let rowChanged = false
 
         let kfp = kfProducts.get(itemKey)
         if (!kfp) {
@@ -303,6 +309,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
           if (changed) {
             shopChg += 1
             totalChanges += 1
+            rowChanged = true
             kfp!.changedDays[idx] = true
           }
           rowTot += qty
@@ -323,6 +330,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
           dough,
           cells,
           total: Math.round(rowTot * 10) / 10,
+          hasChange: rowChanged,
         }
       })
 
@@ -342,7 +350,10 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       r.dough.toLowerCase().includes(q)
 
     const kfProductRows = Array.from(kfProducts.values()).filter(
-      (r) => (r.total > 0 || r.changedDays.some(Boolean)) && filterFn(r),
+      (r) =>
+        (r.total > 0 || r.changedDays.some(Boolean)) &&
+        filterFn(r) &&
+        (!changedOnly || r.changedDays.some(Boolean)),
     )
     const kfDoughRows = Array.from(kfDoughs.values()).filter((d) => d.total > 0)
 
@@ -356,7 +367,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       kfGrandTotal: kfDayTotals.reduce((a, b) => a + b, 0),
       filterFn,
     }
-  }, [sheet, days, overrides, searchTerm])
+  }, [sheet, days, overrides, searchTerm, changedOnly])
 
   const setSpecialCell = (shopCode: string, iso: string, itemKey: string, baseQty: number, raw: string) => {
     const clean = sanitizeGridNumericInput(raw)
@@ -366,7 +377,6 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       const shopMap = { ...(next[shopCode] || {}) }
       const dateMap = { ...(shopMap[iso] || {}) }
       if (clean === '' || clean === '.') {
-        // Clearing sets to 0 if base > 0, or removes override if base is 0
         if (baseQty === 0) {
           delete dateMap[itemKey]
         } else {
@@ -394,6 +404,43 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     })
   }
 
+  const scaleActiveShop = (factor: number) => {
+    if (activeScope === '3F') return
+    const mat = computed.shopMatrices[activeScope]
+    if (!mat) return
+    setOverrides((prev) => {
+      const next = { ...prev }
+      const shopMap: Record<string, Record<string, number>> = { ...(next[activeScope] || {}) }
+      for (const row of mat.rows) {
+        for (const cell of row.cells) {
+          if (cell.baseQty <= 0) continue
+          const scaled = Math.max(0, Math.round(cell.baseQty * factor))
+          const dMap = { ...(shopMap[cell.iso] || {}) }
+          if (scaled === cell.baseQty) {
+            delete dMap[row.key]
+          } else {
+            dMap[row.key] = scaled
+          }
+          shopMap[cell.iso] = dMap
+        }
+      }
+      next[activeScope] = shopMap
+      return next
+    })
+    const pct = Math.round((factor - 1) * 100)
+    toast.info(`已將 ${sheet.shops[activeScope]?.shop_label} 全店基準量調整 ${pct > 0 ? `+${pct}%` : `${pct}%`}（可再微調個別項目）`)
+  }
+
+  const resetActiveShop = () => {
+    if (activeScope === '3F') return
+    setOverrides((prev) => {
+      const next = { ...prev }
+      delete next[activeScope]
+      return next
+    })
+    toast.info(`已還原 ${sheet.shops[activeScope]?.shop_label} 為常規數字`)
+  }
+
   const handleExport = async (format: 'pdf' | 'xlsx', scope = 'all') => {
     if (dateRangeInfo.error || days.length === 0) {
       toast.error(dateRangeInfo.error || '請先選擇有效日期')
@@ -416,7 +463,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         window.open(blobUrl, '_blank', 'noopener,noreferrer')
         toast.success(
           scope === 'all'
-            ? '已開啟全套可列印 PDF（第 1 頁為 3/F 總表，其後每分店獨立 1 頁）'
+            ? '已開啟全套可列印 PDF（第 1 頁 3/F 總表，其後每間分店獨立 1 頁）'
             : `已開啟 ${scope === '3f' ? '3/F 總表' : scope} 可列印 PDF`,
         )
       } else {
@@ -426,7 +473,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         document.body.appendChild(a)
         a.click()
         a.remove()
-        toast.success('已下載多頁 Excel 檔案（含 3F_總表及 5 間分店工作表）')
+        toast.success('已下載 Excel 檔案（含 3F_總表及 5 間分店工作表）')
       }
       window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000)
     } catch (err) {
@@ -438,85 +485,83 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 
   const activeShopMatrix = activeScope !== '3F' ? computed.shopMatrices[activeScope] : null
   const visibleShopRows = activeShopMatrix
-    ? activeShopMatrix.rows.filter(computed.filterFn)
+    ? activeShopMatrix.rows.filter(
+        (r) => computed.filterFn(r) && (!changedOnly || r.hasChange),
+      )
     : []
 
   return (
     <div className="divide-y divide-[#E7E1D8]">
-      {/* Saved Plans Strip */}
-      <div className="px-5 py-3 bg-[#FAF8F5]/70 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-stone-600 mr-1">
-            <Sparkles className="h-3.5 w-3.5 text-violet-600" />
-            已儲存特別日方案：
-          </span>
-          <button
-            type="button"
-            onClick={startNewPlan}
-            className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-              activePlanId === null
-                ? 'bg-violet-700 text-white'
-                : 'border border-[#E7E1D8] bg-white text-stone-700 hover:bg-violet-50'
-            }`}
-          >
-            <Plus className="h-3 w-3" /> 新增方案
-          </button>
-          {savedPlans.map((p) => (
-            <div key={p.id} className="inline-flex items-center">
-              <button
-                type="button"
-                onClick={() => loadPlan(p)}
-                className={`inline-flex items-center gap-1.5 rounded-l-xl px-2.5 py-1 text-[11px] font-semibold transition-colors border ${
-                  activePlanId === p.id
-                    ? 'border-violet-700 bg-violet-700 text-white'
-                    : 'border-[#E7E1D8] bg-white text-stone-700 hover:border-violet-300 hover:bg-violet-50/50'
-                }`}
-              >
-                <span>{p.title}</span>
-                <span className="opacity-75 tabular-nums text-[10px]">
-                  ({p.start_date.slice(5)}~{p.end_date.slice(5)})
-                </span>
-              </button>
-              <button
-                type="button"
-                title="刪除此方案"
-                onClick={() => {
-                  if (window.confirm(`確定刪除特別日方案「${p.title}」？`)) {
-                    deleteMut.mutate(p.id)
-                  }
-                }}
-                className={`rounded-r-xl border border-l-0 px-1.5 py-1 text-[11px] transition-colors ${
-                  activePlanId === p.id
-                    ? 'border-violet-700 bg-violet-800 text-violet-200 hover:text-white'
-                    : 'border-[#E7E1D8] bg-white text-stone-400 hover:text-rose-600 hover:bg-rose-50'
-                }`}
-              >
-                <Trash2 className="h-3 w-3" />
-              </button>
-            </div>
-          ))}
-        </div>
-
-        <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 border border-violet-200 px-2.5 py-0.5 text-[11px] font-semibold text-violet-800">
-          臨時專用 · 不改動常規 Google Sheet
+      {/* Reassurance Banner — Clear, Friendly Cantonese */}
+      <div className="px-5 py-2.5 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900">
+        <span className="inline-flex items-center gap-1.5 font-semibold">
+          <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0" />
+          這裡只做「節日／特別日臨時表」，點改都<strong>唔會影響</strong>平時嘅常規 Google Sheet；改完直接按「列印全套 PDF」派比 3/F 同各分店！
         </span>
+        {savedPlans.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-emerald-800/80 font-medium">已存方案：</span>
+            <button
+              type="button"
+              onClick={startNewPlan}
+              className={`inline-flex items-center gap-0.5 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                activePlanId === null
+                  ? 'bg-emerald-700 text-white'
+                  : 'bg-white border border-emerald-200 text-emerald-900 hover:bg-emerald-100'
+              }`}
+            >
+              <Plus className="h-3 w-3" /> 新建
+            </button>
+            {savedPlans.map((p) => (
+              <div key={p.id} className="inline-flex items-center">
+                <button
+                  type="button"
+                  onClick={() => loadPlan(p)}
+                  className={`inline-flex items-center gap-1 rounded-l-lg px-2 py-0.5 text-[11px] font-semibold border transition-colors ${
+                    activePlanId === p.id
+                      ? 'border-stone-900 bg-stone-900 text-white'
+                      : 'border-emerald-200 bg-white text-stone-800 hover:bg-emerald-50'
+                  }`}
+                >
+                  <span>{p.title}</span>
+                  <span className="opacity-70 text-[10px] tabular-nums">
+                    ({p.start_date.slice(5)})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  title="刪除此方案"
+                  onClick={() => {
+                    if (window.confirm(`確定刪除「${p.title}」？`)) {
+                      deleteMut.mutate(p.id)
+                    }
+                  }}
+                  className={`rounded-r-lg border border-l-0 px-1.5 py-0.5 text-[11px] transition-colors ${
+                    activePlanId === p.id
+                      ? 'border-stone-900 bg-stone-800 text-stone-300 hover:text-white'
+                      : 'border-emerald-200 bg-white text-stone-400 hover:text-rose-600'
+                  }`}
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Plan Configuration + Print/Export Actions */}
-      <div className="p-5 bg-white space-y-3.5">
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-          <div className="md:col-span-4">
-            <label className="block text-[11px] font-bold text-stone-500 mb-1">特別日方案名稱（會印在紙本標題）</label>
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="例：2026 聖誕特別落貨表 (24-26/12)"
-              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs font-semibold text-stone-900 focus:bg-white focus:border-violet-500 focus:outline-none"
-            />
-          </div>
-          <div className="md:col-span-2">
-            <label className="block text-[11px] font-bold text-stone-500 mb-1">開始日期</label>
+      {/* STEP 1 & STEP 3: Simple 2-Row Setup & Print Header */}
+      <div className="p-5 bg-white space-y-4">
+        <div className="flex items-center gap-2 text-xs font-bold text-stone-900">
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-700 text-[11px] font-bold text-white">
+            1
+          </span>
+          <span>揀特別日期及標題（系統會自動預填常規數字及香港紅日）</span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
+          <div className="lg:col-span-2">
+            <label className="block text-[11px] font-semibold text-stone-500 mb-1">開始日期</label>
             <input
               type="date"
               value={startDate}
@@ -524,33 +569,56 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 setStartDate(e.target.value)
                 if (e.target.value > endDate) setEndDate(e.target.value)
               }}
-              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-2.5 py-2 text-xs font-semibold text-stone-900 tabular-nums focus:bg-white focus:border-violet-500 focus:outline-none"
+              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-2.5 py-2 text-xs font-semibold text-stone-900 tabular-nums focus:bg-white focus:border-amber-500 focus:outline-none"
             />
           </div>
-          <div className="md:col-span-2">
-            <label className="block text-[11px] font-bold text-stone-500 mb-1">結束日期</label>
+          <div className="lg:col-span-2">
+            <label className="block text-[11px] font-semibold text-stone-500 mb-1">結束日期（可同日）</label>
             <input
               type="date"
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
-              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-2.5 py-2 text-xs font-semibold text-stone-900 tabular-nums focus:bg-white focus:border-violet-500 focus:outline-none"
+              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-2.5 py-2 text-xs font-semibold text-stone-900 tabular-nums focus:bg-white focus:border-amber-500 focus:outline-none"
             />
           </div>
-          <div className="md:col-span-4">
-            <label className="block text-[11px] font-bold text-stone-500 mb-1">3/F 及分店特別指示（選填，列印於頁頂）</label>
+          <div className="lg:col-span-4">
+            <label className="block text-[11px] font-semibold text-stone-500 mb-1">表格標題（印在紙本頂部）</label>
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="例：聖誕特別落貨表 (24-26/12)"
+              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs font-semibold text-stone-900 focus:bg-white focus:border-amber-500 focus:outline-none"
+            />
+          </div>
+          <div className="lg:col-span-4">
+            <label className="block text-[11px] font-semibold text-stone-500 mb-1">給 3/F 及分店備註（選填）</label>
             <input
               type="text"
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="例：平安夜牛角提早半小時出爐，所有分店加派紙袋"
-              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs text-stone-800 focus:bg-white focus:border-violet-500 focus:outline-none"
+              placeholder="例：平安夜提早半小時出爐"
+              className="w-full rounded-xl border border-[#E7E1D8] bg-[#FAF8F5] px-3 py-2 text-xs text-stone-800 focus:bg-white focus:border-amber-500 focus:outline-none"
             />
           </div>
         </div>
 
-        {/* Action Buttons Row */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        {/* Clean Action Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-[#E7E1D8]/70">
           <div className="flex flex-wrap items-center gap-2">
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-stone-900 text-[11px] font-bold text-white">
+              3
+            </span>
+            <button
+              type="button"
+              disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
+              onClick={() => handleExport('pdf', 'all')}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-amber-800 disabled:opacity-50 transition-colors"
+            >
+              {exporting === 'pdf:all' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Printer className="h-3.5 w-3.5" />}
+              一鍵列印全套 PDF（3/F + 5 間分店）
+            </button>
+
             <button
               type="button"
               disabled={saveMut.isPending || Boolean(dateRangeInfo.error)}
@@ -558,51 +626,37 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
               className="inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-50 transition-colors"
             >
               {saveMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-              {activePlanId ? '更新臨時方案' : '儲存臨時方案'}
-            </button>
-
-            <button
-              type="button"
-              disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
-              onClick={() => handleExport('pdf', 'all')}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-amber-800 disabled:opacity-50 transition-colors"
-            >
-              {exporting === 'pdf:all' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Printer className="h-3.5 w-3.5" />}
-              列印全套 PDF（3/F + 5 店）
+              {activePlanId ? '更新草稿' : '儲存草稿'}
             </button>
 
             <button
               type="button"
               disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
               onClick={() => handleExport('pdf', activeScope === '3F' ? '3f' : activeScope)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-[#FAF8F5] disabled:opacity-50 transition-colors"
             >
-              {exporting?.startsWith('pdf:') && exporting !== 'pdf:all' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Printer className="h-3.5 w-3.5" />
-              )}
-              只印本頁 PDF（{activeScope === '3F' ? '3/F 總表' : activeScope}）
+              <Printer className="h-3.5 w-3.5 text-amber-700" />
+              只印 {activeScope === '3F' ? '3/F' : activeScope}
             </button>
 
             <button
               type="button"
               disabled={Boolean(exporting) || Boolean(dateRangeInfo.error)}
               onClick={() => handleExport('xlsx', 'all')}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 transition-colors"
             >
               {exporting === 'xlsx:all' ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <FileSpreadsheet className="h-3.5 w-3.5" />
               )}
-              匯出 Excel (.xlsx)
+              下載 Excel
             </button>
           </div>
 
           <div className="flex items-center gap-2 text-xs">
             <span className="tabular-nums text-stone-500">
-              已臨時調整 <strong className="text-violet-700">{computed.totalChanges}</strong> 格
+              已臨時改動 <strong className="text-violet-700">{computed.totalChanges}</strong> 格
             </span>
             {computed.totalChanges > 0 && (
               <button
@@ -610,7 +664,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 onClick={() => setOverrides({})}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E7E1D8] px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100"
               >
-                <RotateCcw className="h-3 w-3" /> 清空全部調整
+                <RotateCcw className="h-3 w-3" /> 全部重設
               </button>
             )}
           </div>
@@ -624,60 +678,116 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         </div>
       ) : (
         <div>
-          {/* Scope Switcher (3/F + 5 Shops) + Search + Excel Keyboard Hint */}
-          <div className="px-5 py-3 bg-[#FAF8F5]/60 border-b border-[#E7E1D8] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setActiveScope('3F')}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition-colors ${
-                  activeScope === '3F'
-                    ? 'bg-amber-700 text-white shadow-2xs'
-                    : 'bg-white border border-amber-200 text-amber-900 hover:bg-amber-50'
-                }`}
-              >
-                <Layers className="h-3.5 w-3.5" />
-                3/F 廚房總表
-              </button>
-              {sheet.shop_order.map((sc) => {
-                const chg = computed.shopChangedCounts[sc] || 0
-                return (
-                  <button
-                    key={sc}
-                    type="button"
-                    onClick={() => setActiveScope(sc)}
-                    className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                      activeScope === sc
-                        ? 'bg-stone-900 text-white'
-                        : 'bg-white border border-[#E7E1D8] text-stone-600 hover:bg-[#F2EADF] hover:text-stone-900'
-                    }`}
-                  >
-                    <span>{sheet.shops[sc].shop_label}</span>
-                    {chg > 0 && (
-                      <span className="rounded-full bg-violet-500 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
-                        {chg}
-                      </span>
-                    )}
-                  </button>
-                )
-              })}
+          {/* STEP 2: Shop & 3/F Switcher + Quick Scale + Search */}
+          <div className="px-5 py-3 bg-[#FAF8F5]/75 border-b border-[#E7E1D8] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-700 text-[11px] font-bold text-white mr-0.5">
+                  2
+                </span>
+                {sheet.shop_order.map((sc) => {
+                  const chg = computed.shopChangedCounts[sc] || 0
+                  return (
+                    <button
+                      key={sc}
+                      type="button"
+                      onClick={() => setActiveScope(sc)}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                        activeScope === sc
+                          ? 'bg-stone-900 text-white shadow-2xs'
+                          : 'bg-white border border-[#E7E1D8] text-stone-700 hover:bg-[#F2EADF]'
+                      }`}
+                    >
+                      <span>{sheet.shops[sc].shop_label}</span>
+                      {chg > 0 && (
+                        <span className="rounded-full bg-violet-500 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+                          {chg}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+                <button
+                  type="button"
+                  onClick={() => setActiveScope('3F')}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition-colors ${
+                    activeScope === '3F'
+                      ? 'bg-amber-700 text-white shadow-2xs'
+                      : 'bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  查看 3/F 廚房總表
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setChangedOnly((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                    changedOnly
+                      ? 'border-violet-400 bg-violet-100 text-violet-900'
+                      : 'border-[#E7E1D8] bg-white text-stone-600 hover:bg-stone-50'
+                  }`}
+                >
+                  <Filter className="h-3 w-3" />
+                  只看已改 ({computed.totalChanges})
+                </button>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-stone-400" />
+                  <input
+                    type="text"
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                    placeholder="搵包名 / SKU…"
+                    className="w-40 rounded-xl border border-[#E7E1D8] bg-white pl-8 pr-2.5 py-1.5 text-xs text-stone-800 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="hidden lg:inline-flex items-center gap-1 text-[11px] text-stone-500">
+            {/* Quick Helpers Row (Keyboard Hint + 1-Click Bulk Scale for Active Shop) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
+              <span className="inline-flex items-center gap-1.5">
                 <Keyboard className="h-3.5 w-3.5 text-amber-700" />
-                Enter 下一行 · 方向鍵移動 · 支援 Excel 貼上
+                像 Excel 一樣操作：按 <strong>Enter</strong> 跳下一行 · <strong>方向鍵</strong>移動 · 支援直接貼上多行數字
               </span>
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-stone-400" />
-                <input
-                  type="text"
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="搜尋 SKU / 產品 / 麵團…"
-                  className="rounded-xl border border-[#E7E1D8] bg-white pl-8 pr-3 py-1.5 text-xs text-stone-800 focus:outline-none focus:border-violet-500"
-                />
-              </div>
+              {activeScope !== '3F' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-stone-400">快速全店加減：</span>
+                  <button
+                    type="button"
+                    onClick={() => scaleActiveShop(1.1)}
+                    className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-emerald-700 hover:bg-emerald-50"
+                  >
+                    +10%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => scaleActiveShop(1.2)}
+                    className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-emerald-700 hover:bg-emerald-50"
+                  >
+                    +20%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => scaleActiveShop(0.8)}
+                    className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-rose-700 hover:bg-rose-50"
+                  >
+                    -20%
+                  </button>
+                  {(computed.shopChangedCounts[activeScope] || 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={resetActiveShop}
+                      className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-stone-600 hover:bg-stone-100"
+                    >
+                      還原此店
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -689,7 +799,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 <div className="px-4 py-2.5 bg-amber-50/80 border-b border-amber-200/80 flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-950">
                     <Layers className="h-4 w-4 text-amber-700" />
-                    一、3/F 麵團數量匯總表（已即時加總所有分店特別調整）
+                    一、3/F 麵團總量表（自動加總 5 間分店）
                   </span>
                   <span className="text-xs font-bold text-amber-900 tabular-nums">
                     全期合計：{fmtNum(computed.kfGrandTotal)} 件
@@ -759,7 +869,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                     <Calendar className="h-4 w-4 text-amber-700" />
                     二、3/F 全線熟包總數表（5 店合計）
                   </span>
-                  <span className="text-[11px] text-stone-500">黃底代表含特別日臨時調整</span>
+                  <span className="text-[11px] text-stone-500">黃底代表有特別日改動</span>
                 </div>
                 <div className="max-h-[52vh] overflow-auto">
                   <table className="w-full text-left border-collapse text-xs">
@@ -818,161 +928,167 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
               </div>
             </div>
           ) : (
-            /* SCOPE B: EDITABLE PER-SHOP SPECIAL DAY GRID (with full Excel keyboard nav & paste) */
+            /* SCOPE B: EDITABLE PER-SHOP SPECIAL DAY GRID */
             <div>
-              <div className="max-h-[60vh] overflow-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead className="sticky top-0 z-20">
-                    <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5] text-stone-600">
-                      <th className="sticky left-0 z-30 bg-[#FAF8F5] py-3 px-4 w-20 font-semibold">SKU</th>
-                      <th className="sticky left-20 z-30 bg-[#FAF8F5] py-3 px-3 min-w-[160px] border-r border-[#E7E1D8]/70 font-semibold">
-                        項目
-                      </th>
-                      <th className="py-3 px-3 w-28 font-semibold">麵團</th>
-                      {days.map((d) => (
-                        <th key={d.iso} className="py-2 px-2 text-center min-w-[106px]">
-                          <div className="font-bold text-stone-900 tabular-nums">
-                            {d.shortDate} ({d.dowLabel})
-                          </div>
-                          {d.holiday && (
-                            <div className="mt-0.5 inline-block rounded-full bg-rose-100 px-1.5 text-[10px] font-bold text-rose-700">
-                              紅日 · {d.holiday}
-                            </div>
-                          )}
-                          <select
-                            value={d.tplKey}
-                            onChange={(e) =>
-                              setDayTemplates((prev) => ({ ...prev, [d.iso]: e.target.value }))
-                            }
-                            title="切換此日期預設參考的星期落貨量"
-                            className="mt-1 w-full rounded-md border border-[#E7E1D8] bg-white px-1 py-0.5 text-[10px] font-medium text-stone-600 focus:border-violet-500 focus:outline-none"
-                          >
-                            {TEMPLATE_OPTIONS.map((opt) => (
-                              <option key={opt.key} value={opt.key}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
+              {visibleShopRows.length === 0 ? (
+                <div className="p-10 text-center text-xs text-stone-500">
+                  {changedOnly ? '此分店暫時未有改動項目（按上方「只看已改」可顯示全部產品）。' : '找不到符合搜尋條件的產品。'}
+                </div>
+              ) : (
+                <div className="max-h-[60vh] overflow-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 z-20">
+                      <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5] text-stone-600">
+                        <th className="sticky left-0 z-30 bg-[#FAF8F5] py-3 px-4 w-20 font-semibold">SKU</th>
+                        <th className="sticky left-20 z-30 bg-[#FAF8F5] py-3 px-3 min-w-[160px] border-r border-[#E7E1D8]/70 font-semibold">
+                          項目
                         </th>
-                      ))}
-                      <th className="py-3 px-4 text-right w-20 font-bold">合計</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E7E1D8]/60">
-                    {visibleShopRows.map((row, rIdx) => (
-                      <tr key={row.key} className="group hover:bg-[#FAF8F5]">
-                        <td className="sticky left-0 z-10 bg-white group-hover:bg-[#FAF8F5] py-2 px-4 font-mono font-semibold text-stone-500">
-                          {row.sku}
-                        </td>
-                        <td className="sticky left-20 z-10 bg-white group-hover:bg-[#FAF8F5] py-2 px-3 font-semibold text-stone-900 border-r border-[#E7E1D8]/70">
-                          {row.name}
-                        </td>
-                        <td className="py-2 px-3 text-[11px] text-stone-500">{row.dough}</td>
-                        {row.cells.map((cell, cIdx) => {
-                          const ovRaw = overrides[activeScope]?.[cell.iso]?.[row.key]
-                          const displayVal =
-                            ovRaw !== undefined
-                              ? fmtNum(ovRaw)
-                              : cell.baseQty > 0
-                                ? fmtNum(cell.baseQty)
-                                : ''
-                          return (
-                            <td key={cell.iso} className="py-1.5 px-1.5 text-center">
-                              <div className="flex flex-col items-center">
-                                <input
-                                  type="text"
-                                  inputMode="decimal"
-                                  data-grid="special-shop"
-                                  data-r={rIdx}
-                                  data-c={cIdx}
-                                  value={displayVal}
-                                  placeholder="0"
-                                  onFocus={(e) => e.currentTarget.select()}
-                                  onKeyDown={(e) =>
-                                    handleExcelGridKeyDown(
-                                      e,
-                                      'special-shop',
-                                      rIdx,
-                                      cIdx,
-                                      visibleShopRows.length,
-                                      days.length,
-                                    )
-                                  }
-                                  onPaste={(e) => {
-                                    const block = parseExcelClipboardBlock(
-                                      e.clipboardData.getData('text'),
-                                    )
-                                    if (!block) return
-                                    e.preventDefault()
-                                    block.forEach((pRow, dr) => {
-                                      const targetRow = visibleShopRows[rIdx + dr]
-                                      if (!targetRow) return
-                                      pRow.forEach((pVal, dc) => {
-                                        const targetCell = targetRow.cells[cIdx + dc]
-                                        if (!targetCell) return
-                                        setSpecialCell(
-                                          activeScope,
-                                          targetCell.iso,
-                                          targetRow.key,
-                                          targetCell.baseQty,
-                                          pVal,
-                                        )
-                                      })
-                                    })
-                                  }}
-                                  onChange={(e) =>
-                                    setSpecialCell(
-                                      activeScope,
-                                      cell.iso,
-                                      row.key,
-                                      cell.baseQty,
-                                      e.target.value,
-                                    )
-                                  }
-                                  className={`w-16 rounded-lg border px-1.5 py-1 text-center text-xs font-semibold tabular-nums focus:outline-none transition-colors ${
-                                    cell.changed
-                                      ? 'border-violet-600 bg-violet-50 text-violet-950 ring-2 ring-violet-200/80'
-                                      : 'border-[#E7E1D8] bg-white text-stone-900 focus:border-violet-500'
-                                  }`}
-                                />
-                                {cell.changed && (
-                                  <span
-                                    className={`mt-0.5 text-[10px] font-bold tabular-nums ${
-                                      cell.diff > 0 ? 'text-emerald-700' : 'text-rose-600'
-                                    }`}
-                                  >
-                                    原{fmtNum(cell.baseQty)} ({cell.diff > 0 ? `+${fmtNum(cell.diff)}` : fmtNum(cell.diff)})
-                                  </span>
-                                )}
+                        <th className="py-3 px-3 w-28 font-semibold">麵團</th>
+                        {days.map((d) => (
+                          <th key={d.iso} className="py-2 px-2 text-center min-w-[106px]">
+                            <div className="font-bold text-stone-900 tabular-nums">
+                              {d.shortDate} ({d.dowLabel})
+                            </div>
+                            {d.holiday && (
+                              <div className="mt-0.5 inline-block rounded-full bg-rose-100 px-1.5 text-[10px] font-bold text-rose-700">
+                                紅日 · {d.holiday}
                               </div>
-                            </td>
-                          )
-                        })}
-                        <td className="py-2 px-4 text-right font-bold text-stone-800 tabular-nums">
-                          {fmtNum(row.total)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  {activeShopMatrix && (
-                    <tfoot>
-                      <tr className="bg-[#FAF8F5] border-t-2 border-[#E7E1D8] font-bold text-stone-900">
-                        <td colSpan={3} className="py-2.5 px-4">
-                          {sheet.shops[activeScope]?.shop_label} 每日合計（件）
-                        </td>
-                        {activeShopMatrix.dayTotals.map((t, idx) => (
-                          <td key={days[idx].iso} className="py-2.5 px-2 text-center tabular-nums">
-                            {fmtNum(t)}
-                          </td>
+                            )}
+                            <select
+                              value={d.tplKey}
+                              onChange={(e) =>
+                                setDayTemplates((prev) => ({ ...prev, [d.iso]: e.target.value }))
+                              }
+                              title="揀呢日預設跟邊個星期嘅數量開始改"
+                              className="mt-1 w-full rounded-md border border-[#E7E1D8] bg-white px-1 py-0.5 text-[10px] font-medium text-stone-600 focus:border-amber-500 focus:outline-none"
+                            >
+                              {TEMPLATE_OPTIONS.map((opt) => (
+                                <option key={opt.key} value={opt.key}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </th>
                         ))}
-                        <td className="py-2.5 px-4 text-right text-amber-800 tabular-nums">
-                          {fmtNum(activeShopMatrix.grandTotal)}
-                        </td>
+                        <th className="py-3 px-4 text-right w-20 font-bold">合計</th>
                       </tr>
-                    </tfoot>
-                  )}
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-[#E7E1D8]/60">
+                      {visibleShopRows.map((row, rIdx) => (
+                        <tr key={row.key} className="group hover:bg-[#FAF8F5]">
+                          <td className="sticky left-0 z-10 bg-white group-hover:bg-[#FAF8F5] py-2 px-4 font-mono font-semibold text-stone-500">
+                            {row.sku}
+                          </td>
+                          <td className="sticky left-20 z-10 bg-white group-hover:bg-[#FAF8F5] py-2 px-3 font-semibold text-stone-900 border-r border-[#E7E1D8]/70">
+                            {row.name}
+                          </td>
+                          <td className="py-2 px-3 text-[11px] text-stone-500">{row.dough}</td>
+                          {row.cells.map((cell, cIdx) => {
+                            const ovRaw = overrides[activeScope]?.[cell.iso]?.[row.key]
+                            const displayVal =
+                              ovRaw !== undefined
+                                ? fmtNum(ovRaw)
+                                : cell.baseQty > 0
+                                  ? fmtNum(cell.baseQty)
+                                  : ''
+                            return (
+                              <td key={cell.iso} className="py-1.5 px-1.5 text-center">
+                                <div className="flex flex-col items-center">
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    data-grid="special-shop"
+                                    data-r={rIdx}
+                                    data-c={cIdx}
+                                    value={displayVal}
+                                    placeholder="0"
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onKeyDown={(e) =>
+                                      handleExcelGridKeyDown(
+                                        e,
+                                        'special-shop',
+                                        rIdx,
+                                        cIdx,
+                                        visibleShopRows.length,
+                                        days.length,
+                                      )
+                                    }
+                                    onPaste={(e) => {
+                                      const block = parseExcelClipboardBlock(
+                                        e.clipboardData.getData('text'),
+                                      )
+                                      if (!block) return
+                                      e.preventDefault()
+                                      block.forEach((pRow, dr) => {
+                                        const targetRow = visibleShopRows[rIdx + dr]
+                                        if (!targetRow) return
+                                        pRow.forEach((pVal, dc) => {
+                                          const targetCell = targetRow.cells[cIdx + dc]
+                                          if (!targetCell) return
+                                          setSpecialCell(
+                                            activeScope,
+                                            targetCell.iso,
+                                            targetRow.key,
+                                            targetCell.baseQty,
+                                            pVal,
+                                          )
+                                        })
+                                      })
+                                    }}
+                                    onChange={(e) =>
+                                      setSpecialCell(
+                                        activeScope,
+                                        cell.iso,
+                                        row.key,
+                                        cell.baseQty,
+                                        e.target.value,
+                                      )
+                                    }
+                                    className={`w-16 rounded-lg border px-1.5 py-1 text-center text-xs font-semibold tabular-nums focus:outline-none transition-colors ${
+                                      cell.changed
+                                        ? 'border-violet-600 bg-violet-50 text-violet-950 ring-2 ring-violet-200/80'
+                                        : 'border-[#E7E1D8] bg-white text-stone-900 focus:border-amber-500'
+                                    }`}
+                                  />
+                                  {cell.changed && (
+                                    <span
+                                      className={`mt-0.5 text-[10px] font-bold tabular-nums ${
+                                        cell.diff > 0 ? 'text-emerald-700' : 'text-rose-600'
+                                      }`}
+                                    >
+                                      原{fmtNum(cell.baseQty)} ({cell.diff > 0 ? `+${fmtNum(cell.diff)}` : fmtNum(cell.diff)})
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                            )
+                          })}
+                          <td className="py-2 px-4 text-right font-bold text-stone-800 tabular-nums">
+                            {fmtNum(row.total)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    {activeShopMatrix && (
+                      <tfoot>
+                        <tr className="bg-[#FAF8F5] border-t-2 border-[#E7E1D8] font-bold text-stone-900">
+                          <td colSpan={3} className="py-2.5 px-4">
+                            {sheet.shops[activeScope]?.shop_label} 每日合計（件）
+                          </td>
+                          {activeShopMatrix.dayTotals.map((t, idx) => (
+                            <td key={days[idx].iso} className="py-2.5 px-2 text-center tabular-nums">
+                              {fmtNum(t)}
+                            </td>
+                          ))}
+                          <td className="py-2.5 px-4 text-right text-amber-800 tabular-nums">
+                            {fmtNum(activeShopMatrix.grandTotal)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+              )}
             </div>
           )}
         </div>
