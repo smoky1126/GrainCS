@@ -857,9 +857,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         {/* Clean Action Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-[#E7E1D8]/70">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-stone-900 text-[11px] font-bold text-white">
-              3
-            </span>
+            <span className="text-[11px] font-bold text-stone-500">列印／匯出：</span>
             <button
               type="button"
               disabled={Boolean(dateRangeInfo.error)}

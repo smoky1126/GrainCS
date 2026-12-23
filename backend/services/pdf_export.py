@@ -77,15 +77,15 @@ def build_daily_kitchen_pdf(
         if o.get("birthday_plate"):
             pdf.set_x(pdf.l_margin)
             pdf.set_text_color(180, 40, 40)
-            pdf.multi_cell(pdf.epw, 5.5, f"  Birthday Plate: {o['birthday_plate']}", new_x="LMARGIN", new_y="NEXT")
+            pdf.multi_cell(pdf.epw, 5.5, f"  Birthday Plate: {_pdf_safe_text(o['birthday_plate'], 180)}", new_x="LMARGIN", new_y="NEXT")
             pdf.set_text_color(20, 20, 20)
 
-        items_text = (o.get("display_items") or "").replace("\n", "  /  ")
+        items_text = _pdf_safe_text((o.get("display_items") or "").replace("\n", "  /  "), 300)
         pdf.set_x(pdf.l_margin)
         pdf.set_font(font_family, "", 9)
         pdf.multi_cell(pdf.epw, 5, f"  Items: {items_text}", new_x="LMARGIN", new_y="NEXT")
 
-        note_combined = " | ".join(x for x in [o.get("customer_note"), o.get("internal_note")] if x)
+        note_combined = _pdf_safe_text(" | ".join(x for x in [o.get("customer_note"), o.get("internal_note")] if x), 240)
         if note_combined:
             pdf.set_x(pdf.l_margin)
             pdf.set_text_color(90, 90, 90)
