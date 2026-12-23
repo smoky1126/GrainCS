@@ -217,3 +217,42 @@ def test_watchdog_sync_drift_auto_heal_ai_contradictions_and_dismiss(isolated_en
     assert r_run2.status_code == 200
     open_ai = [f for f in r_run2.json()["findings"] if f["category"] == "ai_contradiction" and f["order_id"] == "980001"]
     assert open_ai == []
+
+    # 5. Scheduled run with unchanged order+chat skips Gemini ($0 cached_no_change)!
+    import asyncio
+
+    prev_calls = len(gemini_seen_orders)
+    sched_res = asyncio.run(
+        ops_watchdog.run_ops_watchdog(fake_settings, trigger_source="scheduled", include_ai=True)
+    )
+    assert sched_res["run"]["ai_engine"] == "cached_no_change"
+    assert len(gemini_seen_orders) == prev_calls  # Zero extra Gemini API calls!
+
+    # 6. Duplicate active row detection in Zapiet Sync (ignoring already-voided duplicate rows)
+    async def fake_batch_read_dup(_settings, _sid, _ranges, value_render_option="FORMATTED_VALUE"):
+        return [
+            {
+                "values": [
+                    ["ID", "Order Name", "Pick-up Date", "Shop", "SKU", "Item", "Qty", "Tag", "Note", "Pay", "Fulfill"],
+                    ["980001", "#16001", tomorrow_s, "Delivery", "G004", "Earl Grey 1lb", "1", f"M=D&L=231647&D={tomorrow_s}T12:00:00Z&E=13:00", "3pm 送灣仔", "paid", "Unfulfilled"],
+                    ["980001", "#16001", tomorrow_s, "Delivery", "G004", "Earl Grey 1lb", "1", f"M=D&L=231647&D={tomorrow_s}T12:00:00Z&E=13:00", "3pm 送灣仔", "voided", "Unfulfilled"],
+                    ["980002", "#16002", tomorrow_s, "Jordan", "G007", "Pistachio 1lb", "1", f"M=P&L=227780&D={tomorrow_s}T15:00:00Z", "", "paid", "Unfulfilled"],
+                    ["980002", "#16002", tomorrow_s, "Jordan", "G007", "Pistachio 1lb", "1", f"M=P&L=227780&D={tomorrow_s}T15:00:00Z", "", "paid", "Unfulfilled"],
+                ]
+            },
+            {
+                "values": [
+                    ["ID", "Order Name", "Date", "Shop"],
+                    ["980001", "#16001", tomorrow_s, "3.WC送貨"],
+                    ["980002", "#16002", tomorrow_s, "2.JD自取"],
+                ]
+            },
+        ]
+
+    monkeypatch.setattr(ops_watchdog, "batch_read_sheet_values", fake_batch_read_dup)
+    dup_res = asyncio.run(
+        ops_watchdog.run_ops_watchdog(fake_settings, trigger_source="scheduled", include_ai=False)
+    )
+    dup_titles = [f["title"] for f in dup_res["findings"]]
+    assert any("#16002" in t and "重複列" in t for t in dup_titles)
+    assert not any("#16001" in t for t in dup_titles)  # Voided duplicate row does NOT false-alarm as paid!=voided!

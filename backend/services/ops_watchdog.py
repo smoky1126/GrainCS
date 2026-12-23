@@ -12,6 +12,7 @@ Two-layer operational health monitor for GrainCS:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import statistics
@@ -110,14 +111,14 @@ async def _audit_sheet_sync_drift(settings: AppSettings, today_hk: date) -> tupl
     zs_rows = vr[0].get("values") or [] if len(vr) > 0 else []
     wf_rows = vr[1].get("values") or [] if len(vr) > 1 else []
 
-    zs_by_id: dict[str, list[str]] = {}
-    zs_by_name: dict[str, list[str]] = {}
-    for row in zs_rows[1:]:
+    zs_by_id: dict[str, list[tuple[int, list[str]]]] = {}
+    zs_by_name: dict[str, list[tuple[int, list[str]]]] = {}
+    for row_num, row in enumerate(zs_rows[1:], start=2):
         padded = [str(x or "").strip() for x in row] + [""] * max(0, 11 - len(row))
         if padded[0]:
-            zs_by_id[padded[0]] = padded
+            zs_by_id.setdefault(padded[0], []).append((row_num, padded))
         if padded[1]:
-            zs_by_name[padded[1]] = padded
+            zs_by_name.setdefault(padded[1], []).append((row_num, padded))
 
     wf_by_id: dict[str, list[str]] = {}
     wf_by_name: dict[str, list[str]] = {}
@@ -137,8 +138,8 @@ async def _audit_sheet_sync_drift(settings: AppSettings, today_hk: date) -> tupl
         except Exception:
             overrides = {}
 
-        zrow = zs_by_id.get(oid) or zs_by_name.get(oname)
-        if not zrow:
+        matched_rows = zs_by_id.get(oid) or zs_by_name.get(oname) or []
+        if not matched_rows:
             if settings.auto_mirror_sheet or overrides:
                 findings.append(
                     {
@@ -154,6 +155,29 @@ async def _audit_sheet_sync_drift(settings: AppSettings, today_hk: date) -> tupl
                     }
                 )
             continue
+
+        # Detect active duplicate rows in Zapiet Sync (ignoring rows already manually marked voided/cancelled)
+        active_sheet_rows = [
+            (rn, r) for rn, r in matched_rows if _norm_cmp(r[9]).lower() not in {"voided", "cancelled", "refunded"}
+        ]
+        if len(active_sheet_rows) > 1:
+            row_nums_str = "、".join(f"第 {rn} 列" for rn, _ in active_sheet_rows)
+            findings.append(
+                {
+                    "fingerprint": f"sync_drift:{oid}:duplicate_rows:{len(active_sheet_rows)}",
+                    "category": "sync_drift",
+                    "severity": "warning",
+                    "title": f"{oname} 在 {tab} 出現 {len(active_sheet_rows)} 筆重複列",
+                    "detail": f"於「{tab}」{row_nums_str} 重複出現此訂單，建議刪除或將多餘列標記為 voided，以免 AppSheet 重複顯示。",
+                    "order_id": oid,
+                    "order_name": oname,
+                    "thread_id": None,
+                    "can_auto_heal": False,
+                }
+            )
+
+        # Prefer an active (non-voided) matching row for field comparison so manually-voided duplicate rows don't false-alarm
+        zrow = active_sheet_rows[-1][1] if active_sheet_rows else matched_rows[-1][1]
 
         diffs: list[str] = []
         # Col C: Pick-up Date (normalize Google Sheets date formats like 2026/12/26 or 12/26/2026)
@@ -469,14 +493,16 @@ async def _audit_orders_with_gemini(
     settings: AppSettings,
     today_hk: date,
     existing_findings_summary: list[str],
-) -> tuple[list[dict[str, Any]], str, str, int]:
+    *,
+    allow_cache_skip: bool = False,
+) -> tuple[list[dict[str, Any]], str, str, int, str, bool]:
     """Run Vertex AI Gemini semantic contradiction audit on upcoming 72-hour orders.
 
-    Returns (findings, summary_zh, engine_label, orders_scanned).
-    Orders with no Inbox chat are audited purely on their own note/address/plate/items with zero false alarms.
+    Returns (findings, summary_zh, engine_label, orders_scanned, ai_input_hash, skipped_cached).
+    On scheduled runs, skips Gemini ($0) when no upcoming order or linked chat changed since last scan.
     """
     if not gemini_is_configured(settings):
-        return [], "", "deterministic_only", 0
+        return [], "", "deterministic_only", 0, "", False
 
     start_s = today_hk.isoformat()
     end_s = (today_hk + timedelta(days=3)).isoformat()
@@ -542,7 +568,22 @@ async def _audit_orders_with_gemini(
                 break
 
     if not order_contexts:
-        return [], "未來 72 小時暫無需要 AI 語意核對的特殊備註或對話。", settings.watchdog_gemini_model or settings.gemini_model, 0
+        return [], "未來 72 小時暫無需要 AI 語意核對的特殊備註或對話。", settings.watchdog_gemini_model or settings.gemini_model, 0, "empty", False
+
+    ai_input_hash = hashlib.sha1(
+        json.dumps(order_contexts, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+
+    if allow_cache_skip:
+        with get_conn() as conn:
+            prev_run = conn.execute("SELECT summary_zh, metrics_json, ai_engine FROM watchdog_runs ORDER BY id DESC LIMIT 1").fetchone()
+        if prev_run:
+            try:
+                prev_m = json.loads(prev_run["metrics_json"] or "{}") or {}
+            except Exception:
+                prev_m = {}
+            if prev_m.get("ai_input_hash") == ai_input_hash and str(prev_run["summary_zh"] or "").strip():
+                return [], str(prev_run["summary_zh"]), "cached_no_change", len(order_contexts), ai_input_hash, True
 
     prompt = (
         f"你是 {settings.company_name} 的資深營運稽核 AI（今日香港日期：{today_hk.isoformat()}）。\n"
@@ -578,7 +619,7 @@ async def _audit_orders_with_gemini(
     except Exception as exc:
         with get_conn() as conn:
             log_sync(conn, "watchdog_ai_error", "error", 0, f"{type(exc).__name__}: {str(exc)[:220]}")
-        return [], "", f"gemini_error:{type(exc).__name__}", len(order_contexts)
+        return [], "", f"gemini_error:{type(exc).__name__}", len(order_contexts), "", False
 
     summary_zh = str(parsed.get("summary_zh") or "").strip()[:320]
     ai_findings: list[dict[str, Any]] = []
@@ -612,7 +653,7 @@ async def _audit_orders_with_gemini(
             }
         )
 
-    return ai_findings, summary_zh, engine, len(order_contexts)
+    return ai_findings, summary_zh, engine, len(order_contexts), ai_input_hash, False
 
 
 async def run_ops_watchdog(
@@ -635,15 +676,18 @@ async def run_ops_watchdog(
     all_findings: list[dict[str, Any]] = [*drift_findings, *hb_findings, *qty_findings]
     existing_titles = [f["title"] for f in all_findings]
 
-    # Layer 2: Gemini semantic audit
+    # Layer 2: Gemini semantic audit (scheduled runs auto-skip when orders & linked chats are unchanged!)
     ai_summary = ""
     ai_engine = "deterministic_only"
     ai_scanned = 0
+    ai_input_hash = ""
+    ai_skipped_cached = False
     if include_ai:
-        ai_findings, ai_summary, ai_engine, ai_scanned = await _audit_orders_with_gemini(
+        ai_findings, ai_summary, ai_engine, ai_scanned, ai_input_hash, ai_skipped_cached = await _audit_orders_with_gemini(
             settings,
             today_hk,
             existing_titles,
+            allow_cache_skip=(trigger_source == "scheduled"),
         )
         all_findings.extend(ai_findings)
 
@@ -668,8 +712,11 @@ async def run_ops_watchdog(
         run_id = int(cur.lastrowid)
 
         # Resolve previously open findings that no longer reproduce
-        prev_open = conn.execute("SELECT id, fingerprint FROM watchdog_findings WHERE status = 'open'").fetchall()
+        # (preserve open ai_contradiction findings when Gemini was skipped due to unchanged input hash)
+        prev_open = conn.execute("SELECT id, fingerprint, category FROM watchdog_findings WHERE status = 'open'").fetchall()
         for pr in prev_open:
+            if ai_skipped_cached and pr["category"] == "ai_contradiction":
+                continue
             if pr["fingerprint"] not in active_fps:
                 conn.execute(
                     "UPDATE watchdog_findings SET status = 'resolved', updated_at = ? WHERE id = ?",
@@ -761,6 +808,8 @@ async def run_ops_watchdog(
             **drift_metrics,
             **hb_metrics,
             "ai_orders_scanned": ai_scanned,
+            "ai_input_hash": ai_input_hash,
+            "ai_skipped_cached": ai_skipped_cached,
             "open_critical": crit_cnt,
             "open_warning": warn_cnt,
             "open_total": len(open_findings),
