@@ -2,7 +2,11 @@ import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  CloudRain,
   ExternalLink,
   History,
   Layers,
@@ -13,13 +17,14 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Sun,
   X,
 } from 'lucide-react'
 import { api } from '../api'
 import { PageHeader, useToast } from '../components/ui'
 import type { DoughImpactRow, ProductionCellEditDiff } from '../types'
 
-type ViewMode = 'shop' | 'product' | 'baked' | 'mentaiko'
+type ViewMode = 'shop' | 'product' | 'next_week' | 'baked' | 'mentaiko'
 
 const WEEKDAY_KEYS = [
   { key: 'mon', label: '一' },
@@ -31,6 +36,89 @@ const WEEKDAY_KEYS = [
   { key: 'sun', label: '日/假' },
 ]
 
+// Official Hong Kong General Holidays (2025-2027) -> automatically use 日/假 (sun) qty
+const HK_PUBLIC_HOLIDAYS: Record<string, string> = {
+  '2025-12-25': '聖誕節',
+  '2025-12-26': '拆禮物日',
+  '2026-01-01': '元旦',
+  '2026-02-17': '年初一',
+  '2026-02-18': '年初二',
+  '2026-02-19': '年初三',
+  '2026-04-03': '耶穌受難節',
+  '2026-04-04': '受難節翌日',
+  '2026-04-06': '清明節翌日',
+  '2026-04-07': '復活節翌日',
+  '2026-05-01': '勞動節',
+  '2026-05-25': '佛誕翌日',
+  '2026-06-19': '端午節',
+  '2026-07-01': '特區成立紀念日',
+  '2026-09-26': '中秋節翌日',
+  '2026-10-01': '國慶日',
+  '2026-10-19': '重陽節翌日',
+  '2026-12-25': '聖誕節',
+  '2026-12-26': '拆禮物日',
+  '2027-01-01': '元旦',
+  '2027-02-06': '年初一',
+  '2027-02-08': '年初三',
+  '2027-02-09': '年初四',
+  '2027-03-26': '耶穌受難節',
+  '2027-03-27': '受難節翌日',
+  '2027-03-29': '復活節星期一',
+  '2027-04-05': '清明節',
+  '2027-05-01': '勞動節',
+  '2027-05-13': '佛誕',
+  '2027-06-09': '端午節',
+  '2027-07-01': '特區成立紀念日',
+  '2027-09-16': '中秋節翌日',
+  '2027-10-01': '國慶日',
+  '2027-10-08': '重陽節',
+  '2027-12-25': '聖誕節',
+  '2027-12-27': '聖誕節後首日',
+}
+
+function getHkMondayForOffset(weekOffset: number): Date {
+  // Compute current Hong Kong calendar date safely regardless of browser timezone
+  const hkStr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Hong_Kong',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date())
+  const [y, m, d] = hkStr.split('-').map(Number)
+  const base = new Date(Date.UTC(y, m - 1, d))
+  const dow = base.getUTCDay() // 0=Sun..6=Sat
+  const diffToMon = dow === 0 ? -6 : 1 - dow
+  base.setUTCDate(base.getUTCDate() + diffToMon + weekOffset * 7)
+  return base
+}
+
+function formatUtcIso(dt: Date): string {
+  const y = dt.getUTCFullYear()
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(dt.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function getTemplateKeyForDate(
+  dowIdx: number, // 0=Mon..6=Sun
+  isHoliday: boolean,
+  isRain: boolean,
+): { colKey: string; badge: string } {
+  if (dowIdx === 6 || isHoliday) {
+    return isRain
+      ? { colKey: 'rain_sun', badge: '週日大雨' }
+      : { colKey: 'sun', badge: isHoliday ? '紅日(日/假)' : '日/假' }
+  }
+  if (dowIdx === 5) {
+    return isRain ? { colKey: 'rain_sat', badge: '週六大雨' } : { colKey: 'sat', badge: '星期六' }
+  }
+  const wkKeys = ['mon', 'tue', 'wed', 'thu', 'fri']
+  const wkLabels = ['一', '二', '三', '四', '五']
+  return isRain
+    ? { colKey: 'rain_wkday', badge: '平日大雨' }
+    : { colKey: wkKeys[dowIdx], badge: `星期${wkLabels[dowIdx]}` }
+}
+
 export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?: string }) {
   const qc = useQueryClient()
   const toast = useToast()
@@ -39,6 +127,9 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
   const [showRainCols, setShowRainCols] = useState<boolean>(false)
   const [searchTerm, setSearchTerm] = useState<string>('')
   const [selectedProductSku, setSelectedProductSku] = useState<string>('A001')
+  const [previewWeekOffset, setPreviewWeekOffset] = useState<number>(1) // default: Next Week
+  const [previewShopScope, setPreviewShopScope] = useState<string>('ALL')
+  const [rainDates, setRainDates] = useState<Record<string, boolean>>({})
 
   // Pending inline cell edits: key = `${sheet_tab}!${cell_a1}` -> value
   const [pendingMap, setPendingMap] = useState<
@@ -173,6 +264,106 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
       [key]: { sheet_tab: sheetTab, cell_a1: cellA1, new_value: nextRaw.trim() },
     }))
   }
+
+  const nextWeekPreview = useMemo(() => {
+    const monday = getHkMondayForOffset(previewWeekOffset)
+    const dayLabels = ['一', '二', '三', '四', '五', '六', '日']
+    const days = Array.from({ length: 7 }, (_, i) => {
+      const dt = new Date(monday.getTime())
+      dt.setUTCDate(dt.getUTCDate() + i)
+      const iso = formatUtcIso(dt)
+      const holiday = HK_PUBLIC_HOLIDAYS[iso] || ''
+      const isRain = Boolean(rainDates[iso])
+      const tpl = getTemplateKeyForDate(i, Boolean(holiday), isRain)
+      return {
+        iso,
+        shortDate: `${dt.getUTCMonth() + 1}/${dt.getUTCDate()}`,
+        dowLabel: dayLabels[i],
+        holiday,
+        isRain,
+        colKey: tpl.colKey,
+        badge: tpl.badge,
+      }
+    })
+
+    if (!sheet) {
+      return { days, rows: [], doughRows: [], dayTotals: Array(7).fill(0) as number[], grandTotal: 0 }
+    }
+
+    const targetShops = previewShopScope === 'ALL' ? sheet.shop_order : [previewShopScope]
+    const rowMap = new Map<
+      string,
+      { key: string; sku: string; name: string; dough: string; qtys: number[]; total: number }
+    >()
+    const doughMap = new Map<string, { dough: string; qtys: number[]; total: number }>()
+    const dayTotals = [0, 0, 0, 0, 0, 0, 0]
+
+    for (const sc of targetShops) {
+      const sdata = sheet.shops[sc]
+      if (!sdata) continue
+      for (const prod of sdata.products) {
+        const key = prod.sku || prod.name
+        let entry = rowMap.get(key)
+        if (!entry) {
+          entry = {
+            key,
+            sku: prod.sku,
+            name: prod.name,
+            dough: prod.dough_name || '其他',
+            qtys: [0, 0, 0, 0, 0, 0, 0],
+            total: 0,
+          }
+          rowMap.set(key, entry)
+        }
+        const doughKey = prod.dough_name || '其他'
+        let dEntry = doughMap.get(doughKey)
+        if (!dEntry) {
+          dEntry = { dough: doughKey, qtys: [0, 0, 0, 0, 0, 0, 0], total: 0 }
+          doughMap.set(doughKey, dEntry)
+        }
+
+        days.forEach((d, idx) => {
+          const cell = prod.cells[d.colKey]
+          let val: number | null = null
+          if (cell) {
+            const pKey = `${sc}!${cell.a1}`
+            const pending = pendingMap[pKey]
+            if (pending !== undefined) {
+              val = pending.new_value === '' ? null : Number(pending.new_value)
+            } else {
+              val = cell.value
+            }
+          }
+          // Fallback to non-rain column if rain column is empty/inactive for this item
+          if ((val === null || Number.isNaN(val)) && d.isRain) {
+            const fallbackKey = d.colKey === 'rain_sun' ? 'sun' : d.colKey === 'rain_sat' ? 'sat' : ['mon', 'tue', 'wed', 'thu', 'fri'][idx]
+            const fbCell = prod.cells[fallbackKey]
+            val = fbCell?.value ?? null
+          }
+          if (val !== null && !Number.isNaN(val) && val > 0) {
+            entry!.qtys[idx] += val
+            entry!.total += val
+            dEntry!.qtys[idx] += val
+            dEntry!.total += val
+            dayTotals[idx] += val
+          }
+        })
+      }
+    }
+
+    const q = searchTerm.trim().toLowerCase()
+    const rows = Array.from(rowMap.values()).filter(
+      (r) =>
+        r.total > 0 &&
+        (!q ||
+          r.sku.toLowerCase().includes(q) ||
+          r.name.toLowerCase().includes(q) ||
+          r.dough.toLowerCase().includes(q)),
+    )
+    const doughRows = Array.from(doughMap.values()).filter((d) => d.total > 0)
+    const grandTotal = dayTotals.reduce((a, b) => a + b, 0)
+    return { days, rows, doughRows, dayTotals, grandTotal }
+  }, [sheet, previewWeekOffset, previewShopScope, rainDates, pendingMap, searchTerm])
 
   const pendingCount = Object.keys(pendingMap).length
 
@@ -319,6 +510,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
             <div className="inline-flex flex-wrap rounded-xl border border-[#E7E1D8] bg-white p-0.5">
               {[
                 { id: 'shop' as const, label: '按分店編輯' },
+                { id: 'next_week' as const, label: '下星期預覽' },
                 { id: 'product' as const, label: '跨 5 店單品對比' },
                 { id: 'baked' as const, label: '熟包落貨表' },
                 { id: 'mentaiko' as const, label: '明太子蒜球（唯讀）' },
@@ -338,17 +530,19 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
               ))}
             </div>
 
-            {viewMode === 'shop' && (
+            {(viewMode === 'shop' || viewMode === 'next_week') && (
               <div className="flex flex-wrap items-center gap-2.5">
-                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={showRainCols}
-                    onChange={(e) => setShowRainCols(e.target.checked)}
-                    className="accent-amber-700"
-                  />
-                  顯示「大雨」欄位
-                </label>
+                {viewMode === 'shop' && (
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showRainCols}
+                      onChange={(e) => setShowRainCols(e.target.checked)}
+                      className="accent-amber-700"
+                    />
+                    顯示「大雨」欄位
+                  </label>
+                )}
                 <div className="relative">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-stone-400" />
                   <input
@@ -695,6 +889,238 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {/* VIEW: NEXT WEEK / CALENDAR PREVIEW (with HK Public Holidays & Per-Day Rain Toggle) */}
+          {viewMode === 'next_week' && (
+            <div>
+              {/* Week + Shop Controls */}
+              <div className="px-5 py-3.5 border-b border-[#E7E1D8] flex flex-wrap items-center justify-between gap-3 bg-white">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewWeekOffset((w) => w - 1)}
+                    className="rounded-xl border border-[#E7E1D8] bg-white p-1.5 text-stone-600 hover:bg-[#FAF8F5]"
+                    title="上一週"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewWeekOffset(0)}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      previewWeekOffset === 0
+                        ? 'bg-stone-900 text-white'
+                        : 'border border-[#E7E1D8] bg-white text-stone-600 hover:bg-[#FAF8F5]'
+                    }`}
+                  >
+                    今星期
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewWeekOffset(1)}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      previewWeekOffset === 1
+                        ? 'bg-amber-700 text-white'
+                        : 'border border-[#E7E1D8] bg-white text-stone-600 hover:bg-[#FAF8F5]'
+                    }`}
+                  >
+                    下星期
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewWeekOffset((w) => w + 1)}
+                    className="rounded-xl border border-[#E7E1D8] bg-white p-1.5 text-stone-600 hover:bg-[#FAF8F5]"
+                    title="下一週"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                  <span className="ml-1 inline-flex items-center gap-1.5 text-xs font-bold text-stone-800 tabular-nums">
+                    <Calendar className="h-3.5 w-3.5 text-amber-700" />
+                    {nextWeekPreview.days[0]?.iso} ～ {nextWeekPreview.days[6]?.iso}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewShopScope('ALL')}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      previewShopScope === 'ALL'
+                        ? 'bg-stone-900 text-white'
+                        : 'bg-[#FAF8F5] text-stone-600 hover:bg-[#F2EADF]'
+                    }`}
+                  >
+                    全線 {sheet.shop_order.length} 店合計
+                  </button>
+                  {sheet.shop_order.map((sc) => (
+                    <button
+                      key={sc}
+                      type="button"
+                      onClick={() => setPreviewShopScope(sc)}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        previewShopScope === sc
+                          ? 'bg-stone-900 text-white'
+                          : 'bg-[#FAF8F5] text-stone-600 hover:bg-[#F2EADF]'
+                      }`}
+                    >
+                      {sc}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="px-5 py-2.5 bg-amber-50/45 border-b border-[#E7E1D8] flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600">
+                <span>
+                  自動按香港公眾假期切換 <strong className="text-rose-700">紅日（日/假）</strong> 落貨量；點擊表頭 <strong className="text-sky-700">晴 / 大雨</strong> 可即時模擬落雨日減量。
+                </span>
+                <span className="font-bold text-stone-900 tabular-nums">
+                  本週總計：{Math.round(nextWeekPreview.grandTotal).toLocaleString()} 件
+                </span>
+              </div>
+
+              {/* Product Quantities by Exact Date */}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
+                      <th className="py-2.5 px-4 font-semibold min-w-[200px] sticky left-0 bg-[#FAF8F5] z-10">
+                        產品 / 麵團
+                      </th>
+                      {nextWeekPreview.days.map((d) => (
+                        <th key={d.iso} className="py-2 px-2.5 text-center min-w-[96px]">
+                          <div className="font-bold text-stone-900 tabular-nums">
+                            {d.shortDate} ({d.dowLabel})
+                          </div>
+                          {d.holiday ? (
+                            <div className="mt-0.5 inline-block rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                              紅日 · {d.holiday}
+                            </div>
+                          ) : (
+                            <div className="mt-0.5 text-[10px] text-stone-400">{d.badge}</div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRainDates((prev) => ({ ...prev, [d.iso]: !prev[d.iso] }))
+                            }
+                            className={`mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                              d.isRain
+                                ? 'bg-sky-600 text-white'
+                                : 'bg-white border border-[#E7E1D8] text-stone-500 hover:border-sky-300 hover:text-sky-700'
+                            }`}
+                          >
+                            {d.isRain ? (
+                              <>
+                                <CloudRain className="h-3 w-3" /> 大雨
+                              </>
+                            ) : (
+                              <>
+                                <Sun className="h-3 w-3 text-amber-500" /> 晴天
+                              </>
+                            )}
+                          </button>
+                        </th>
+                      ))}
+                      <th className="py-2.5 px-3 text-right font-bold text-stone-900 min-w-[76px]">
+                        週合計
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E7E1D8]/60">
+                    {nextWeekPreview.rows.map((r) => (
+                      <tr key={r.key} className="hover:bg-[#FAF8F5]/70">
+                        <td className="py-2 px-4 sticky left-0 bg-white z-10">
+                          <div className="font-semibold text-stone-900">
+                            {r.sku ? (
+                              <span className="font-mono text-[11px] text-stone-400 mr-1.5">{r.sku}</span>
+                            ) : null}
+                            {r.name}
+                          </div>
+                          <div className="text-[10px] text-stone-400">{r.dough}</div>
+                        </td>
+                        {r.qtys.map((q, idx) => (
+                          <td
+                            key={nextWeekPreview.days[idx].iso}
+                            className={`py-2 px-2.5 text-center tabular-nums font-semibold ${
+                              nextWeekPreview.days[idx].holiday
+                                ? 'bg-rose-50/35 text-rose-900'
+                                : nextWeekPreview.days[idx].isRain
+                                  ? 'bg-sky-50/35 text-sky-900'
+                                  : 'text-stone-800'
+                            }`}
+                          >
+                            {q > 0 ? Math.round(q * 10) / 10 : <span className="text-stone-300">—</span>}
+                          </td>
+                        ))}
+                        <td className="py-2 px-3 text-right font-bold text-amber-900 tabular-nums">
+                          {Math.round(r.total * 10) / 10}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-[#FAF8F5] border-t-2 border-[#E7E1D8] font-bold text-stone-900">
+                      <td className="py-2.5 px-4 sticky left-0 bg-[#FAF8F5] z-10">每日合計（件）</td>
+                      {nextWeekPreview.dayTotals.map((t, idx) => (
+                        <td
+                          key={nextWeekPreview.days[idx].iso}
+                          className="py-2.5 px-2.5 text-center tabular-nums"
+                        >
+                          {Math.round(t).toLocaleString()}
+                        </td>
+                      ))}
+                      <td className="py-2.5 px-3 text-right text-amber-800 tabular-nums">
+                        {Math.round(nextWeekPreview.grandTotal).toLocaleString()}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+
+              {/* Daily Dough Totals Summary */}
+              {nextWeekPreview.doughRows.length > 0 && (
+                <div className="border-t border-[#E7E1D8] p-5 bg-[#FAF8F5]/40">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-stone-900 mb-3">
+                    <Layers className="h-4 w-4 text-amber-700" />
+                    每日麵團總量預覽（{previewShopScope === 'ALL' ? `全線 ${sheet.shop_order.length} 店合計` : previewShopScope}）
+                  </div>
+                  <div className="overflow-x-auto rounded-xl border border-[#E7E1D8] bg-white">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-500">
+                          <th className="py-2 px-3.5 font-semibold">麵團</th>
+                          {nextWeekPreview.days.map((d) => (
+                            <th key={d.iso} className="py-2 px-2.5 text-center tabular-nums">
+                              {d.shortDate} ({d.dowLabel})
+                            </th>
+                          ))}
+                          <th className="py-2 px-3 text-right font-bold text-stone-800">週合計</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E7E1D8]/60">
+                        {nextWeekPreview.doughRows.map((dr) => (
+                          <tr key={dr.dough}>
+                            <td className="py-2 px-3.5 font-semibold text-stone-900">{dr.dough}</td>
+                            {dr.qtys.map((q, idx) => (
+                              <td
+                                key={nextWeekPreview.days[idx].iso}
+                                className="py-2 px-2.5 text-center tabular-nums text-stone-700 font-medium"
+                              >
+                                {q > 0 ? Math.round(q * 10) / 10 : <span className="text-stone-300">—</span>}
+                              </td>
+                            ))}
+                            <td className="py-2 px-3 text-right font-bold text-amber-900 tabular-nums">
+                              {Math.round(dr.total * 10) / 10}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
