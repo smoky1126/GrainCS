@@ -596,7 +596,7 @@ def build_special_plan_pdf(
         else [s for s in matrix["shop_order"] if s.upper() == scope_clean]
     )
     include_3f = scope_clean in {"ALL", "3F"}
-    total_handouts = (2 if include_3f else 0) + sum(
+    total_handouts = (1 if include_3f else 0) + sum(
         1 for sc in target_shops if matrix["shops"].get(sc)
     )
     handout_idx = 0
@@ -654,55 +654,9 @@ def build_special_plan_pdf(
         font_sz = min(max_font, max(5.6, row_h * 1.55))
         return header_h, row_h, font_sz
 
-    # 1. 3/F Central Kitchen — Page 1: 3/F 麵團總量表 (standalone 1-page handout)
+    # 1. 3/F Central Kitchen — Page 1: 全線熟包生產總數表 (standalone 1-page handout)
     if include_3f:
         kf = matrix["kitchen_3f"]
-        _draw_page_header(
-            "3/F 廚房 — 麵團數量匯總表",
-            f"全線 {len(matrix['shop_order'])} 店合計：{_fmt_qty(kf['grand_total'])} 件（* = 特別日臨時調整）",
-        )
-
-        dough_rows = kf["dough_rows"]
-        hdr_h, row_h, fsz = _fit_row_metrics(len(dough_rows), has_footer_note=True)
-        dough_name_w = min(56.0, max(34.0, page_w * 0.28))
-        day_w = (page_w - dough_name_w - total_w) / max(n_days, 1)
-
-        pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(8.2, fsz + 0.3))
-        pdf.cell(dough_name_w, hdr_h, "麵團名稱", border=1, fill=True)
-        for d in days:
-            lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
-            if d["holiday"]:
-                lbl += "*"
-            pdf.cell(day_w, hdr_h, lbl, border=1, align="C", fill=True)
-        pdf.cell(total_w, hdr_h, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
-
-        for dr in dough_rows:
-            pdf.set_font(font_family, "", fsz)
-            pdf.cell(dough_name_w, row_h, _pdf_safe_text(dr["dough"], 22), border=1)
-            for idx, q in enumerate(dr["qtys"]):
-                changed = dr["changed_days"][idx]
-                if changed:
-                    pdf.set_fill_color(254, 243, 199)
-                    pdf.cell(day_w, row_h, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
-                else:
-                    pdf.cell(day_w, row_h, _fmt_qty(q) or "-", border=1, align="C")
-            pdf.cell(total_w, row_h, _fmt_qty(dr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
-
-        pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
-        pdf.cell(dough_name_w, hdr_h, "全線每日總件數", border=1, fill=True)
-        for dtot in kf["day_totals"]:
-            pdf.cell(day_w, hdr_h, _fmt_qty(dtot), border=1, align="C", fill=True)
-        pdf.cell(total_w, hdr_h, _fmt_qty(kf["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
-
-        pdf.ln(1.5)
-        pdf.set_font(font_family, "", 7.2)
-        pdf.set_text_color(110, 100, 90)
-        pdf.cell(page_w, 4.5, "備註：黃底及 * 號代表此特別日臨時調整（已加總全部 5 間分店）。", new_x="LMARGIN", new_y="NEXT")
-        pdf.set_text_color(20, 20, 20)
-
-        # Page 2: 3/F 全線熟包生產總數表 (standalone 1-page handout)
         _draw_page_header(
             "3/F 廚房 — 全線熟包生產總數表",
             f"全線 {len(matrix['shop_order'])} 店合計：{_fmt_qty(kf['grand_total'])} 件（* = 特別日臨時調整）",
@@ -844,7 +798,7 @@ def build_special_plan_xlsx(
     ws3 = wb.active
     ws3.title = "3F_總表"
     _style_sheet_print(ws3)
-    total_cols_3f = 3 + n_days + 1
+    total_cols_3f = 2 + n_days + 1
     ws3.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols_3f)
     c1 = ws3.cell(1, 1, f"3/F 廚房總表 — {clean_title} ({company_name})")
     c1.fill = hdr_fill
@@ -854,71 +808,30 @@ def build_special_plan_xlsx(
     ws3.cell(2, 1, f"日期：{date_range_str}" + (f"   |   特別指示：{note.strip()}" if note.strip() else ""))
     ws3.cell(2, 1).font = Font(italic=True, color="78350F", size=10)
 
-    # Section 1: 3/F Dough Totals
-    ws3.cell(4, 1, "一、3/F 麵團數量匯總表").font = bold_font
-    r = 5
-    ws3.cell(r, 1, "麵團名稱").font = th_font
-    ws3.cell(r, 1).fill = sub_fill
-    ws3.cell(r, 1).border = border
-    for idx, d in enumerate(days):
-        col = 2 + idx
-        cell = ws3.cell(r, col, f"{d['short_date']} ({d['dow_label']})")
-        cell.font = th_font
-        cell.fill = sub_fill
-        cell.alignment = Alignment(horizontal="center")
-        cell.border = border
-    tot_col_d = 2 + n_days
-    ws3.cell(r, tot_col_d, "合計").font = th_font
-    ws3.cell(r, tot_col_d).fill = sub_fill
-    ws3.cell(r, tot_col_d).alignment = Alignment(horizontal="right")
-    ws3.cell(r, tot_col_d).border = border
-
-    r += 1
-    for dr in matrix["kitchen_3f"]["dough_rows"]:
-        ws3.cell(r, 1, dr["dough"]).border = border
-        for idx, q in enumerate(dr["qtys"]):
-            c = ws3.cell(r, 2 + idx, q)
-            c.alignment = Alignment(horizontal="center")
-            c.border = border
-            if dr["changed_days"][idx]:
-                c.fill = chg_fill
-                c.font = bold_font
-        scol = get_column_letter(2)
-        ecol = get_column_letter(1 + n_days)
-        tc = ws3.cell(r, tot_col_d, f"=SUM({scol}{r}:{ecol}{r})")
-        tc.font = bold_font
-        tc.alignment = Alignment(horizontal="right")
-        tc.border = border
-        r += 1
-
-    # Section 2: 3/F All-Shop Product Totals
-    r += 1
-    ws3.cell(r, 1, "二、3/F 全線熟包總數表（5 店合計）").font = bold_font
-    r += 1
-    headers_p = ["SKU", "產品名稱", "麵團", *[f"{d['short_date']} ({d['dow_label']})" for d in days], "合計"]
+    r = 4
+    headers_p = ["SKU", "項目", *[f"{d['short_date']} ({d['dow_label']})" for d in days], "合計"]
     for c_idx, h in enumerate(headers_p, start=1):
         hc = ws3.cell(r, c_idx, h)
         hc.font = th_font
         hc.fill = sub_fill
         hc.border = border
-        if c_idx >= 4:
+        if c_idx >= 3:
             hc.alignment = Alignment(horizontal="center")
     r += 1
     start_prod_r = r
     for pr in matrix["kitchen_3f"]["product_rows"]:
         ws3.cell(r, 1, pr["sku"]).border = border
         ws3.cell(r, 2, pr["name"]).border = border
-        ws3.cell(r, 3, pr["dough"]).border = border
         for idx, q in enumerate(pr["qtys"]):
-            c = ws3.cell(r, 4 + idx, q)
+            c = ws3.cell(r, 3 + idx, q)
             c.alignment = Alignment(horizontal="center")
             c.border = border
             if pr["changed_days"][idx]:
                 c.fill = chg_fill
                 c.font = bold_font
-        scol = get_column_letter(4)
-        ecol = get_column_letter(3 + n_days)
-        tc = ws3.cell(r, 4 + n_days, f"=SUM({scol}{r}:{ecol}{r})")
+        scol = get_column_letter(3)
+        ecol = get_column_letter(2 + n_days)
+        tc = ws3.cell(r, 3 + n_days, f"=SUM({scol}{r}:{ecol}{r})")
         tc.font = bold_font
         tc.alignment = Alignment(horizontal="right")
         tc.border = border
@@ -926,11 +839,11 @@ def build_special_plan_xlsx(
 
     if r > start_prod_r:
         ws3.cell(r, 1, "每日合計").font = bold_font
-        for c_idx in range(1, 4):
+        for c_idx in range(1, 3):
             ws3.cell(r, c_idx).fill = sub_fill
             ws3.cell(r, c_idx).border = border
         for idx in range(n_days + 1):
-            col = 4 + idx
+            col = 3 + idx
             col_l = get_column_letter(col)
             tc = ws3.cell(r, col, f"=SUM({col_l}{start_prod_r}:{col_l}{r - 1})")
             tc.font = bold_font
@@ -938,11 +851,10 @@ def build_special_plan_xlsx(
             tc.alignment = Alignment(horizontal="center")
             tc.border = border
 
-    ws3.column_dimensions["A"].width = 16
-    ws3.column_dimensions["B"].width = 24
-    ws3.column_dimensions["C"].width = 16
+    ws3.column_dimensions["A"].width = 12
+    ws3.column_dimensions["B"].width = 28
     for idx in range(n_days + 1):
-        ws3.column_dimensions[get_column_letter(4 + idx)].width = 12
+        ws3.column_dimensions[get_column_letter(3 + idx)].width = 12
 
     # Tabs 2..6: One tab per shop
     for sc in matrix["shop_order"]:

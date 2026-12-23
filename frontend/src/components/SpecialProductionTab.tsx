@@ -518,7 +518,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         ? sheet.shop_order
         : sheet.shop_order.filter((s) => s.toUpperCase() === scopeUp)
     const include3f = scopeUp === 'ALL' || scopeUp === '3F'
-    const totalPages = (include3f ? 2 : 0) + targetShops.length
+    const totalPages = (include3f ? 1 : 0) + targetShops.length
     let pageNo = 0
 
     const densityClass = (rowCount: number): string => {
@@ -537,21 +537,8 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       )
       .join('')
 
-    // Page 1 & 2: 3/F Central Kitchen (split cleanly into 1-page Dough + 1-page All-Shop Products)
+    // Page 1: 3/F Central Kitchen (1-page All-Shop Products summary)
     if (include3f) {
-      const doughRowsHtml = computed.kfDoughRows
-        .map((dr) => {
-          const tds = dr.qtys
-            .map((q, idx) => {
-              const diff = Math.round((q - dr.baseQtys[idx]) * 10) / 10
-              const chg = Math.abs(diff) > 1e-6
-              return `<td class="${chg ? 'chg' : ''}">${fmtNum(q)}${chg ? '*' : ''}</td>`
-            })
-            .join('')
-          return `<tr><td class="left bold">${escHtml(dr.dough)}</td>${tds}<td class="right bold">${fmtNum(dr.total)}</td></tr>`
-        })
-        .join('')
-
       const prodRowsHtml = computed.allKfProductRows
         .map((pr) => {
           const tds = pr.qtys
@@ -565,21 +552,6 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         .join('')
 
       const totalTds = computed.kfDayTotals.map((t) => `<td>${fmtNum(t)}</td>`).join('')
-
-      pageNo += 1
-      pagesHtml.push(`
-        <section class="page ${densityClass(computed.kfDoughRows.length)}">
-          <div class="banner"><span>3/F 廚房 — 麵團數量匯總表 ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
-          <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 全線 ${sheet.shop_order.length} 店合計：${fmtNum(computed.kfGrandTotal)} 件 ｜ 列印：${escHtml(printedAt)}</div>
-          ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-          <table>
-            <thead><tr><th class="left">麵團名稱</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
-            <tbody>${doughRowsHtml}</tbody>
-            <tfoot><tr><td class="left">全線每日總件數</td>${totalTds}<td class="right">${fmtNum(computed.kfGrandTotal)}</td></tr></tfoot>
-          </table>
-          <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量（已加總全部 5 間分店）。</div>
-        </section>
-      `)
 
       pageNo += 1
       pagesHtml.push(`
@@ -675,7 +647,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 </head>
 <body>
   <div class="toolbar">
-    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 頁獨立單張：3/F 兩頁 + 每間分店各 1 頁，直接列印即可派發）</span>
+    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 頁獨立單張：3/F 總表 1 頁 + 每間分店各 1 頁，直接列印即可派發）</span>
     <button onclick="window.print()">立即列印 / 另存 PDF</button>
   </div>
   ${pagesHtml.join('\n')}
@@ -1081,91 +1053,22 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 
           {/* SCOPE A: 3/F CENTRAL KITCHEN SUMMARY */}
           {activeScope === '3F' ? (
-            <div className="p-5 space-y-5">
-              {/* 3/F Dough Totals */}
-              <div className="rounded-2xl border border-amber-200/80 bg-amber-50/25 overflow-hidden">
-                <div className="px-4 py-2.5 bg-amber-50/80 border-b border-amber-200/80 flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-950">
-                    <Layers className="h-4 w-4 text-amber-700" />
-                    一、3/F 麵團總量表（自動加總 5 間分店）
-                  </span>
-                  <span className="text-xs font-bold text-amber-900 tabular-nums">
-                    全期合計：{fmtNum(computed.kfGrandTotal)} 件
-                  </span>
-                </div>
-                <div className="overflow-x-auto bg-white">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
-                        <th className="py-2.5 px-4 font-semibold">麵團名稱</th>
-                        {days.map((d) => (
-                          <th key={d.iso} className="py-2 px-2.5 text-center tabular-nums">
-                            <div className="font-bold text-stone-900">
-                              {d.shortDate} ({d.dowLabel})
-                            </div>
-                            {d.holiday && (
-                              <span className="inline-block rounded-full bg-rose-100 px-1.5 text-[10px] font-bold text-rose-700">
-                                {d.holiday}
-                              </span>
-                            )}
-                          </th>
-                        ))}
-                        <th className="py-2.5 px-4 text-right font-bold text-stone-900">合計</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#E7E1D8]/60">
-                      {computed.kfDoughRows.map((dr) => (
-                        <tr key={dr.dough} className="hover:bg-[#FAF8F5]/60">
-                          <td className="py-2 px-4 font-semibold text-stone-900">{dr.dough}</td>
-                          {dr.qtys.map((q, idx) => {
-                            const diff = Math.round((q - dr.baseQtys[idx]) * 10) / 10
-                            const chg = Math.abs(diff) > 1e-6
-                            return (
-                              <td
-                                key={days[idx].iso}
-                                className={`py-2 px-2.5 text-center tabular-nums font-semibold ${
-                                  chg ? 'bg-amber-50 text-amber-950' : 'text-stone-700'
-                                }`}
-                              >
-                                {fmtNum(q)}
-                                {chg && (
-                                  <span
-                                    className={`ml-1 text-[10px] font-bold ${
-                                      diff > 0 ? 'text-emerald-700' : 'text-rose-600'
-                                    }`}
-                                  >
-                                    ({diff > 0 ? `+${fmtNum(diff)}` : fmtNum(diff)})
-                                  </span>
-                                )}
-                              </td>
-                            )
-                          })}
-                          <td className="py-2 px-4 text-right font-bold text-amber-900 tabular-nums">
-                            {fmtNum(dr.total)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
+            <div className="p-5">
               {/* 3/F All-Shop Product Totals */}
               <div className="rounded-2xl border border-[#E7E1D8] overflow-hidden">
                 <div className="px-4 py-2.5 bg-[#FAF8F5] border-b border-[#E7E1D8] flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-xs font-bold text-stone-900">
                     <Calendar className="h-4 w-4 text-amber-700" />
-                    二、3/F 全線熟包總數表（5 店合計）
+                    3/F 全線熟包總數表（5 店合計：{fmtNum(computed.kfGrandTotal)} 件）
                   </span>
                   <span className="text-[11px] text-stone-500">黃底代表有特別日改動</span>
                 </div>
-                <div className="max-h-[52vh] overflow-auto">
+                <div className="max-h-[58vh] overflow-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead className="sticky top-0 z-10">
                       <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
                         <th className="py-2.5 px-4 w-20">SKU</th>
-                        <th className="py-2.5 px-3">產品名稱</th>
-                        <th className="py-2.5 px-3">麵團</th>
+                        <th className="py-2.5 px-3">項目</th>
                         {days.map((d) => (
                           <th key={d.iso} className="py-2 px-2.5 text-center tabular-nums">
                             {d.shortDate} ({d.dowLabel})
@@ -1179,7 +1082,6 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                         <tr key={pr.key} className="hover:bg-[#FAF8F5]/60">
                           <td className="py-2 px-4 font-mono text-stone-500">{pr.sku}</td>
                           <td className="py-2 px-3 font-semibold text-stone-900">{pr.name}</td>
-                          <td className="py-2 px-3 text-[11px] text-stone-500">{pr.dough}</td>
                           {pr.qtys.map((q, idx) => (
                             <td
                               key={days[idx].iso}
@@ -1198,7 +1100,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                     </tbody>
                     <tfoot>
                       <tr className="bg-[#FAF8F5] border-t-2 border-[#E7E1D8] font-bold text-stone-900">
-                        <td colSpan={3} className="py-2.5 px-4">
+                        <td colSpan={2} className="py-2.5 px-4">
                           全線每日總件數
                         </td>
                         {computed.kfDayTotals.map((t, idx) => (
@@ -1228,10 +1130,9 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                     <thead className="sticky top-0 z-20">
                       <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5] text-stone-600">
                         <th className="sticky left-0 z-30 bg-[#FAF8F5] py-3 px-4 w-20 font-semibold">SKU</th>
-                        <th className="sticky left-20 z-30 bg-[#FAF8F5] py-3 px-3 min-w-[160px] border-r border-[#E7E1D8]/70 font-semibold">
+                        <th className="sticky left-20 z-30 bg-[#FAF8F5] py-3 px-3 min-w-[175px] border-r border-[#E7E1D8]/70 font-semibold">
                           項目
                         </th>
-                        <th className="py-3 px-3 w-28 font-semibold">麵團</th>
                         {days.map((d) => (
                           <th key={d.iso} className="py-2 px-2 text-center min-w-[106px]">
                             <div className="font-bold text-stone-900 tabular-nums">
@@ -1270,7 +1171,6 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                           <td className="sticky left-20 z-10 bg-white group-hover:bg-[#FAF8F5] py-2 px-3 font-semibold text-stone-900 border-r border-[#E7E1D8]/70">
                             {row.name}
                           </td>
-                          <td className="py-2 px-3 text-[11px] text-stone-500">{row.dough}</td>
                           {row.cells.map((cell, cIdx) => {
                             const draftKey = `${activeScope}|${cell.iso}|${row.key}`
                             const ovRaw = overrides[activeScope]?.[cell.iso]?.[row.key]
@@ -1365,7 +1265,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                     {activeShopMatrix && (
                       <tfoot>
                         <tr className="bg-[#FAF8F5] border-t-2 border-[#E7E1D8] font-bold text-stone-900">
-                          <td colSpan={3} className="py-2.5 px-4">
+                          <td colSpan={2} className="py-2.5 px-4">
                             {sheet.shops[activeScope]?.shop_label} 每日合計（件）
                           </td>
                           {activeShopMatrix.dayTotals.map((t, idx) => (

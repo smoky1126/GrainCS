@@ -10,7 +10,6 @@ import {
   ExternalLink,
   History,
   Keyboard,
-  Layers,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -407,7 +406,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
       {/* Compact Editorial Header */}
       <PageHeader
         title="分店熟包落貨表管理"
-        subtitle={`貼上${sourceLabel}指示或直接調整表格，寫入前即時預覽麵團總量變動並支援一鍵還原`}
+        subtitle={`貼上${sourceLabel}指示或直接調整表格，寫入前即時預覽變更並支援一鍵還原`}
         meta={
           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
             <ShieldCheck className="h-3.5 w-3.5" />
@@ -557,7 +556,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                     type="text"
                     value={searchTerm}
                     onChange={(e) => setSearchTerm(e.target.value)}
-                    placeholder="搜尋 SKU / 產品 / 麵團…"
+                    placeholder="搜尋 SKU / 產品…"
                     className="rounded-xl border border-[#E7E1D8] bg-white pl-8 pr-3 py-1.5 text-xs text-stone-800 focus:outline-none focus:border-amber-500"
                   />
                 </div>
@@ -611,10 +610,9 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                   <thead className="sticky top-0 z-20">
                     <tr className="border-b border-[#E7E1D8] bg-[#FAF8F5] text-stone-500 font-semibold">
                       <th className="sticky left-0 z-30 bg-[#FAF8F5] py-3 px-4 w-20">SKU</th>
-                      <th className="sticky left-20 z-30 bg-[#FAF8F5] py-3 px-3 min-w-[155px] border-r border-[#E7E1D8]/70">
+                      <th className="sticky left-20 z-30 bg-[#FAF8F5] py-3 px-3 min-w-[170px] border-r border-[#E7E1D8]/70">
                         項目
                       </th>
-                      <th className="py-3 px-3 w-28">麵團</th>
                       {visibleColumns.map((col) => (
                         <th
                           key={col.key}
@@ -637,7 +635,6 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                         <td className="sticky left-20 z-10 bg-white group-hover:bg-[#FAF8F5] py-2 px-3 font-semibold text-stone-900 border-r border-[#E7E1D8]/70">
                           {prod.name}
                         </td>
-                        <td className="py-2 px-3 text-[11px] text-stone-500">{prod.dough_name || '—'}</td>
                         {visibleColumns.map((col, cIdx) => {
                           const cell = prod.cells[col.key]
                           const pKey = `${activeShop}!${cell.a1}`
@@ -717,29 +714,6 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                   </tbody>
                 </table>
               </div>
-
-              {/* Live Dough Totals Footer Card */}
-              <div className="border-t border-[#E7E1D8] bg-[#FAF8F5]/75 p-5">
-                <div className="flex items-center gap-2 mb-3">
-                  <Layers className="h-4 w-4 text-amber-700" />
-                  <h3 className="text-xs font-bold text-stone-800">
-                    {activeShopData.shop_label} 即時《麵團數量表》匯總
-                  </h3>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-                  {activeShopData.dough_totals.map((d) => (
-                    <div key={d.dough_name} className="rounded-xl border border-[#E7E1D8] bg-white px-3 py-2 text-xs">
-                      <div className="flex items-center justify-between font-bold text-stone-900 gap-2">
-                        <span className="truncate">{d.dough_name}</span>
-                        <span className="text-amber-800 tabular-nums shrink-0">{d.weekly_total}/週</span>
-                      </div>
-                      <div className="mt-1 text-[10px] text-stone-500 tabular-nums">
-                        一至五 {d.totals.mon ?? 0}/{d.totals.tue ?? 0}/{d.totals.wed ?? 0}/{d.totals.thu ?? 0}/{d.totals.fri ?? 0} · 六日 {d.totals.sat ?? 0}/{d.totals.sun ?? 0}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
             </div>
           )}
 
@@ -755,7 +729,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                 >
                   {allProducts.map((p) => (
                     <option key={p.sku} value={p.sku}>
-                      {p.sku} · {p.name} {p.dough ? `(${p.dough})` : ''}
+                      {p.sku} · {p.name}
                     </option>
                   ))}
                 </select>
@@ -1072,7 +1046,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                   <thead>
                     <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
                       <th className="py-2.5 px-4 font-semibold min-w-[200px] sticky left-0 bg-[#FAF8F5] z-10">
-                        產品 / 麵團
+                        產品
                       </th>
                       {nextWeekPreview.days.map((d) => (
                         <th key={d.iso} className="py-2 px-2.5 text-center min-w-[96px]">
@@ -1124,7 +1098,6 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                             ) : null}
                             {r.name}
                           </div>
-                          <div className="text-[10px] text-stone-400">{r.dough}</div>
                         </td>
                         {r.qtys.map((q, idx) => (
                           <td
@@ -1164,49 +1137,6 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
                   </tfoot>
                 </table>
               </div>
-
-              {/* Daily Dough Totals Summary */}
-              {nextWeekPreview.doughRows.length > 0 && (
-                <div className="border-t border-[#E7E1D8] p-5 bg-[#FAF8F5]/40">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-stone-900 mb-3">
-                    <Layers className="h-4 w-4 text-amber-700" />
-                    每日麵團總量預覽（{previewShopScope === 'ALL' ? `全線 ${sheet.shop_order.length} 店合計` : previewShopScope}）
-                  </div>
-                  <div className="overflow-x-auto rounded-xl border border-[#E7E1D8] bg-white">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-500">
-                          <th className="py-2 px-3.5 font-semibold">麵團</th>
-                          {nextWeekPreview.days.map((d) => (
-                            <th key={d.iso} className="py-2 px-2.5 text-center tabular-nums">
-                              {d.shortDate} ({d.dowLabel})
-                            </th>
-                          ))}
-                          <th className="py-2 px-3 text-right font-bold text-stone-800">週合計</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#E7E1D8]/60">
-                        {nextWeekPreview.doughRows.map((dr) => (
-                          <tr key={dr.dough}>
-                            <td className="py-2 px-3.5 font-semibold text-stone-900">{dr.dough}</td>
-                            {dr.qtys.map((q, idx) => (
-                              <td
-                                key={nextWeekPreview.days[idx].iso}
-                                className="py-2 px-2.5 text-center tabular-nums text-stone-700 font-medium"
-                              >
-                                {q > 0 ? Math.round(q * 10) / 10 : <span className="text-stone-300">—</span>}
-                              </td>
-                            ))}
-                            <td className="py-2 px-3 text-right font-bold text-amber-900 tabular-nums">
-                              {Math.round(dr.total * 10) / 10}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -1237,7 +1167,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
               ) : (
                 <Save className="h-3.5 w-3.5" />
               )}
-              預覽麵團影響並寫入
+              預覽變更並寫入
             </button>
           </div>
         </div>
@@ -1343,33 +1273,6 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
             ) : (
               <div className="py-6 text-center text-xs text-stone-500">
                 未解析出需要更改的儲存格（可能數值與現時相同，或請補充更明確的分店及產品名稱）。
-              </div>
-            )}
-
-            {confirmModal.doughImpacts.length > 0 && (
-              <div className="rounded-2xl border border-sky-200 bg-sky-50/60 p-4 space-y-2">
-                <div className="text-xs font-bold text-sky-900 flex items-center gap-1.5">
-                  <Layers className="h-4 w-4 text-sky-700" />
-                  《麵團數量表》即時連動變動預覽
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {confirmModal.doughImpacts.map((imp, idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-xl bg-white border border-sky-100 px-3 py-2 text-xs flex items-center justify-between gap-2"
-                    >
-                      <span className="font-semibold text-stone-800 truncate">
-                        {imp.shop_code} · {imp.dough_name} ({imp.day_label})
-                      </span>
-                      <span className="tabular-nums font-bold shrink-0">
-                        {imp.before} → <span className="text-sky-800">{imp.after}</span>{' '}
-                        <span className={imp.delta > 0 ? 'text-emerald-700' : 'text-rose-600'}>
-                          ({imp.delta > 0 ? `+${imp.delta}` : imp.delta})
-                        </span>
-                      </span>
-                    </div>
-                  ))}
-                </div>
               </div>
             )}
 
