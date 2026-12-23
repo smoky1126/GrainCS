@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
@@ -372,6 +373,11 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                 <ShieldCheck className="h-3 w-3" /> CS 已鎖定
               </span>
             )}
+            {(data?.linked_inbox_threads?.length ?? 0) > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-700">
+                <MessageCircle className="h-3 w-3" /> 客人曾聯絡
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -450,6 +456,74 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                   <div>
                     <div className="font-bold">待 CS 核對項目</div>
                     <div className="mt-0.5 leading-relaxed">{order.needs_check_reasons}</div>
+                  </div>
+                </div>
+              )}
+
+              {/* Linked WhatsApp / Gmail Customer Conversations (so CS spots extra requests!) */}
+              {data?.linked_inbox_threads && data.linked_inbox_threads.length > 0 && (
+                <div className="rounded-2xl border border-emerald-200/90 bg-emerald-50/45 p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-950">
+                      <MessageCircle className="h-4 w-4 text-emerald-700 shrink-0" />
+                      客人曾於收件箱聯絡我們（請留意是否有額外要求）
+                    </div>
+                    <Link
+                      to="/inbox"
+                      onClick={onClose}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 hover:underline"
+                    >
+                      前往 AI 統一收件箱 <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  </div>
+                  <div className="space-y-2">
+                    {data.linked_inbox_threads.map((th) => {
+                      const chLabel =
+                        th.channel === 'whatsapp'
+                          ? 'WhatsApp'
+                          : th.channel === 'gmail'
+                            ? 'Gmail'
+                            : th.channel === 'instagram'
+                              ? 'IG DM'
+                              : 'FB'
+                      return (
+                        <div
+                          key={th.id}
+                          className="rounded-xl border border-emerald-200/80 bg-white p-3 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1.5 font-bold text-stone-800">
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                {chLabel}
+                              </span>
+                              <span>{th.customer_name}</span>
+                            </span>
+                            <span className="text-stone-400 tabular-nums">
+                              {th.last_message_at.replace('T', ' ').slice(5, 16)}
+                            </span>
+                          </div>
+                          <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                            {th.messages.map((m) => (
+                              <div
+                                key={m.id}
+                                className={`rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed ${
+                                  m.direction === 'out'
+                                    ? 'bg-amber-50/80 text-stone-700 ml-4'
+                                    : 'bg-[#FAF8F5] text-stone-900 mr-4 font-medium'
+                                }`}
+                              >
+                                <span className="font-bold text-[10px] text-stone-500 mr-1.5">
+                                  {m.direction === 'out' ? 'CS:' : '客人:'}
+                                </span>
+                                <span className="whitespace-pre-wrap break-words">
+                                  {m.body_text.slice(0, 220)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )
+                    })}
                   </div>
                 </div>
               )}

@@ -79,6 +79,8 @@ export interface OrderRecord {
   needs_check_reasons: string
   sheet_synced_at: string
   updated_at: string
+  has_inbox_contact?: boolean
+  inbox_channels?: string[]
 }
 
 export interface OrderItem {
@@ -115,6 +117,24 @@ export interface OrderContactRecord {
   preview: string
 }
 
+export interface LinkedInboxMessage {
+  id: number
+  direction: 'in' | 'out' | string
+  sender_name: string
+  body_text: string
+  created_at: string
+}
+
+export interface LinkedInboxThread {
+  id: number
+  channel: string
+  status: string
+  customer_name: string
+  last_message_at: string
+  last_message_preview: string
+  messages: LinkedInboxMessage[]
+}
+
 export interface OrderDetailResponse {
   order: OrderRecord
   items: OrderItem[]
@@ -129,6 +149,7 @@ export interface OrderDetailResponse {
   contact_history?: OrderContactRecord[]
   whatsapp_direct_ready?: boolean
   whatsapp_thread_id?: number | null
+  linked_inbox_threads?: LinkedInboxThread[]
 }
 
 export interface DashboardSummary {

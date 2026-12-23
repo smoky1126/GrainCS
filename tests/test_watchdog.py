@@ -256,3 +256,16 @@ def test_watchdog_sync_drift_auto_heal_ai_contradictions_and_dismiss(isolated_en
     dup_titles = [f["title"] for f in dup_res["findings"]]
     assert any("#16002" in t and "重複列" in t for t in dup_titles)
     assert not any("#16001" in t for t in dup_titles)  # Voided duplicate row does NOT false-alarm as paid!=voided!
+
+    # 7. Orders list marks has_inbox_contact=True for #16001 (WhatsApp) and False for #16002,
+    #    and Order Detail includes linked_inbox_threads with the customer's actual messages!
+    list_orders = client.get("/api/orders?slice=all").json()["orders"]
+    by_oid = {o["shopify_order_id"]: o for o in list_orders}
+    assert by_oid["980001"]["has_inbox_contact"] is True
+    assert "whatsapp" in by_oid["980001"]["inbox_channels"]
+    assert by_oid["980002"]["has_inbox_contact"] is False
+
+    det_1 = client.get("/api/orders/980001").json()
+    assert len(det_1["linked_inbox_threads"]) == 1
+    assert det_1["linked_inbox_threads"][0]["channel"] == "whatsapp"
+    assert any("3pm" in m["body_text"] for m in det_1["linked_inbox_threads"][0]["messages"])

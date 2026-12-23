@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   Flame,
+  MessageCircle,
   Moon,
   ShieldCheck,
   StickyNote,
@@ -137,6 +138,14 @@ export function OrderCard({ order, shopColor, onSelect, onToggleKitchenCheck }: 
                 className="inline-flex items-center gap-0.5 rounded-full bg-sky-50 border border-sky-200 px-1.5 py-0.5 text-[10px] font-bold text-sky-700"
               >
                 <ShieldCheck className="h-3 w-3" /> 已修正
+              </span>
+            )}
+            {order.has_inbox_contact && (
+              <span
+                title={`客人曾透過 ${(order.inbox_channels || []).join(' / ') || '訊息'} 聯絡我們，請點開查看是否有額外要求`}
+                className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700"
+              >
+                <MessageCircle className="h-3 w-3" /> 曾聯絡
               </span>
             )}
           </div>

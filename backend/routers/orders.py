@@ -35,6 +35,141 @@ def _hk_today() -> date:
     return datetime.now(HK_TZ).date()
 
 
+def _attach_inbox_contact_flags(conn: Any, orders: list[dict[str, Any]]) -> None:
+    """Annotate orders with has_inbox_contact & inbox_channels in a single fast query (last 45 days)."""
+    if not orders:
+        return
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat(timespec="seconds")
+    threads = conn.execute(
+        """
+        SELECT channel, matched_order_id, customer_phone, customer_handle, customer_email
+        FROM inbox_threads
+        WHERE last_message_at >= ?
+        """,
+        (cutoff,),
+    ).fetchall()
+
+    by_oid: dict[str, set[str]] = {}
+    by_tail: dict[str, set[str]] = {}
+    by_email: dict[str, set[str]] = {}
+    for t in threads:
+        ch = str(t["channel"] or "").strip().lower()
+        if not ch:
+            continue
+        moid = str(t["matched_order_id"] or "").strip()
+        if moid:
+            by_oid.setdefault(moid, set()).add(ch)
+        for raw_p in (t["customer_phone"], t["customer_handle"]):
+            digits = "".join(c for c in str(raw_p or "") if c.isdigit())
+            if len(digits) >= 8:
+                by_tail.setdefault(digits[-8:], set()).add(ch)
+        em = str(t["customer_email"] or "").strip().lower()
+        if em:
+            by_email.setdefault(em, set()).add(ch)
+
+    for o in orders:
+        found: set[str] = set()
+        oid = str(o.get("shopify_order_id") or "").strip()
+        if oid in by_oid:
+            found.update(by_oid[oid])
+        p_digits = "".join(c for c in str(o.get("customer_phone") or "") if c.isdigit())
+        if len(p_digits) >= 8 and p_digits[-8:] in by_tail:
+            found.update(by_tail[p_digits[-8:]])
+        em = str(o.get("customer_email") or "").strip().lower()
+        if em and em in by_email:
+            found.update(by_email[em])
+        o["has_inbox_contact"] = bool(found)
+        o["inbox_channels"] = sorted(found)
+
+
+def _get_linked_inbox_threads_for_order(conn: Any, row: Any) -> list[dict[str, Any]]:
+    """Return recent linked Inbox conversations (with latest 5 messages) for an order."""
+    oid = str(row["shopify_order_id"] or "").strip()
+    oname = str(row["order_name"] or "").strip()
+    em = str(row["customer_email"] or "").strip().lower()
+    digits = "".join(c for c in str(row["customer_phone"] or "") if c.isdigit())
+    tail = digits[-8:] if len(digits) >= 8 else ""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat(timespec="seconds")
+
+    seen_ids: list[int] = []
+    threads_by_id: dict[int, dict[str, Any]] = {}
+
+    def _collect(rows_found: list[Any]) -> None:
+        for r in rows_found:
+            tid = int(r["id"])
+            if tid not in threads_by_id:
+                seen_ids.append(tid)
+                threads_by_id[tid] = dict(r)
+
+    _collect(
+        conn.execute(
+            "SELECT id, channel, status, customer_name, last_message_at, last_message_preview FROM inbox_threads WHERE matched_order_id = ? AND last_message_at >= ? ORDER BY last_message_at DESC LIMIT 3",
+            (oid, cutoff),
+        ).fetchall()
+    )
+    if tail:
+        _collect(
+            conn.execute(
+                """
+                SELECT id, channel, status, customer_name, last_message_at, last_message_preview
+                FROM inbox_threads
+                WHERE last_message_at >= ?
+                  AND (
+                    REPLACE(REPLACE(REPLACE(customer_phone, ' ', ''), '-', ''), '+', '') LIKE ?
+                    OR REPLACE(REPLACE(REPLACE(customer_handle, ' ', ''), '-', ''), '+', '') LIKE ?
+                  )
+                ORDER BY last_message_at DESC LIMIT 3
+                """,
+                (cutoff, f"%{tail}", f"%{tail}"),
+            ).fetchall()
+        )
+    if em:
+        _collect(
+            conn.execute(
+                "SELECT id, channel, status, customer_name, last_message_at, last_message_preview FROM inbox_threads WHERE LOWER(customer_email) = ? AND last_message_at >= ? ORDER BY last_message_at DESC LIMIT 2",
+                (em, cutoff),
+            ).fetchall()
+        )
+    if oname and len(seen_ids) < 2:
+        msg_hits = conn.execute(
+            """
+            SELECT DISTINCT t.id, t.channel, t.status, t.customer_name, t.last_message_at, t.last_message_preview
+            FROM inbox_messages m
+            JOIN inbox_threads t ON t.id = m.thread_id
+            WHERE m.body_text LIKE ? AND m.created_at >= ?
+            ORDER BY t.last_message_at DESC LIMIT 2
+            """,
+            (f"%{oname}%", cutoff),
+        ).fetchall()
+        _collect(msg_hits)
+
+    out: list[dict[str, Any]] = []
+    for tid in seen_ids[:2]:
+        t = threads_by_id[tid]
+        msgs = conn.execute(
+            """
+            SELECT id, direction, sender_name, body_text, created_at
+            FROM inbox_messages
+            WHERE thread_id = ?
+            ORDER BY id DESC
+            LIMIT 5
+            """,
+            (tid,),
+        ).fetchall()
+        out.append(
+            {
+                "id": tid,
+                "channel": t["channel"],
+                "status": t["status"],
+                "customer_name": t["customer_name"],
+                "last_message_at": t["last_message_at"],
+                "last_message_preview": t["last_message_preview"],
+                "messages": [dict(m) for m in reversed(msgs)],
+            }
+        )
+    return out
+
+
 def _serialize_order(row: Any, today: date) -> dict[str, Any]:
     d = dict(row)
     d["is_large_order"] = bool(d["is_large_order"])
@@ -278,6 +413,8 @@ def list_orders(
         ).fetchall()
 
     orders = [_serialize_order(r, today) for r in rows]
+    with get_conn() as conn:
+        _attach_inbox_contact_flags(conn, orders)
     return {
         "slice": slice,
         "reference_date": today.isoformat(),
@@ -395,6 +532,7 @@ def get_order_detail(
             (order_id,),
         ).fetchall()
         wa_thread = _find_whatsapp_thread_for_phone(conn, str(row["customer_phone"] or ""))
+        linked_threads = _get_linked_inbox_threads_for_order(conn, row)
 
     contact_history: list[dict[str, Any]] = []
     for cr in contact_rows:
@@ -428,6 +566,7 @@ def get_order_detail(
         "contact_history": contact_history,
         "whatsapp_direct_ready": wa_direct_ready,
         "whatsapp_thread_id": int(wa_thread["id"]) if wa_thread else None,
+        "linked_inbox_threads": linked_threads,
     }
 
 
