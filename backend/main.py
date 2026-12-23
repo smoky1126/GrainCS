@@ -19,6 +19,7 @@ from backend.routers import (
     orders,
     production_qty as production_qty_router,
     settings as settings_router,
+    watchdog as watchdog_router,
     webhooks,
 )
 
@@ -54,6 +55,7 @@ app.include_router(m18_router.router)
 app.include_router(forecast_router.router)
 app.include_router(production_qty_router.router)
 app.include_router(settings_router.router)
+app.include_router(watchdog_router.router)
 
 
 @app.get("/healthz")

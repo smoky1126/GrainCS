@@ -612,3 +612,50 @@ export interface SyncLogRecord {
   detail: string
   created_at: string
 }
+
+export interface WatchdogHeartbeat {
+  ok: boolean
+  label: string
+  last_at: string
+}
+
+export interface WatchdogRun {
+  id: number
+  trigger_source: string
+  health_score: number
+  summary_zh: string
+  ai_engine: string
+  duration_ms: number
+  created_at: string
+  orders_checked: number
+  ai_orders_scanned: number
+}
+
+export interface WatchdogFinding {
+  id: number
+  run_id: number
+  fingerprint: string
+  category: 'sync_drift' | 'channel_health' | 'ai_contradiction' | 'qty_outlier' | 'm18_cutoff' | string
+  severity: 'critical' | 'warning' | 'info'
+  title: string
+  detail: string
+  order_id: string
+  order_name: string
+  thread_id: number | null
+  can_auto_heal: boolean
+  status: string
+  created_at: string
+  updated_at: string
+}
+
+export interface WatchdogLatestResponse {
+  has_run: boolean
+  run: WatchdogRun | null
+  counts: {
+    critical: number
+    warning: number
+    total: number
+  }
+  heartbeats: Record<string, WatchdogHeartbeat>
+  findings: WatchdogFinding[]
+}

@@ -21,6 +21,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { api, shopDotColor } from '../api'
+import { OpsWatchdogCard } from '../components/OpsWatchdogCard'
 import { EmptyState, PageHeader } from '../components/ui'
 import type { MeResponse, OrderRecord } from '../types'
 
@@ -369,6 +370,9 @@ export function Dashboard({ me, refDate, onRefDateChange, onSelectOrder }: Dashb
           </div>
         </Link>
       </div>
+
+      {/* v0.8.0 AI Ops Watchdog & Anomaly Scanner */}
+      <OpsWatchdogCard userRole={me.user.role} onSelectOrder={onSelectOrder} />
 
       {/* Main 12-Col Bento Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

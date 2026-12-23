@@ -71,6 +71,7 @@ class AppSettings:
     vertex_location: str = "global"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
+    watchdog_gemini_model: str = ""
     cs_quick_reply_sheet_id: str = ""
     gmail_cs_mailboxes: tuple[str, ...] = ()
     gmail_oauth_client_file: str = ""
@@ -236,6 +237,10 @@ def get_settings() -> AppSettings:
         gemini_model=(
             os.environ.get("GEMINI_MODEL", "").strip()
             or str((data.get("ai") or {}).get("gemini_model") or "gemini-4-hydrogen").strip()
+        ),
+        watchdog_gemini_model=(
+            os.environ.get("WATCHDOG_GEMINI_MODEL", "").strip()
+            or str((data.get("ai") or {}).get("watchdog_gemini_model") or "").strip()
         ),
         cs_quick_reply_sheet_id=str(google.get("cs_quick_reply_sheet_id") or "").strip(),
         gmail_cs_mailboxes=tuple(

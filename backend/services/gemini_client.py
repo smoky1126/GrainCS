@@ -93,8 +93,9 @@ async def generate_gemini_content(
     response_mime_type: str | None = None,
     temperature: float | None = None,
     timeout: float = 30.0,
+    model_override: str = "",
 ) -> tuple[str, str]:
-    """Call Gemini 4 Hydrogen via Vertex AI (preferred in HK) or AI Studio.
+    """Call Gemini 4 Hydrogen (or an explicit model override) via Vertex AI or AI Studio.
 
     Returns (text_output, engine_label).
     """
@@ -102,7 +103,7 @@ async def generate_gemini_content(
     if provider == "none":
         raise RuntimeError("尚未啟用 Vertex AI 或設定 GEMINI_API_KEY")
 
-    model_id = settings.gemini_model or "gemini-4-hydrogen"
+    model_id = (model_override or settings.gemini_model or "gemini-4-hydrogen").strip()
     gen_cfg: dict[str, Any] = {}
     if response_mime_type:
         gen_cfg["responseMimeType"] = response_mime_type

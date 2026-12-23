@@ -297,6 +297,36 @@ CREATE TABLE IF NOT EXISTS inbox_contacts (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_contacts_tail ON inbox_contacts(phone_tail);
+
+CREATE TABLE IF NOT EXISTS watchdog_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger_source TEXT NOT NULL DEFAULT 'manual',
+    health_score INTEGER NOT NULL DEFAULT 100,
+    summary_zh TEXT NOT NULL DEFAULT '',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    ai_engine TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS watchdog_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL UNIQUE,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'warning',
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    order_id TEXT NOT NULL DEFAULT '',
+    order_name TEXT NOT NULL DEFAULT '',
+    thread_id INTEGER,
+    can_auto_heal INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    dismissed_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watchdog_findings_status ON watchdog_findings(status, severity, id DESC);
 """
 
 

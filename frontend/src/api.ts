@@ -24,6 +24,7 @@ import type {
   StyleSampleRecord,
   SyncLogRecord,
   UserRole,
+  WatchdogLatestResponse,
 } from './types'
 
 let devRoleOverride: UserRole | '' = ''
@@ -628,6 +629,27 @@ export const api = {
       },
     )
   },
+
+  // ---------- v0.8.0 AI Ops Watchdog ----------
+  getWatchdogLatest: () => apiFetch<WatchdogLatestResponse>('/api/watchdog/latest'),
+
+  runWatchdog: (includeAi = true) =>
+    apiFetch<WatchdogLatestResponse>(`/api/watchdog/run?include_ai=${includeAi ? 'true' : 'false'}`, {
+      method: 'POST',
+    }),
+
+  healWatchdogFinding: (findingId: number) =>
+    apiFetch<{
+      healed: boolean
+      finding_id: number
+      sheet_sync?: { synced: boolean; status: string; row?: number; detail?: string }
+    }>(`/api/watchdog/findings/${findingId}/heal`, { method: 'POST' }),
+
+  dismissWatchdogFinding: (findingId: number) =>
+    apiFetch<{ dismissed: boolean; finding_id: number }>(
+      `/api/watchdog/findings/${findingId}/dismiss`,
+      { method: 'POST' },
+    ),
 }
 
 export function shopBadgeClasses(color: string): string {
