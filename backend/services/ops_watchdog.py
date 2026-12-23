@@ -41,7 +41,8 @@ def _hk_now() -> datetime:
 
 
 def _norm_cmp(val: Any) -> str:
-    return re.sub(r"\s+", " ", str(val or "").strip())
+    cleaned = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", str(val or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _extract_plate_from_tag(tag_str: str) -> str:
@@ -159,9 +160,11 @@ async def _audit_sheet_sync_drift(settings: AppSettings, today_hk: date) -> tupl
         sh_date = _parse_sheet_date(zrow[2]) or _norm_cmp(zrow[2])[:10]
         if _norm_cmp(expected[2]) and sh_date != _norm_cmp(expected[2])[:10]:
             diffs.append(f"取貨日期（系統 {expected[2]} ≠ Sheet {zrow[2] or '空'}）")
-        # Col I: Customer Note
-        if _norm_cmp(expected[8]) != _norm_cmp(zrow[8]):
-            diffs.append(f"訂單備註未同步（系統「{_norm_cmp(expected[8])[:36]}」≠ Sheet「{_norm_cmp(zrow[8])[:36] or '空'}」）")
+        # Col I: Customer Note (ignore empty-vs-empty after zero-width/control char normalization)
+        exp_note = _norm_cmp(expected[8])
+        sh_note = _norm_cmp(zrow[8])
+        if exp_note != sh_note and (exp_note or sh_note):
+            diffs.append(f"訂單備註未同步（系統「{exp_note[:36] or '空'}」≠ Sheet「{sh_note[:36] or '空'}」）")
         # Col J: Payment Status
         if _norm_cmp(expected[9]).lower() != _norm_cmp(zrow[9]).lower():
             diffs.append(f"付款狀態（系統 {expected[9]} ≠ Sheet {zrow[9] or '空'}）")
@@ -498,10 +501,9 @@ async def _audit_orders_with_gemini(
             o = dict(r)
             tid, msgs = _find_linked_inbox_messages_for_order(conn, o)
             has_unstructured = bool(
-                str(o.get("customer_note") or "").strip()
-                or str(o.get("internal_note") or "").strip()
-                or str(o.get("delivery_address") or "").strip()
-                or str(o.get("birthday_plate") or "").strip()
+                _norm_cmp(o.get("customer_note"))
+                or _norm_cmp(o.get("internal_note"))
+                or _norm_cmp(o.get("birthday_plate"))
                 or msgs
             )
             if not has_unstructured:
@@ -521,22 +523,22 @@ async def _audit_orders_with_gemini(
                     "fulfillment_method": o["fulfillment_method"],
                     "shop_label": o["shop_label"],
                     "payment_status": o["payment_status"],
-                    "display_items": str(o.get("display_items") or "")[:240],
-                    "birthday_plate": str(o.get("birthday_plate") or "")[:120],
-                    "customer_note": str(o.get("customer_note") or "")[:300],
-                    "internal_note": str(o.get("internal_note") or "")[:200],
-                    "delivery_address": str(o.get("delivery_address") or "")[:200],
+                    "display_items": str(o.get("display_items") or "")[:160],
+                    "birthday_plate": _norm_cmp(o.get("birthday_plate"))[:100],
+                    "customer_note": _norm_cmp(o.get("customer_note"))[:220],
+                    "internal_note": _norm_cmp(o.get("internal_note"))[:160],
+                    "delivery_address": _norm_cmp(o.get("delivery_address"))[:140],
                     "linked_inbox_messages": [
                         {
                             "dir": m["direction"],
                             "at": str(m["created_at"])[:16],
-                            "text": str(m["body_text"])[:220],
+                            "text": _norm_cmp(m["body_text"])[:180],
                         }
-                        for m in msgs
+                        for m in msgs[-4:]
                     ],
                 }
             )
-            if len(order_contexts) >= 20:
+            if len(order_contexts) >= 12:
                 break
 
     if not order_contexts:
@@ -567,12 +569,16 @@ async def _audit_orders_with_gemini(
             parts=[{"text": prompt}],
             response_mime_type="application/json",
             temperature=0.1,
-            timeout=35.0,
+            timeout=75.0,
             model_override=settings.watchdog_gemini_model,
         )
-        parsed = json.loads(raw_text)
-    except Exception:
-        return [], "", "gemini_unavailable", len(order_contexts)
+        # Strip optional markdown code fences if model wrapped JSON
+        clean_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.I)
+        parsed = json.loads(clean_json)
+    except Exception as exc:
+        with get_conn() as conn:
+            log_sync(conn, "watchdog_ai_error", "error", 0, f"{type(exc).__name__}: {str(exc)[:220]}")
+        return [], "", f"gemini_error:{type(exc).__name__}", len(order_contexts)
 
     summary_zh = str(parsed.get("summary_zh") or "").strip()[:320]
     ai_findings: list[dict[str, Any]] = []
