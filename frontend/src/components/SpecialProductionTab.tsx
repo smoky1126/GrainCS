@@ -1,7 +1,9 @@
 import { Fragment, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   Calendar,
+  Clock,
   FileDown,
   FileSpreadsheet,
   Filter,
@@ -24,6 +26,12 @@ import {
   parseExcelClipboardBlock,
   sanitizeGridNumericInput,
 } from '../utils/excelGridNav'
+import {
+  addDaysIso,
+  getNotifyDeadlineIso,
+  getProductionLeadTimeStatus,
+  shortMd,
+} from '../utils/productionLeadTime'
 
 const HK_PUBLIC_HOLIDAYS: Record<string, string> = {
   '2025-12-25': '聖誕節',
@@ -96,24 +104,6 @@ const CHOC_BRIOCHE_WEIGHTS_G: Record<string, number> = {
   金莎榛子: 70,
 }
 
-function getHkIsoOffset(offsetDays: number): string {
-  const hkStr = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Hong_Kong',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date())
-  const [y, m, d] = hkStr.split('-').map(Number)
-  const dt = new Date(Date.UTC(y, m - 1, d + offsetDays))
-  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
-}
-
-function addDaysIso(iso: string, delta: number): string {
-  const [y, m, d] = iso.split('-').map(Number)
-  const dt = new Date(Date.UTC(y, m - 1, d + delta))
-  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
-}
-
 function fmtNum(v: number): string {
   return Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1)
 }
@@ -134,8 +124,9 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
   const qc = useQueryClient()
   const toast = useToast()
 
-  const defaultStart = useMemo(() => getHkIsoOffset(1), [])
-  const defaultEnd = useMemo(() => getHkIsoOffset(3), [])
+  const leadTime = useMemo(() => getProductionLeadTimeStatus(), [])
+  const defaultStart = leadTime.earliestShopIso
+  const defaultEnd = useMemo(() => addDaysIso(defaultStart, 2), [defaultStart])
 
   const [activePlanId, setActivePlanId] = useState<number | null>(null)
   const [title, setTitle] = useState<string>('')
@@ -1088,6 +1079,41 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 
       {/* STEP 1 & STEP 3: Simple Setup + Print/Export Bar */}
       <div className="p-5 bg-white space-y-4">
+        {/* Lead-Time Cutoff Strip (13:00 HK cutoff · 3 days 3/F 熟包 · 5 days 分店/麵團) */}
+        <div className="rounded-xl border border-amber-200/90 bg-amber-50/55 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-950">
+          <span className="inline-flex items-center gap-1.5 font-semibold">
+            <Clock className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+            3/F 備料截單提示（每日 <strong>13:00 前</strong>通知秤粉 · 現時 {leadTime.hkTimeLabel}
+            {leadTime.afterCutoff ? '，已過今日截單' : '，今日仍可截單'}）：
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setStartDate(leadTime.earliestBakedIso)
+                setEndDate(leadTime.earliestBakedIso)
+                setActiveScope('BAKED')
+              }}
+              title="3/F 熟包 3 日流程：Day1 13:00前秤粉 → Day2 打麵焗 → Day3 運店"
+              className="rounded-lg border border-amber-300 bg-white px-2 py-0.5 font-bold text-amber-900 hover:bg-amber-100 transition-colors"
+            >
+              3/F 熟包（3日）最早：{shortMd(leadTime.earliestBakedIso)}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStartDate(leadTime.earliestShopIso)
+                setEndDate(addDaysIso(leadTime.earliestShopIso, 2))
+                if (activeScope === 'BAKED') setActiveScope(sheet.shop_order[0] || 'WC')
+              }}
+              title="分店自焗／麵團 5 日流程：Day1 13:00前秤粉 → Day2 打麵急凍 → Day3 運店 → Day4 整形 → Day5 焗賣"
+              className="rounded-lg border border-amber-300 bg-white px-2 py-0.5 font-bold text-amber-900 hover:bg-amber-100 transition-colors"
+            >
+              分店／麵團（5日）最早：{shortMd(leadTime.earliestShopIso)}
+            </button>
+          </div>
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-bold text-stone-900">
             <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-700 text-[11px] font-bold text-white">
@@ -1444,28 +1470,44 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 <div className="p-5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {computed.bakedDays.map((bd, idx) => (
-                        <button
-                          key={bd.iso}
-                          type="button"
-                          onClick={() => setBakedDayIdx(idx)}
-                          className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
-                            safeIdx === idx
-                              ? 'bg-amber-700 text-white shadow-2xs'
-                              : 'bg-[#FAF8F5] border border-[#E7E1D8] text-stone-700 hover:bg-[#F2EADF]'
-                          }`}
-                        >
-                          <span>
-                            {bd.shortDate} ({bd.dowLabel})
-                            {bd.holiday ? ` · ${bd.holiday}` : ''}
-                          </span>
-                          {bd.changedCount > 0 && (
-                            <span className="rounded-full bg-violet-500 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
-                              {bd.changedCount}
+                      {computed.bakedDays.map((bd, idx) => {
+                        const tooClose = bd.iso < leadTime.earliestBakedIso
+                        const deadlineMd = shortMd(getNotifyDeadlineIso(bd.iso, 'baked'))
+                        return (
+                          <button
+                            key={bd.iso}
+                            type="button"
+                            title={
+                              tooClose
+                                ? `3/F 熟包需至少 3 日備料（須於 ${deadlineMd} 13:00 前通知 3/F 秤粉）`
+                                : `趕得切（須於 ${deadlineMd} 13:00 前通知 3/F 秤粉）`
+                            }
+                            onClick={() => setBakedDayIdx(idx)}
+                            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                              safeIdx === idx
+                                ? 'bg-amber-700 text-white shadow-2xs'
+                                : tooClose
+                                  ? 'bg-rose-50 border border-rose-200 text-rose-800 hover:bg-rose-100'
+                                  : 'bg-[#FAF8F5] border border-[#E7E1D8] text-stone-700 hover:bg-[#F2EADF]'
+                            }`}
+                          >
+                            <span>
+                              {bd.shortDate} ({bd.dowLabel})
+                              {bd.holiday ? ` · ${bd.holiday}` : ''}
                             </span>
-                          )}
-                        </button>
-                      ))}
+                            {tooClose && (
+                              <AlertTriangle
+                                className={`h-3 w-3 shrink-0 ${safeIdx === idx ? 'text-amber-200' : 'text-rose-600'}`}
+                              />
+                            )}
+                            {bd.changedCount > 0 && (
+                              <span className="rounded-full bg-violet-500 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+                                {bd.changedCount}
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -1503,7 +1545,18 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                     </div>
                   </div>
 
-                  <div className="rounded-2xl border border-[#E7E1D8] overflow-hidden">
+                    {curBd.iso < leadTime.earliestBakedIso && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 flex items-center gap-2 text-xs font-semibold text-rose-800">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+                        <span>
+                          {curBd.shortDate} 少於 3/F 熟包 <strong>3 日備料期</strong>（原須於{' '}
+                          {shortMd(getNotifyDeadlineIso(curBd.iso, 'baked'))} 13:00 前通知 3/F 秤粉；最早常規可改日期為{' '}
+                          <strong>{shortMd(leadTime.earliestBakedIso)}</strong>，如需緊急加單請直接致電 3/F 確認）。
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="rounded-2xl border border-[#E7E1D8] overflow-hidden">
                     <div className="px-4 py-2.5 bg-[#FAF8F5] border-b border-[#E7E1D8] flex items-center justify-between text-xs">
                       <span className="font-bold text-stone-900">
                         3/F 熟包落貨表 — {curBd.shortDate} ({curBd.dowLabel})（可直接修改，列印時會自動出 3/F 熟包單張）
@@ -1859,32 +1912,51 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                         <th className="sticky left-20 z-30 bg-[#FAF8F5] py-3 px-3 min-w-[175px] border-r border-[#E7E1D8]/70 font-semibold">
                           項目
                         </th>
-                        {days.map((d) => (
-                          <th key={d.iso} className="py-2 px-2 text-center min-w-[106px]">
-                            <div className="font-bold text-stone-900 tabular-nums">
-                              {d.shortDate} ({d.dowLabel})
-                            </div>
-                            {d.holiday && (
-                              <div className="mt-0.5 inline-block rounded-full bg-rose-100 px-1.5 text-[10px] font-bold text-rose-700">
-                                紅日 · {d.holiday}
-                              </div>
-                            )}
-                            <select
-                              value={d.tplKey}
-                              onChange={(e) =>
-                                setDayTemplates((prev) => ({ ...prev, [d.iso]: e.target.value }))
-                              }
-                              title="揀呢日預設跟邊個星期嘅數量開始改"
-                              className="mt-1 w-full rounded-md border border-[#E7E1D8] bg-white px-1 py-0.5 text-[10px] font-medium text-stone-600 focus:border-amber-500 focus:outline-none"
+                        {days.map((d) => {
+                          const tooClose = d.iso < leadTime.earliestShopIso
+                          const deadlineMd = shortMd(getNotifyDeadlineIso(d.iso, 'shop'))
+                          return (
+                            <th
+                              key={d.iso}
+                              className={`py-2 px-2 text-center min-w-[110px] ${tooClose ? 'bg-rose-50/70' : ''}`}
                             >
-                              {TEMPLATE_OPTIONS.map((opt) => (
-                                <option key={opt.key} value={opt.key}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          </th>
-                        ))}
+                              <div className="font-bold text-stone-900 tabular-nums">
+                                {d.shortDate} ({d.dowLabel})
+                              </div>
+                              {d.holiday && (
+                                <div className="mt-0.5 inline-block rounded-full bg-rose-100 px-1.5 text-[10px] font-bold text-rose-700">
+                                  紅日 · {d.holiday}
+                                </div>
+                              )}
+                              <div
+                                title={
+                                  tooClose
+                                    ? `分店麵團需 5 日流程（原須於 ${deadlineMd} 13:00 前通知 3/F 秤粉，最早常規可改日為 ${shortMd(leadTime.earliestShopIso)}）`
+                                    : `須於 ${deadlineMd} 13:00 前通知 3/F 秤粉（5 日流程）`
+                                }
+                                className={`mt-0.5 text-[9.5px] font-bold ${
+                                  tooClose ? 'text-rose-700' : 'text-emerald-700'
+                                }`}
+                              >
+                                {tooClose ? '⚠ 少於5日備料' : `${deadlineMd} 13:00前通知`}
+                              </div>
+                              <select
+                                value={d.tplKey}
+                                onChange={(e) =>
+                                  setDayTemplates((prev) => ({ ...prev, [d.iso]: e.target.value }))
+                                }
+                                title="揀呢日預設跟邊個星期嘅數量開始改"
+                                className="mt-1 w-full rounded-md border border-[#E7E1D8] bg-white px-1 py-0.5 text-[10px] font-medium text-stone-600 focus:border-amber-500 focus:outline-none"
+                              >
+                                {TEMPLATE_OPTIONS.map((opt) => (
+                                  <option key={opt.key} value={opt.key}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </th>
+                          )
+                        })}
                         <th className="py-3 px-4 text-right w-20 font-bold">合計</th>
                       </tr>
                     </thead>

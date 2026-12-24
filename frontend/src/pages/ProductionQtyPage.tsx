@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   CloudRain,
   ExternalLink,
   History,
@@ -29,6 +30,7 @@ import {
   parseExcelClipboardBlock,
   sanitizeGridNumericInput,
 } from '../utils/excelGridNav'
+import { getProductionLeadTimeStatus, shortMd } from '../utils/productionLeadTime'
 
 type ViewMode = 'shop' | 'special' | 'next_week' | 'product' | 'baked' | 'mentaiko'
 
@@ -153,6 +155,7 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
   } | null>(null)
 
   const [historyOpen, setHistoryOpen] = useState(false)
+  const leadTime = useMemo(() => getProductionLeadTimeStatus(), [])
 
   useEffect(() => {
     if (!confirmModal && !historyOpen) return
@@ -408,10 +411,20 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
         title="分店熟包落貨表管理"
         subtitle={`貼上${sourceLabel}指示或直接調整表格，寫入前即時預覽變更並支援一鍵還原`}
         meta={
-          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            公式欄位已自動鎖定保護
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              公式欄位已自動鎖定保護
+            </span>
+            <span
+              title="每日 13:00 前通知 3/F 秤粉：3/F 熟包需 3 日流程（秤粉→打麵焗→運店）；分店自焗／麵團需 5 日流程（秤粉→打麵急凍→運店→整形→焗賣）"
+              className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900 tabular-nums"
+            >
+              <Clock className="h-3.5 w-3.5 text-amber-700" />
+              最快生效：3/F 熟包 {shortMd(leadTime.earliestBakedIso)}（3日）· 分店麵團 {shortMd(leadTime.earliestShopIso)}（5日）
+              {leadTime.afterCutoff ? '（已過13:00截單）' : '（13:00前截單）'}
+            </span>
+          </div>
         }
         actions={
           <>
@@ -1273,6 +1286,20 @@ export function ProductionQtyPage({ sourceLabel = '管理層' }: { sourceLabel?:
             ) : (
               <div className="py-6 text-center text-xs text-stone-500">
                 未解析出需要更改的儲存格（可能數值與現時相同，或請補充更明確的分店及產品名稱）。
+              </div>
+            )}
+
+            {confirmModal.edits.length > 0 && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2">
+                <Clock className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold">3/F 備料最快生效日期（每日 13:00 截單）：</span>
+                  <span>
+                    分店自焗／麵團最早於 <strong>{leadTime.earliestShopIso}</strong> 生效（5 日流程）；
+                    3/F 熟包最早於 <strong>{leadTime.earliestBakedIso}</strong> 生效（3 日流程）。
+                    {leadTime.afterCutoff ? '（現已過今日 13:00 秤粉截單，自動順延 1 日）' : ''}
+                  </span>
+                </div>
               </div>
             )}
 
