@@ -140,6 +140,11 @@ def _parse_shop_tab_matrix(
         dough = str(frow[2]).strip() if len(frow) > 2 and frow[2] is not None else ""
         if not sku and not name:
             continue
+        # Exclude the '三文治' (Sandwiches) section header and all sandwich items beneath it
+        if "三文治" in sku or "三文治" in name:
+            if not name or sku == "三文治":
+                break
+            continue
 
         values: dict[str, float | None] = {}
         cells: dict[str, dict[str, Any]] = {}
