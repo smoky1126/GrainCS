@@ -603,12 +603,116 @@ def compute_special_plan_matrix(
         if entry is not None:
             kf_dough_rows.append(entry)
 
+    # 3/F 熟包落貨表 (Baked Breads baked at 3/F and dispatched to WC/JD/TW/HKU/TKS)
+    baked_blocks_by_dow: dict[str, dict[str, Any]] = {}
+    baked_shop_order: list[str] = []
+    for blk in wb.get("baked_dispatch") or []:
+        t_low = str(blk.get("title") or "").lower()
+        for dk in _DOW_KEYS:
+            if dk in t_low:
+                baked_blocks_by_dow[dk] = blk
+                if not baked_shop_order and blk.get("shops"):
+                    baked_shop_order = list(blk["shops"])
+                break
+    if not baked_shop_order:
+        baked_shop_order = list(shop_order)
+
+    baked_days_out: list[dict[str, Any]] = []
+    baked_changed_total = 0
+    if baked_blocks_by_dow:
+        for d in days:
+            tpl_key = d["template_key"]
+            if tpl_key == "rain_sun":
+                dk = "sun"
+            elif tpl_key == "rain_sat":
+                dk = "sat"
+            elif tpl_key == "rain_wkday":
+                dk = _DOW_KEYS[date.fromisoformat(d["iso"]).weekday()]
+            else:
+                dk = tpl_key if tpl_key in baked_blocks_by_dow else _DOW_KEYS[date.fromisoformat(d["iso"]).weekday()]
+            blk = baked_blocks_by_dow.get(dk) or next(iter(baked_blocks_by_dow.values()))
+            b_rows: list[dict[str, Any]] = []
+            shop_totals = {sc: 0.0 for sc in baked_shop_order}
+            day_grand = 0.0
+            day_changed = 0
+
+            for it in blk.get("items") or []:
+                iname = str(it.get("name") or "").strip()
+                if not iname:
+                    continue
+                icells = it.get("cells") or {}
+                # Skip items where every shop is 'No input' (e.g. 藜麥米枕)
+                all_no_input = all(
+                    str((icells.get(sc) or {}).get("raw") or "").strip().lower() == "no input"
+                    for sc in baked_shop_order
+                )
+                if all_no_input:
+                    continue
+
+                shop_entries: dict[str, dict[str, Any]] = {}
+                row_tot = 0.0
+                row_changed = False
+                for sc in baked_shop_order:
+                    cinfo = icells.get(sc) or {}
+                    is_no_input = str(cinfo.get("raw") or "").strip().lower() == "no input"
+                    base_num = float(cinfo["value"]) if cinfo.get("value") is not None else 0.0
+                    ov_bucket = ov_map.get(f"BAKED_{sc}")
+                    date_ov = ov_bucket.get(d["iso"]) if isinstance(ov_bucket, dict) else None
+                    has_ov = (
+                        isinstance(date_ov, dict)
+                        and iname in date_ov
+                        and date_ov[iname] is not None
+                        and date_ov[iname] != ""
+                    )
+                    final_num = float(date_ov[iname]) if has_ov else base_num
+                    changed = has_ov and abs(final_num - base_num) > 1e-6
+                    if changed:
+                        row_changed = True
+                        day_changed += 1
+                        baked_changed_total += 1
+                    shop_entries[sc] = {
+                        "base_qty": base_num,
+                        "qty": final_num,
+                        "changed": changed,
+                        "diff": round(final_num - base_num, 2),
+                        "no_input": is_no_input and not has_ov,
+                    }
+                    row_tot += final_num
+                    shop_totals[sc] += final_num
+                day_grand += row_tot
+                b_rows.append(
+                    {
+                        "name": iname,
+                        "shops": shop_entries,
+                        "total": round(row_tot, 2),
+                        "changed": row_changed,
+                    }
+                )
+
+            baked_days_out.append(
+                {
+                    "iso": d["iso"],
+                    "short_date": d["short_date"],
+                    "dow_label": d["dow_label"],
+                    "holiday": d["holiday"],
+                    "rows": b_rows,
+                    "shop_totals": {sc: round(v, 2) for sc, v in shop_totals.items()},
+                    "grand_total": round(day_grand, 2),
+                    "changed_count": day_changed,
+                }
+            )
+
     return {
         "start_date": d1.isoformat(),
         "end_date": d2.isoformat(),
         "days": days,
         "shop_order": shop_order,
         "shops": shops_out,
+        "baked_3f": {
+            "shop_order": baked_shop_order,
+            "days": baked_days_out,
+            "changed_count": baked_changed_total,
+        },
         "kitchen_3f": {
             "dough_rows": kf_dough_rows,
             "product_rows": kf_product_rows,
@@ -659,10 +763,14 @@ def build_special_plan_pdf(
         if scope_clean == "ALL"
         else [s for s in matrix["shop_order"] if s.upper() == scope_clean]
     )
+    baked_info = matrix.get("baked_3f") or {}
+    baked_days = list(baked_info.get("days") or [])
+    include_baked = scope_clean in {"ALL", "BAKED"} and len(baked_days) > 0
     include_3f = scope_clean in {"ALL", "3F"}
     kf_per_day_mode = n_days <= 4
+    baked_page_count = (len(baked_days) if kf_per_day_mode else 1) if include_baked else 0
     kf_page_count = (n_days if kf_per_day_mode else 1) if include_3f else 0
-    total_handouts = kf_page_count + sum(
+    total_handouts = baked_page_count + kf_page_count + sum(
         1 for sc in target_shops if matrix["shops"].get(sc)
     )
     handout_idx = 0
@@ -719,6 +827,103 @@ def build_special_plan_pdf(
         max_font = 6.8 if n_days > 7 else 8.0
         font_sz = min(max_font, max(5.6, row_h * 1.55))
         return header_h, row_h, font_sz
+
+    # 0. 3/F Baked Bread Dispatch Sheet (熟包落貨表 — baked at 3/F for each shop)
+    if include_baked:
+        b_shops = list(baked_info.get("shop_order") or matrix["shop_order"])
+        if kf_per_day_mode:
+            for bd in baked_days:
+                hol_tag = f"（紅日：{bd['holiday']}）" if bd["holiday"] else ""
+                _draw_page_header(
+                    f"3/F 熟包落貨表 — {bd['short_date']} ({bd['dow_label']}){hol_tag}",
+                    f"3/F 烘焙熟包合計：{_fmt_qty(bd['grand_total'])} 包 | 臨時調整 {bd['changed_count']} 格（* 標示）",
+                )
+                b_rows = bd["rows"]
+                hdr_h, row_h, fsz = _fit_row_metrics(len(b_rows), has_footer_note=True)
+                name_w = min(60.0, max(40.0, page_w * 0.30))
+                tot_w = 22.0
+                shop_w = (page_w - name_w - tot_w) / max(len(b_shops), 1)
+
+                pdf.set_fill_color(245, 240, 232)
+                pdf.set_font(font_family, "", min(9.2, fsz + 0.4))
+                pdf.cell(name_w, hdr_h, "熟包項目 (包)", border=1, fill=True)
+                for sc in b_shops:
+                    pdf.cell(shop_w, hdr_h, sc, border=1, align="C", fill=True)
+                pdf.cell(tot_w, hdr_h, "3/F 總計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+
+                for br in b_rows:
+                    pdf.set_font(font_family, "", min(8.8, fsz))
+                    pdf.cell(name_w, row_h, _pdf_safe_text(br["name"], 24), border=1)
+                    for sc in b_shops:
+                        scell = br["shops"].get(sc) or {}
+                        if scell.get("no_input"):
+                            pdf.cell(shop_w, row_h, "-", border=1, align="C")
+                        elif scell.get("changed"):
+                            pdf.set_fill_color(254, 243, 199)
+                            pdf.cell(shop_w, row_h, f"{_fmt_qty(scell.get('qty'))}*", border=1, align="C", fill=True)
+                        else:
+                            q = float(scell.get("qty") or 0)
+                            pdf.cell(shop_w, row_h, _fmt_qty(q) if q > 0 else "0", border=1, align="C")
+                    if br["changed"]:
+                        pdf.set_fill_color(254, 243, 199)
+                        pdf.cell(tot_w, row_h, f"{_fmt_qty(br['total'])}*", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+                    else:
+                        pdf.cell(tot_w, row_h, _fmt_qty(br["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+
+                pdf.set_fill_color(245, 240, 232)
+                pdf.set_font(font_family, "", min(9.0, fsz + 0.2))
+                pdf.cell(name_w, hdr_h, "各分店合計 (包)", border=1, fill=True)
+                for sc in b_shops:
+                    pdf.cell(shop_w, hdr_h, _fmt_qty(bd["shop_totals"].get(sc, 0)), border=1, align="C", fill=True)
+                pdf.cell(tot_w, hdr_h, _fmt_qty(bd["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+
+                pdf.ln(1.5)
+                pdf.set_font(font_family, "", 7.2)
+                pdf.set_text_color(110, 100, 90)
+                pdf.cell(page_w, 4.5, "備註：黃底及 * 號代表此特別日臨時調整之 3/F 熟包數量（不影響常規落貨表）。", new_x="LMARGIN", new_y="NEXT")
+                pdf.set_text_color(20, 20, 20)
+        else:
+            # 5..14 days -> 1 compact summary page showing 3/F baked totals across all dates
+            _draw_page_header(
+                "3/F 熟包落貨總表（全線 5 店合計）",
+                f"共 {len(baked_days)} 日（* = 特別日臨時調整）",
+            )
+            item_names = [r["name"] for r in baked_days[0]["rows"]]
+            hdr_h, row_h, fsz = _fit_row_metrics(len(item_names), has_footer_note=True)
+            name_w = min(50.0, max(32.0, page_w * 0.24))
+            day_w = (page_w - name_w - total_w) / max(len(baked_days), 1)
+
+            pdf.set_fill_color(245, 240, 232)
+            pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
+            pdf.cell(name_w, hdr_h, "熟包項目 (包)", border=1, fill=True)
+            for bd in baked_days:
+                lbl = f"{bd['short_date']}({bd['dow_label']})" if len(baked_days) <= 9 else bd["short_date"]
+                pdf.cell(day_w, hdr_h, lbl, border=1, align="C", fill=True)
+            pdf.cell(total_w, hdr_h, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+
+            for iname in item_names:
+                pdf.set_font(font_family, "", fsz)
+                pdf.cell(name_w, row_h, _pdf_safe_text(iname, 22), border=1)
+                row_sum = 0.0
+                for bd in baked_days:
+                    br = next((x for x in bd["rows"] if x["name"] == iname), None)
+                    q = float(br["total"]) if br else 0.0
+                    row_sum += q
+                    if br and br["changed"]:
+                        pdf.set_fill_color(254, 243, 199)
+                        pdf.cell(day_w, row_h, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
+                    else:
+                        pdf.cell(day_w, row_h, _fmt_qty(q) if q > 0 else "-", border=1, align="C")
+                pdf.cell(total_w, row_h, _fmt_qty(row_sum), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+
+            pdf.set_fill_color(245, 240, 232)
+            pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
+            pdf.cell(name_w, hdr_h, "每日合計 (包)", border=1, fill=True)
+            all_sum = 0.0
+            for bd in baked_days:
+                all_sum += float(bd["grand_total"])
+                pdf.cell(day_w, hdr_h, _fmt_qty(bd["grand_total"]), border=1, align="C", fill=True)
+            pdf.cell(total_w, hdr_h, _fmt_qty(all_sum), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
     # 1. 3/F Central Kitchen — Dough Production Sheets ONLY (exact 6-group 22-item 麵團數量表)
     if include_3f:
@@ -1000,6 +1205,77 @@ def build_special_plan_xlsx(
     ws3.column_dimensions["A"].width = 22
     for idx in range(len(shops_list) + 1):
         ws3.column_dimensions[get_column_letter(2 + idx)].width = 12
+
+    # Tab 2 (if baked_dispatch exists): 3F_熟包落貨表
+    baked_info = matrix.get("baked_3f") or {}
+    baked_days = list(baked_info.get("days") or [])
+    if baked_days:
+        b_shops = list(baked_info.get("shop_order") or shops_list)
+        wsb = wb.create_sheet(title="3F_熟包落貨表", index=0)
+        _style_sheet_print(wsb)
+        b_cols = 1 + len(b_shops) + 1
+        wsb.merge_cells(start_row=1, start_column=1, end_row=1, end_column=b_cols)
+        bc1 = wsb.cell(1, 1, f"3/F 熟包落貨表 — {clean_title} ({company_name})")
+        bc1.fill = hdr_fill
+        bc1.font = hdr_font
+        wsb.row_dimensions[1].height = 24
+        wsb.cell(2, 1, f"日期：{date_range_str}（黃底為特別日臨時調整數量）" + (f" | {note.strip()}" if note.strip() else ""))
+        wsb.cell(2, 1).font = Font(italic=True, color="78350F", size=10)
+
+        rb = 4
+        for bd in baked_days:
+            hol_str = f" · 紅日({bd['holiday']})" if bd["holiday"] else ""
+            wsb.merge_cells(start_row=rb, start_column=1, end_row=rb, end_column=b_cols)
+            dc = wsb.cell(rb, 1, f"{bd['iso']} ({bd['dow_label']}){hol_str} — 3/F 熟包 (包)")
+            dc.font = Font(bold=True, color="92400E", size=10.5)
+            rb += 1
+
+            for c_idx, h in enumerate(["熟包項目", *b_shops, "3/F 總計"], start=1):
+                hc = wsb.cell(rb, c_idx, h)
+                hc.font = th_font
+                hc.fill = sub_fill
+                hc.border = border
+                if c_idx >= 2:
+                    hc.alignment = Alignment(horizontal="center")
+            rb += 1
+            start_rb = rb
+            for br in bd["rows"]:
+                wsb.cell(rb, 1, br["name"]).border = border
+                for s_idx, sc in enumerate(b_shops):
+                    scell = br["shops"].get(sc) or {}
+                    c = wsb.cell(rb, 2 + s_idx, None if scell.get("no_input") else scell.get("qty", 0))
+                    c.alignment = Alignment(horizontal="center")
+                    c.border = border
+                    if scell.get("changed"):
+                        c.fill = chg_fill
+                        c.font = bold_font
+                scol = get_column_letter(2)
+                ecol = get_column_letter(1 + len(b_shops))
+                tc = wsb.cell(rb, b_cols, f"=SUM({scol}{rb}:{ecol}{rb})")
+                tc.font = bold_font
+                tc.alignment = Alignment(horizontal="right")
+                tc.border = border
+                if br["changed"]:
+                    tc.fill = chg_fill
+                rb += 1
+            if rb > start_rb:
+                wsb.cell(rb, 1, "合計 (包)").font = bold_font
+                wsb.cell(rb, 1).fill = sub_fill
+                wsb.cell(rb, 1).border = border
+                for idx in range(len(b_shops) + 1):
+                    col = 2 + idx
+                    col_l = get_column_letter(col)
+                    tc = wsb.cell(rb, col, f"=SUM({col_l}{start_rb}:{col_l}{rb - 1})")
+                    tc.font = bold_font
+                    tc.fill = sub_fill
+                    tc.alignment = Alignment(horizontal="center")
+                    tc.border = border
+                rb += 1
+            rb += 1
+
+        wsb.column_dimensions["A"].width = 24
+        for idx in range(len(b_shops) + 1):
+            wsb.column_dimensions[get_column_letter(2 + idx)].width = 12
 
     # Tabs 2..6: One tab per shop
     for sc in matrix["shop_order"]:

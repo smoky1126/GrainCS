@@ -147,7 +147,8 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({})
   const [dayTemplates, setDayTemplates] = useState<Record<string, string>>({})
   const [activeScope, setActiveScope] = useState<string>(sheet.shop_order[0] || 'WC')
-  const [kfDayTab, setKfDayTab] = useState<'ALL' | number>(0) // 0..n-1 per-day shop breakdown | 'ALL' multi-day summary
+  const [kfDayTab, setKfDayTab] = useState<'ALL' | number>(0)
+  const [bakedDayIdx, setBakedDayIdx] = useState<number>(0)
   const [searchTerm, setSearchTerm] = useState<string>('')
   const [changedOnly, setChangedOnly] = useState<boolean>(false)
   const [exporting, setExporting] = useState<string | null>(null)
@@ -463,12 +464,119 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         (!changedOnly || r.changedDays.some(Boolean)),
     )
 
+    // 3/F 熟包落貨表 (Baked breads baked at 3/F and dispatched to WC/JD/TW/HKU/TKS)
+    const bakedBlocksByDow: Record<string, (typeof sheet.baked_dispatch)[number]> = {}
+    let bakedShopOrder: string[] = []
+    for (const blk of sheet.baked_dispatch || []) {
+      const tLow = (blk.title || '').toLowerCase()
+      for (const dk of ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']) {
+        if (tLow.includes(dk)) {
+          bakedBlocksByDow[dk] = blk
+          if (bakedShopOrder.length === 0 && blk.shops.length > 0) {
+            bakedShopOrder = [...blk.shops]
+          }
+          break
+        }
+      }
+    }
+    if (bakedShopOrder.length === 0) bakedShopOrder = [...sheet.shop_order]
+
+    let bakedChangedTotal = 0
+    const bakedDays = Object.keys(bakedBlocksByDow).length
+      ? days.map((d) => {
+          const [y, m, dayN] = d.iso.split('-').map(Number)
+          const dowKey = DOW_TO_KEY[new Date(Date.UTC(y, m - 1, dayN)).getUTCDay()]
+          const dk =
+            d.tplKey === 'rain_sun'
+              ? 'sun'
+              : d.tplKey === 'rain_sat'
+                ? 'sat'
+                : d.tplKey === 'rain_wkday'
+                  ? dowKey
+                  : bakedBlocksByDow[d.tplKey]
+                    ? d.tplKey
+                    : dowKey
+          const blk = bakedBlocksByDow[dk] || Object.values(bakedBlocksByDow)[0]
+          const shopTotals: Record<string, number> = Object.fromEntries(bakedShopOrder.map((s) => [s, 0]))
+          let grandTotal = 0
+          let dayChanged = 0
+
+          const rows: {
+            name: string
+            shops: Record<
+              string,
+              { baseQty: number; qty: number; changed: boolean; diff: number; noInput: boolean }
+            >
+            total: number
+            hasChange: boolean
+          }[] = []
+
+          for (const it of blk.items) {
+            const allNoInput = bakedShopOrder.every(
+              (sc) => (it.cells[sc]?.raw || '').trim().toLowerCase() === 'no input',
+            )
+            if (allNoInput) continue
+            const shopsMap: Record<
+              string,
+              { baseQty: number; qty: number; changed: boolean; diff: number; noInput: boolean }
+            > = {}
+            let rowTot = 0
+            let rowChg = false
+            for (const sc of bakedShopOrder) {
+              const cinfo = it.cells[sc]
+              const isNoInput = (cinfo?.raw || '').trim().toLowerCase() === 'no input'
+              const baseQty = cinfo?.value !== null && cinfo?.value !== undefined ? cinfo.value : 0
+              const ovVal = overrides[`BAKED_${sc}`]?.[d.iso]?.[it.name]
+              const hasOv = ovVal !== undefined && !Number.isNaN(ovVal)
+              const qty = hasOv ? ovVal : baseQty
+              const changed = hasOv && Math.abs(qty - baseQty) > 1e-6
+              if (changed) {
+                rowChg = true
+                dayChanged += 1
+                bakedChangedTotal += 1
+                totalChanges += 1
+              }
+              shopsMap[sc] = {
+                baseQty,
+                qty,
+                changed,
+                diff: Math.round((qty - baseQty) * 10) / 10,
+                noInput: isNoInput && !hasOv,
+              }
+              rowTot += qty
+              shopTotals[sc] += qty
+            }
+            grandTotal += rowTot
+            rows.push({
+              name: it.name,
+              shops: shopsMap,
+              total: Math.round(rowTot * 10) / 10,
+              hasChange: rowChg,
+            })
+          }
+
+          return {
+            iso: d.iso,
+            shortDate: d.shortDate,
+            dowLabel: d.dowLabel,
+            holiday: d.holiday,
+            rows,
+            shopTotals,
+            grandTotal: Math.round(grandTotal * 10) / 10,
+            changedCount: dayChanged,
+          }
+        })
+      : []
+
     return {
       shopMatrices,
       shopChangedCounts,
       totalChanges,
       allKfDoughRows,
       kfDoughRows,
+      bakedShopOrder,
+      bakedDays,
+      bakedChangedTotal,
       filterFn,
     }
   }, [sheet, days, overrides, searchTerm, changedOnly])
@@ -601,10 +709,12 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       scopeUp === 'ALL'
         ? sheet.shop_order
         : sheet.shop_order.filter((s) => s.toUpperCase() === scopeUp)
+    const includeBaked = (scopeUp === 'ALL' || scopeUp === 'BAKED') && computed.bakedDays.length > 0
     const include3f = scopeUp === 'ALL' || scopeUp === '3F'
     const kfPerDayMode = days.length <= 4
+    const bakedPages = includeBaked ? (kfPerDayMode ? computed.bakedDays.length : 1) : 0
     const kfPages = include3f ? (kfPerDayMode ? days.length : 1) : 0
-    const totalPages = kfPages + targetShops.length
+    const totalPages = bakedPages + kfPages + targetShops.length
     let pageNo = 0
 
     const densityClass = (rowCount: number): string => {
@@ -622,6 +732,76 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
           }</th>`,
       )
       .join('')
+
+    // 0. 3/F 熟包落貨表 (Baked Breads baked at 3/F for each shop)
+    if (includeBaked) {
+      const bShops = computed.bakedShopOrder
+      const bShopColsHtml = bShops.map((sc) => `<th>${escHtml(sc)}</th>`).join('')
+      if (kfPerDayMode) {
+        computed.bakedDays.forEach((bd) => {
+          const rowsHtml = bd.rows
+            .map((br) => {
+              const shopTds = bShops
+                .map((sc) => {
+                  const scell = br.shops[sc]
+                  if (!scell || scell.noInput) return `<td>-</td>`
+                  return `<td class="${scell.changed ? 'chg' : ''}">${fmtNum(scell.qty)}${scell.changed ? '*' : ''}</td>`
+                })
+                .join('')
+              return `<tr><td class="left bold">${escHtml(br.name)}</td>${shopTds}<td class="right bold ${br.hasChange ? 'chg' : ''}">${fmtNum(br.total)}${br.hasChange ? '*' : ''}</td></tr>`
+            })
+            .join('')
+          const totTds = bShops.map((sc) => `<td>${fmtNum(bd.shopTotals[sc] || 0)}</td>`).join('')
+          pageNo += 1
+          const holTag = bd.holiday ? `（紅日：${bd.holiday}）` : ''
+          pagesHtml.push(`
+            <section class="page">
+              <div class="banner"><span>3/F 熟包落貨表 — ${escHtml(bd.shortDate)} (${escHtml(bd.dowLabel)})${escHtml(holTag)} ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+              <div class="meta">日期：${escHtml(bd.iso)} ｜ 3/F 烘焙熟包合計：${fmtNum(bd.grandTotal)} 包 ｜ 臨時調整 ${bd.changedCount} 格 ｜ 列印：${escHtml(printedAt)}</div>
+              ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+              <table>
+                <thead><tr><th class="left">熟包項目 (包)</th>${bShopColsHtml}<th class="right">3/F 總計</th></tr></thead>
+                <tbody>${rowsHtml}</tbody>
+                <tfoot><tr><td class="left">各分店合計 (包)</td>${totTds}<td class="right">${fmtNum(bd.grandTotal)}</td></tr></tfoot>
+              </table>
+              <div class="foot">備註：黃底及 * 號代表此特別日臨時調整之 3/F 熟包數量（不影響常規落貨表）。</div>
+            </section>
+          `)
+        })
+      } else {
+        const itemNames = computed.bakedDays[0]?.rows.map((r) => r.name) || []
+        const rowsHtml = itemNames
+          .map((iname) => {
+            let sum = 0
+            const tds = computed.bakedDays
+              .map((bd) => {
+                const br = bd.rows.find((x) => x.name === iname)
+                const q = br?.total ?? 0
+                sum += q
+                return `<td class="${br?.hasChange ? 'chg' : ''}">${q > 0 || br?.hasChange ? `${fmtNum(q)}${br?.hasChange ? '*' : ''}` : '-'}</td>`
+              })
+              .join('')
+            return `<tr><td class="left bold">${escHtml(iname)}</td>${tds}<td class="right bold">${fmtNum(sum)}</td></tr>`
+          })
+          .join('')
+        const allSum = computed.bakedDays.reduce((a, b) => a + b.grandTotal, 0)
+        const totTds = computed.bakedDays.map((bd) => `<td>${fmtNum(bd.grandTotal)}</td>`).join('')
+        pageNo += 1
+        pagesHtml.push(`
+          <section class="page">
+            <div class="banner"><span>3/F 熟包落貨總表（全線 5 店合計） ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+            <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 合計：${fmtNum(allSum)} 包 ｜ 列印：${escHtml(printedAt)}</div>
+            ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+            <table>
+              <thead><tr><th class="left">熟包項目 (包)</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+              <tbody>${rowsHtml}</tbody>
+              <tfoot><tr><td class="left">每日合計 (包)</td>${totTds}<td class="right">${fmtNum(allSum)}</td></tr></tfoot>
+            </table>
+            <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量。</div>
+          </section>
+        `)
+      }
+    }
 
     // 3/F Central Kitchen — Dough Production Sheets ONLY (exact 6-group 22-item 麵團數量表)
     if (include3f) {
@@ -1002,11 +1182,15 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
             <button
               type="button"
               disabled={Boolean(dateRangeInfo.error)}
-              onClick={() => handleInstantPrint(activeScope === '3F' ? '3f' : activeScope)}
+              onClick={() =>
+                handleInstantPrint(
+                  activeScope === '3F' ? '3f' : activeScope === 'BAKED' ? 'baked' : activeScope,
+                )
+              }
               className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 transition-colors"
             >
               <Printer className="h-3.5 w-3.5" />
-              只印 {activeScope === '3F' ? '3/F' : activeScope}
+              只印 {activeScope === '3F' ? '3/F 麵團' : activeScope === 'BAKED' ? '3/F 熟包' : activeScope}
             </button>
 
             <button
@@ -1100,6 +1284,25 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                     </button>
                   )
                 })}
+                {computed.bakedDays.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveScope('BAKED')}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition-colors ${
+                      activeScope === 'BAKED'
+                        ? 'bg-amber-700 text-white shadow-2xs'
+                        : 'bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100'
+                    }`}
+                  >
+                    <Calendar className="h-3.5 w-3.5" />
+                    <span>3/F 熟包落貨表</span>
+                    {computed.bakedChangedTotal > 0 && (
+                      <span className="rounded-full bg-violet-500 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+                        {computed.bakedChangedTotal}
+                      </span>
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setActiveScope('3F')}
@@ -1146,7 +1349,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 <Keyboard className="h-3.5 w-3.5 text-amber-700" />
                 像 Excel 一樣操作：按 <strong>Enter</strong> 跳下一行 · <strong>方向鍵</strong>移動 · 支援直接貼上多行數字
               </span>
-              {activeScope !== '3F' && (
+              {activeScope !== '3F' && activeScope !== 'BAKED' && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-stone-400">快速全店加減：</span>
                   <button
@@ -1184,8 +1387,272 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
             </div>
           </div>
 
-          {/* SCOPE A: 3/F DOUGH PRODUCTION TABLE (exact 6-group 22-item 麵團數量表) */}
-          {activeScope === '3F' ? (
+          {/* SCOPE 0: EDITABLE 3/F 熟包落貨表 (Baked Breads for 3/F ovens) */}
+          {activeScope === 'BAKED' ? (
+            (() => {
+              const safeIdx = bakedDayIdx < computed.bakedDays.length ? bakedDayIdx : 0
+              const curBd = computed.bakedDays[safeIdx]
+              if (!curBd) {
+                return <div className="p-8 text-center text-xs text-stone-500">暫無熟包落貨表資料</div>
+              }
+              const bShops = computed.bakedShopOrder
+              const visibleBakedRows = curBd.rows.filter(
+                (r) =>
+                  (!searchTerm.trim() || r.name.toLowerCase().includes(searchTerm.trim().toLowerCase())) &&
+                  (!changedOnly || r.hasChange),
+              )
+              const scaleBakedDay = (factor: number) => {
+                setDraftInputs({})
+                setOverrides((prev) => {
+                  const next = { ...prev }
+                  for (const br of curBd.rows) {
+                    for (const sc of bShops) {
+                      const scell = br.shops[sc]
+                      if (!scell || scell.noInput || scell.baseQty <= 0) continue
+                      const scaled = Math.max(0, Math.round(scell.baseQty * factor))
+                      const k = `BAKED_${sc}`
+                      const sMap = { ...(next[k] || {}) }
+                      const dMap = { ...(sMap[curBd.iso] || {}) }
+                      if (scaled === scell.baseQty) delete dMap[br.name]
+                      else dMap[br.name] = scaled
+                      sMap[curBd.iso] = dMap
+                      next[k] = sMap
+                    }
+                  }
+                  return next
+                })
+                const pct = Math.round((factor - 1) * 100)
+                toast.info(`已將 ${curBd.shortDate} 3/F 熟包基準量調整 ${pct > 0 ? `+${pct}%` : `${pct}%`}`)
+              }
+              const resetBakedDay = () => {
+                setDraftInputs({})
+                setOverrides((prev) => {
+                  const next = { ...prev }
+                  for (const sc of bShops) {
+                    const k = `BAKED_${sc}`
+                    if (next[k]?.[curBd.iso]) {
+                      const sMap = { ...next[k] }
+                      delete sMap[curBd.iso]
+                      next[k] = sMap
+                    }
+                  }
+                  return next
+                })
+                toast.info(`已還原 ${curBd.shortDate} 3/F 熟包為常規數字`)
+              }
+              return (
+                <div className="p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {computed.bakedDays.map((bd, idx) => (
+                        <button
+                          key={bd.iso}
+                          type="button"
+                          onClick={() => setBakedDayIdx(idx)}
+                          className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                            safeIdx === idx
+                              ? 'bg-amber-700 text-white shadow-2xs'
+                              : 'bg-[#FAF8F5] border border-[#E7E1D8] text-stone-700 hover:bg-[#F2EADF]'
+                          }`}
+                        >
+                          <span>
+                            {bd.shortDate} ({bd.dowLabel})
+                            {bd.holiday ? ` · ${bd.holiday}` : ''}
+                          </span>
+                          {bd.changedCount > 0 && (
+                            <span className="rounded-full bg-violet-500 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+                              {bd.changedCount}
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-stone-400">快速此日加減：</span>
+                      <button
+                        type="button"
+                        onClick={() => scaleBakedDay(1.1)}
+                        className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-emerald-700 hover:bg-emerald-50"
+                      >
+                        +10%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => scaleBakedDay(1.2)}
+                        className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-emerald-700 hover:bg-emerald-50"
+                      >
+                        +20%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => scaleBakedDay(0.8)}
+                        className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-rose-700 hover:bg-rose-50"
+                      >
+                        -20%
+                      </button>
+                      {curBd.changedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={resetBakedDay}
+                          className="rounded-lg border border-[#E7E1D8] bg-white px-2 py-0.5 font-semibold text-stone-600 hover:bg-stone-100"
+                        >
+                          還原此日
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-[#E7E1D8] overflow-hidden">
+                    <div className="px-4 py-2.5 bg-[#FAF8F5] border-b border-[#E7E1D8] flex items-center justify-between text-xs">
+                      <span className="font-bold text-stone-900">
+                        3/F 熟包落貨表 — {curBd.shortDate} ({curBd.dowLabel})（可直接修改，列印時會自動出 3/F 熟包單張）
+                      </span>
+                      <span className="font-bold text-amber-900 tabular-nums">
+                        當日總計：{fmtNum(curBd.grandTotal)} 包
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
+                            <th className="py-2.5 px-4 font-semibold min-w-[170px]">熟包項目 (包)</th>
+                            {bShops.map((sc) => (
+                              <th key={sc} className="py-2.5 px-2 text-center font-semibold min-w-[82px]">
+                                {sc}
+                              </th>
+                            ))}
+                            <th className="py-2.5 px-4 text-right font-bold text-amber-900 w-24">3/F 總計</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E7E1D8]/60">
+                          {visibleBakedRows.map((br, rIdx) => (
+                            <tr key={br.name} className="hover:bg-[#FAF8F5]/60">
+                              <td className="py-2 px-4 font-semibold text-stone-900">{br.name}</td>
+                              {bShops.map((sc, cIdx) => {
+                                const scell = br.shops[sc]
+                                if (!scell || scell.noInput) {
+                                  return (
+                                    <td key={sc} className="py-1.5 px-1.5 text-center text-stone-300">
+                                      —
+                                    </td>
+                                  )
+                                }
+                                const bucketKey = `BAKED_${sc}`
+                                const draftKey = `${bucketKey}|${curBd.iso}|${br.name}`
+                                const ovRaw = overrides[bucketKey]?.[curBd.iso]?.[br.name]
+                                const displayVal =
+                                  draftKey in draftInputs
+                                    ? draftInputs[draftKey]
+                                    : ovRaw !== undefined
+                                      ? fmtNum(ovRaw)
+                                      : fmtNum(scell.baseQty)
+                                return (
+                                  <td key={sc} className="py-1.5 px-1.5 text-center">
+                                    <div className="flex flex-col items-center">
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        data-grid="special-baked"
+                                        data-r={rIdx}
+                                        data-c={cIdx}
+                                        value={displayVal}
+                                        placeholder="0"
+                                        onFocus={(e) => e.currentTarget.select()}
+                                        onBlur={() => clearDraftKey(bucketKey, curBd.iso, br.name)}
+                                        onKeyDown={(e) =>
+                                          handleExcelGridKeyDown(
+                                            e,
+                                            'special-baked',
+                                            rIdx,
+                                            cIdx,
+                                            visibleBakedRows.length,
+                                            bShops.length,
+                                          )
+                                        }
+                                        onPaste={(e) => {
+                                          const block = parseExcelClipboardBlock(
+                                            e.clipboardData.getData('text'),
+                                          )
+                                          if (!block) return
+                                          e.preventDefault()
+                                          block.forEach((pRow, dr) => {
+                                            const targetRow = visibleBakedRows[rIdx + dr]
+                                            if (!targetRow) return
+                                            pRow.forEach((pVal, dc) => {
+                                              const targetShop = bShops[cIdx + dc]
+                                              if (!targetShop) return
+                                              const tCell = targetRow.shops[targetShop]
+                                              if (!tCell || tCell.noInput) return
+                                              setSpecialCell(
+                                                `BAKED_${targetShop}`,
+                                                curBd.iso,
+                                                targetRow.name,
+                                                tCell.baseQty,
+                                                pVal,
+                                                true,
+                                              )
+                                            })
+                                          })
+                                        }}
+                                        onChange={(e) =>
+                                          setSpecialCell(
+                                            bucketKey,
+                                            curBd.iso,
+                                            br.name,
+                                            scell.baseQty,
+                                            e.target.value,
+                                          )
+                                        }
+                                        className={`w-16 rounded-lg border px-1.5 py-1 text-center text-xs font-semibold tabular-nums focus:outline-none transition-colors ${
+                                          scell.changed
+                                            ? 'border-violet-600 bg-violet-50 text-violet-950 ring-2 ring-violet-200/80'
+                                            : 'border-[#E7E1D8] bg-white text-stone-900 focus:border-amber-500'
+                                        }`}
+                                      />
+                                      {scell.changed && (
+                                        <span
+                                          className={`mt-0.5 text-[10px] font-bold tabular-nums ${
+                                            scell.diff > 0 ? 'text-emerald-700' : 'text-rose-600'
+                                          }`}
+                                        >
+                                          原{fmtNum(scell.baseQty)} ({scell.diff > 0 ? `+${fmtNum(scell.diff)}` : fmtNum(scell.diff)})
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                )
+                              })}
+                              <td
+                                className={`py-2 px-4 text-right font-bold tabular-nums ${
+                                  br.hasChange ? 'bg-amber-50 text-amber-950' : 'text-amber-900'
+                                }`}
+                              >
+                                {fmtNum(br.total)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot>
+                          <tr className="bg-[#FAF8F5] border-t-2 border-[#E7E1D8] font-bold text-stone-900">
+                            <td className="py-2.5 px-4">各分店合計 (包)</td>
+                            {bShops.map((sc) => (
+                              <td key={sc} className="py-2.5 px-2 text-center tabular-nums">
+                                {fmtNum(curBd.shopTotals[sc] || 0)}
+                              </td>
+                            ))}
+                            <td className="py-2.5 px-4 text-right text-amber-800 tabular-nums">
+                              {fmtNum(curBd.grandTotal)}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )
+            })()
+          ) : activeScope === '3F' ? (
             <div className="p-5 space-y-3">
               {/* Day / All-Days switcher for 3/F */}
               <div className="flex flex-wrap items-center justify-between gap-2">
