@@ -444,13 +444,13 @@ def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_pa
     assert kf_croissant["by_shop"]["WC"][0] == 40
     assert kf_croissant["by_shop_changed"]["WC"][0] is True
 
-    # 4. Export full PDF packet (for 2 days: baked_3f + 3/F dough per date + 1 page per shop)
-    baked_pages = 2 if matrix["baked_3f"]["days"] else 0
+    # 4. Export full PDF packet (for 2 days: 1 packed page for baked_3f + 1 packed landscape page for 3/F dough + 1 page per shop)
+    baked_pages = 1 if matrix["baked_3f"]["days"] else 0
     r_pdf = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "all"})
     assert r_pdf.status_code == 200
     assert r_pdf.headers["content-type"].startswith("application/pdf")
     assert r_pdf.content.startswith(b"%PDF-")
-    expected_pages = baked_pages + 2 + len(wb["shop_order"])
+    expected_pages = baked_pages + 1 + len(wb["shop_order"])
     assert f"/Count {expected_pages}".encode() in r_pdf.content
 
     r_pdf_wc = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "WC"})
@@ -462,7 +462,8 @@ def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_pa
     r_pdf_3f = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "3f"})
     assert r_pdf_3f.status_code == 200
     assert r_pdf_3f.content.startswith(b"%PDF-")
-    assert b"/Count 2" in r_pdf_3f.content
+    # 2 days side-by-side pack onto 1 single Landscape A4 page
+    assert b"/Count 1" in r_pdf_3f.content
 
     # 4b. Verify 14-day landscape PDF renders cleanly (1 summary per 3/F section + 1 per shop) with emoji stripped
     long_payload = {

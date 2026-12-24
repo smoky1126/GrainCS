@@ -692,8 +692,8 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       hour: '2-digit',
       minute: '2-digit',
     }).format(new Date())
-    const isLandscape = days.length > 5
     const scopeUp = scope.toUpperCase()
+    const shopOrientClass = days.length > 5 ? 'l-page' : 'p-page'
 
     const pagesHtml: string[] = []
     const targetShops =
@@ -702,9 +702,25 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         : sheet.shop_order.filter((s) => s.toUpperCase() === scopeUp)
     const includeBaked = (scopeUp === 'ALL' || scopeUp === 'BAKED') && computed.bakedDays.length > 0
     const include3f = scopeUp === 'ALL' || scopeUp === '3F'
-    const kfPerDayMode = days.length <= 4
-    const bakedPages = includeBaked ? (kfPerDayMode ? computed.bakedDays.length : 1) : 0
-    const kfPages = include3f ? (kfPerDayMode ? days.length : 1) : 0
+
+    // Chunk 1..6 days into groups of up to 3 days per A4 page; 7..14 days -> 1 Landscape summary page
+    const bakedChunks: typeof computed.bakedDays[] = []
+    if (includeBaked && computed.bakedDays.length <= 6) {
+      for (let i = 0; i < computed.bakedDays.length; i += 3) {
+        bakedChunks.push(computed.bakedDays.slice(i, i + 3))
+      }
+    }
+    const kfChunks: number[][] = []
+    if (include3f && days.length <= 6) {
+      for (let i = 0; i < days.length; i += 3) {
+        const grp: number[] = []
+        for (let j = i; j < Math.min(i + 3, days.length); j++) grp.push(j)
+        kfChunks.push(grp)
+      }
+    }
+
+    const bakedPages = includeBaked ? (bakedChunks.length > 0 ? bakedChunks.length : 1) : 0
+    const kfPages = include3f ? (kfChunks.length > 0 ? kfChunks.length : 1) : 0
     const totalPages = bakedPages + kfPages + targetShops.length
     let pageNo = 0
 
@@ -724,41 +740,61 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       )
       .join('')
 
-    // 0. 3/F 熟包落貨表 (Baked Breads baked at 3/F for each shop)
+    // 0. 3/F 熟包落貨表 (1-3 days stacked cleanly on 1 single A4 Portrait page; 7-14d = 1 Landscape summary)
     if (includeBaked) {
       const bShops = computed.bakedShopOrder
       const bShopColsHtml = bShops.map((sc) => `<th>${escHtml(sc)}</th>`).join('')
-      if (kfPerDayMode) {
-        computed.bakedDays.forEach((bd) => {
-          const rowsHtml = bd.rows
-            .map((br) => {
-              const shopTds = bShops
-                .map((sc) => {
-                  const scell = br.shops[sc]
-                  if (!scell || scell.noInput) return `<td>-</td>`
-                  return `<td class="${scell.changed ? 'chg' : ''}">${fmtNum(scell.qty)}${scell.changed ? '*' : ''}</td>`
+      if (bakedChunks.length > 0) {
+        for (const chunk of bakedChunks) {
+          const chunkRange =
+            chunk.length === 1
+              ? `${chunk[0].shortDate} (${chunk[0].dowLabel})`
+              : `${chunk[0].shortDate} ～ ${chunk[chunk.length - 1].shortDate}`
+          const stackClass = chunk.length === 3 ? 'baked-stack-3' : chunk.length === 2 ? 'baked-stack-2' : ''
+          const blocksHtml = chunk
+            .map((bd) => {
+              const rowsHtml = bd.rows
+                .map((br) => {
+                  const shopTds = bShops
+                    .map((sc) => {
+                      const scell = br.shops[sc]
+                      if (!scell || scell.noInput) return `<td class="muted">-</td>`
+                      return `<td class="${scell.changed ? 'chg' : ''}">${fmtNum(scell.qty)}${scell.changed ? '*' : ''}</td>`
+                    })
+                    .join('')
+                  return `<tr><td class="left bold">${escHtml(br.name)}</td>${shopTds}<td class="right bold ${br.hasChange ? 'chg' : 'tot-col'}">${fmtNum(br.total)}${br.hasChange ? '*' : ''}</td></tr>`
                 })
                 .join('')
-              return `<tr><td class="left bold">${escHtml(br.name)}</td>${shopTds}<td class="right bold ${br.hasChange ? 'chg' : ''}">${fmtNum(br.total)}${br.hasChange ? '*' : ''}</td></tr>`
+              const totTds = bShops.map((sc) => `<td>${fmtNum(bd.shopTotals[sc] || 0)}</td>`).join('')
+              const holTag = bd.holiday ? ` ［紅日：${bd.holiday}］` : ''
+              const chgTag = bd.changedCount > 0 ? ` · 臨時調整 ${bd.changedCount} 格` : ''
+              return `
+                <div class="day-block">
+                  <div class="day-bar">
+                    <span>${escHtml(bd.shortDate)} (${escHtml(bd.dowLabel)})${escHtml(holTag)}${escHtml(chgTag)}</span>
+                    <span>當日合計：${fmtNum(bd.grandTotal)} 包</span>
+                  </div>
+                  <table class="zebra">
+                    <thead><tr><th class="left" style="width:30%">熟包項目 (包)</th>${bShopColsHtml}<th class="right" style="width:13%">3/F 總計</th></tr></thead>
+                    <tbody>${rowsHtml}</tbody>
+                    <tfoot><tr><td class="left">各分店合計 (包)</td>${totTds}<td class="right">${fmtNum(bd.grandTotal)}</td></tr></tfoot>
+                  </table>
+                </div>
+              `
             })
             .join('')
-          const totTds = bShops.map((sc) => `<td>${fmtNum(bd.shopTotals[sc] || 0)}</td>`).join('')
+
           pageNo += 1
-          const holTag = bd.holiday ? `（紅日：${bd.holiday}）` : ''
           pagesHtml.push(`
-            <section class="page">
-              <div class="banner"><span>3/F 熟包落貨表 — ${escHtml(bd.shortDate)} (${escHtml(bd.dowLabel)})${escHtml(holTag)} ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
-              <div class="meta">日期：${escHtml(bd.iso)} ｜ 3/F 烘焙熟包合計：${fmtNum(bd.grandTotal)} 包 ｜ 臨時調整 ${bd.changedCount} 格 ｜ 列印：${escHtml(printedAt)}</div>
+            <section class="page p-page ${stackClass}">
+              <div class="banner"><span>3/F 熟包落貨表 (${escHtml(chunkRange)}) ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+              <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 每頁顯示 ${chunk.length} 日分店明細（黃底 + * = 特別日臨時調整）｜ 列印：${escHtml(printedAt)}</div>
               ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-              <table>
-                <thead><tr><th class="left">熟包項目 (包)</th>${bShopColsHtml}<th class="right">3/F 總計</th></tr></thead>
-                <tbody>${rowsHtml}</tbody>
-                <tfoot><tr><td class="left">各分店合計 (包)</td>${totTds}<td class="right">${fmtNum(bd.grandTotal)}</td></tr></tfoot>
-              </table>
-              <div class="foot">備註：黃底及 * 號代表此特別日臨時調整之 3/F 熟包數量（不影響常規落貨表）。</div>
+              ${blocksHtml}
+              <div class="foot">備註：黃底及 * 號代表此特別日臨時調整之 3/F 熟包數量（不影響常規每週落貨表）。</div>
             </section>
           `)
-        })
+        }
       } else {
         const itemNames = computed.bakedDays[0]?.rows.map((r) => r.name) || []
         const rowsHtml = itemNames
@@ -772,70 +808,142 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 return `<td class="${br?.hasChange ? 'chg' : ''}">${q > 0 || br?.hasChange ? `${fmtNum(q)}${br?.hasChange ? '*' : ''}` : '-'}</td>`
               })
               .join('')
-            return `<tr><td class="left bold">${escHtml(iname)}</td>${tds}<td class="right bold">${fmtNum(sum)}</td></tr>`
+            return `<tr><td class="left bold">${escHtml(iname)}</td>${tds}<td class="right bold tot-col">${fmtNum(sum)}</td></tr>`
           })
           .join('')
         const allSum = computed.bakedDays.reduce((a, b) => a + b.grandTotal, 0)
         const totTds = computed.bakedDays.map((bd) => `<td>${fmtNum(bd.grandTotal)}</td>`).join('')
         pageNo += 1
         pagesHtml.push(`
-          <section class="page">
+          <section class="page l-page">
             <div class="banner"><span>3/F 熟包落貨總表（全線 5 店合計） ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
             <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 合計：${fmtNum(allSum)} 包 ｜ 列印：${escHtml(printedAt)}</div>
             ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-            <table>
+            <table class="zebra">
               <thead><tr><th class="left">熟包項目 (包)</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
               <tbody>${rowsHtml}</tbody>
               <tfoot><tr><td class="left">每日合計 (包)</td>${totTds}<td class="right">${fmtNum(allSum)}</td></tr></tfoot>
             </table>
-            <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量。</div>
+            <div class="foot">備註：黃底及 * 號代表此特別日臨時調整之 3/F 熟包數量。</div>
           </section>
         `)
       }
     }
 
-    // 3/F Central Kitchen — Dough Production Sheets ONLY (exact 6-group 22-item 麵團數量表)
+    // 1. 3/F Central Kitchen — Dough Production Sheets (1d=Portrait; 2-3d side-by-side on 1 Landscape page!)
     if (include3f) {
       const shopColsHtml = sheet.shop_order.map((sc) => `<th>${escHtml(sc)}</th>`).join('')
-      if (kfPerDayMode) {
-        days.forEach((d, dIdx) => {
-          let curGrp = ''
-          const rowsHtml = computed.allKfDoughRows
-            .map((dr) => {
-              let grpRow = ''
-              if (dr.group !== curGrp) {
-                curGrp = dr.group
-                grpRow = `<tr class="grp"><td colspan="${sheet.shop_order.length + 2}" class="left">${escHtml(curGrp)}</td></tr>`
-              }
-              const lbl = dr.unit ? `${dr.dough} (${dr.unit})` : dr.dough
-              const shopTds = sheet.shop_order
-                .map((sc) => {
-                  const v = dr.byShop[sc]?.[dIdx] ?? 0
-                  const chg = dr.byShopChanged[sc]?.[dIdx] ?? false
-                  return `<td class="${chg ? 'chg' : ''}">${v > 0 || chg ? `${fmtNum(v)}${chg ? '*' : ''}` : '-'}</td>`
-                })
-                .join('')
-              const tot = dr.qtys[dIdx] ?? 0
-              const totChg = dr.changedDays[dIdx] ?? false
-              return `${grpRow}<tr><td class="left bold">${escHtml(lbl)}</td>${shopTds}<td class="right bold ${totChg ? 'chg' : ''}">${tot > 0 || totChg ? `${fmtNum(tot)}${totChg ? '*' : ''}` : '-'}</td></tr>`
-            })
-            .join('')
+      if (kfChunks.length > 0) {
+        for (const idxChunk of kfChunks) {
+          if (idxChunk.length === 1) {
+            const dIdx = idxChunk[0]
+            const d = days[dIdx]
+            let curGrp = ''
+            const rowsHtml = computed.allKfDoughRows
+              .map((dr) => {
+                let grpRow = ''
+                if (dr.group !== curGrp) {
+                  curGrp = dr.group
+                  grpRow = `<tr class="grp"><td colspan="${sheet.shop_order.length + 2}" class="left">${escHtml(curGrp)}</td></tr>`
+                }
+                const lbl = dr.unit ? `${dr.dough} (${dr.unit})` : dr.dough
+                const shopTds = sheet.shop_order
+                  .map((sc) => {
+                    const v = dr.byShop[sc]?.[dIdx] ?? 0
+                    const chg = dr.byShopChanged[sc]?.[dIdx] ?? false
+                    return `<td class="${chg ? 'chg' : ''}">${v > 0 || chg ? `${fmtNum(v)}${chg ? '*' : ''}` : '-'}</td>`
+                  })
+                  .join('')
+                const tot = dr.qtys[dIdx] ?? 0
+                const totChg = dr.changedDays[dIdx] ?? false
+                return `${grpRow}<tr><td class="left bold">${escHtml(lbl)}</td>${shopTds}<td class="right bold ${totChg ? 'chg' : 'tot-col'}">${tot > 0 || totChg ? `${fmtNum(tot)}${totChg ? '*' : ''}` : '-'}</td></tr>`
+              })
+              .join('')
 
-          pageNo += 1
-          const holTag = d.holiday ? `（紅日：${d.holiday}）` : ''
-          pagesHtml.push(`
-            <section class="page">
-              <div class="banner"><span>3/F 麵團數量表 — ${escHtml(d.shortDate)} (${escHtml(d.dowLabel)})${escHtml(holTag)} ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
-              <div class="meta">日期：${escHtml(d.iso)} ｜ 各分店明細及 3/F 總計 ｜ 列印：${escHtml(printedAt)}</div>
-              ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-              <table>
-                <thead><tr><th class="left">麵團項目</th>${shopColsHtml}<th class="right">3/F 總計</th></tr></thead>
-                <tbody>${rowsHtml}</tbody>
-              </table>
-              <div class="foot">備註：甜1200g 已按原表 ÷12 換算；朱古力布里歐單位為 kg。黃底及 * 號代表此特別日臨時調整數量。</div>
-            </section>
-          `)
-        })
+            pageNo += 1
+            const holTag = d.holiday ? `（紅日：${d.holiday}）` : ''
+            pagesHtml.push(`
+              <section class="page p-page">
+                <div class="banner"><span>3/F 麵團數量表 — ${escHtml(d.shortDate)} (${escHtml(d.dowLabel)})${escHtml(holTag)} ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+                <div class="meta">日期：${escHtml(d.iso)} ｜ 各分店明細及 3/F 總計（黃底 + * = 特別日臨時調整）｜ 列印：${escHtml(printedAt)}</div>
+                ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+                <table class="zebra">
+                  <thead><tr><th class="left" style="width:28%">麵團項目</th>${shopColsHtml}<th class="right" style="width:13%">3/F 總計</th></tr></thead>
+                  <tbody>${rowsHtml}</tbody>
+                </table>
+                <div class="foot">備註：甜1200g 已按原表 ÷12 換算；朱古力布里歐單位為 kg。黃底及 * 號代表此特別日臨時調整數量。</div>
+              </section>
+            `)
+          } else {
+            // 2 or 3 days side-by-side on 1 single A4 Landscape page
+            const dFirst = days[idxChunk[0]]
+            const dLast = days[idxChunk[idxChunk.length - 1]]
+            const colsPerDay = sheet.shop_order.length + 1
+            const totalCols = 1 + idxChunk.length * colsPerDay
+
+            const topDayHdrs = idxChunk
+              .map((dIdx) => {
+                const d = days[dIdx]
+                const hol = d.holiday ? ` [${d.holiday}]` : ''
+                return `<th colspan="${colsPerDay}" class="day-hdr day-sep">${escHtml(d.shortDate)} (${escHtml(d.dowLabel)})${escHtml(hol)}</th>`
+              })
+              .join('')
+
+            const subShopHdrs = idxChunk
+              .map(() => {
+                const sTh = sheet.shop_order
+                  .map((sc, sIdx) => `<th class="${sIdx === 0 ? 'day-sep' : ''}">${escHtml(sc)}</th>`)
+                  .join('')
+                return `${sTh}<th class="right">3/F總</th>`
+              })
+              .join('')
+
+            let curGrp = ''
+            const rowsHtml = computed.allKfDoughRows
+              .map((dr) => {
+                let grpRow = ''
+                if (dr.group !== curGrp) {
+                  curGrp = dr.group
+                  grpRow = `<tr class="grp"><td colspan="${totalCols}" class="left">${escHtml(curGrp)}</td></tr>`
+                }
+                const lbl = dr.unit ? `${dr.dough}(${dr.unit})` : dr.dough
+                const dayBlocks = idxChunk
+                  .map((dIdx) => {
+                    const shopTds = sheet.shop_order
+                      .map((sc, sIdx) => {
+                        const v = dr.byShop[sc]?.[dIdx] ?? 0
+                        const chg = dr.byShopChanged[sc]?.[dIdx] ?? false
+                        const cls = `${chg ? 'chg' : ''} ${sIdx === 0 ? 'day-sep' : ''}`.trim()
+                        return `<td class="${cls}">${v > 0 || chg ? `${fmtNum(v)}${chg ? '*' : ''}` : '-'}</td>`
+                      })
+                      .join('')
+                    const tot = dr.qtys[dIdx] ?? 0
+                    const totChg = dr.changedDays[dIdx] ?? false
+                    return `${shopTds}<td class="right bold ${totChg ? 'chg' : 'tot-col'}">${tot > 0 || totChg ? `${fmtNum(tot)}${totChg ? '*' : ''}` : '-'}</td>`
+                  })
+                  .join('')
+                return `${grpRow}<tr><td class="left bold">${escHtml(lbl)}</td>${dayBlocks}</tr>`
+              })
+              .join('')
+
+            pageNo += 1
+            pagesHtml.push(`
+              <section class="page l-page ${idxChunk.length === 3 ? 'dough-side-3' : 'dough-side-2'}">
+                <div class="banner"><span>3/F 麵團數量表 (${escHtml(dFirst.shortDate)} ～ ${escHtml(dLast.shortDate)}) ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+                <div class="meta">日期：${escHtml(dateRangeStr)}（並排顯示 ${idxChunk.length} 日各店明細及 3/F 總計，黃底 + * = 特別日臨時調整）｜ 列印：${escHtml(printedAt)}</div>
+                ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+                <table class="zebra">
+                  <thead>
+                    <tr><th class="left day-hdr" rowspan="2" style="width:${idxChunk.length === 3 ? '12%' : '15%'}">麵團項目</th>${topDayHdrs}</tr>
+                    <tr>${subShopHdrs}</tr>
+                  </thead>
+                  <tbody>${rowsHtml}</tbody>
+                </table>
+                <div class="foot">備註：甜1200g 已按原表 ÷12 換算；朱古力布里歐單位為 kg。粗直線分隔不同日期；黃底及 * 號為特別日臨時調整。</div>
+              </section>
+            `)
+          }
+        }
       } else {
         let curGrp = ''
         const rowsHtml = computed.allKfDoughRows
@@ -852,17 +960,17 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 return `<td class="${chg ? 'chg' : ''}">${q > 0 || chg ? `${fmtNum(q)}${chg ? '*' : ''}` : '-'}</td>`
               })
               .join('')
-            return `${grpRow}<tr><td class="left bold">${escHtml(lbl)}</td>${tds}<td class="right bold">${fmtNum(dr.total)}</td></tr>`
+            return `${grpRow}<tr><td class="left bold">${escHtml(lbl)}</td>${tds}<td class="right bold tot-col">${fmtNum(dr.total)}</td></tr>`
           })
           .join('')
 
         pageNo += 1
         pagesHtml.push(`
-          <section class="page">
+          <section class="page l-page">
             <div class="banner"><span>3/F 麵團數量總表（全線 5 店合計） ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
             <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 列印：${escHtml(printedAt)}</div>
             ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-            <table>
+            <table class="zebra">
               <thead><tr><th class="left">麵團項目</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
               <tbody>${rowsHtml}</tbody>
             </table>
@@ -872,7 +980,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       }
     }
 
-    // Dedicated Single-Page Handout per Retail Shop (exact 1 page per shop!)
+    // 2. Dedicated Single-Page Handout per Retail Shop (exact 1 page per shop!)
     for (const sc of targetShops) {
       const mat = computed.shopMatrices[sc]
       const shopInfo = sheet.shops[sc]
@@ -887,7 +995,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                 `<td class="${c.changed ? 'chg' : ''}">${c.qty > 0 || c.changed ? `${fmtNum(c.qty)}${c.changed ? '*' : ''}` : '-'}</td>`,
             )
             .join('')
-          return `<tr><td class="mono">${escHtml(row.sku)}</td><td class="left bold">${escHtml(row.name)}</td>${tds}<td class="right bold">${fmtNum(row.total)}</td></tr>`
+          return `<tr><td class="mono">${escHtml(row.sku)}</td><td class="left bold">${escHtml(row.name)}</td>${tds}<td class="right bold tot-col">${fmtNum(row.total)}</td></tr>`
         })
         .join('')
 
@@ -896,11 +1004,11 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 
       pageNo += 1
       pagesHtml.push(`
-        <section class="page ${densityClass(activeShopRows.length)}">
+        <section class="page ${shopOrientClass} ${densityClass(activeShopRows.length)}">
           <div class="banner"><span>分店落貨表 — ${escHtml(shopInfo.shop_label)} ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
           <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 本店總計：${fmtNum(mat.grandTotal)} 件 ｜ 臨時調整 ${chgCount} 格 ｜ 列印：${escHtml(printedAt)}</div>
           ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-          <table>
+          <table class="zebra">
             <thead><tr><th>SKU</th><th class="left">項目</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
             <tbody>${rowsHtml}</tbody>
             <tfoot><tr><td colspan="2" class="left">${escHtml(shopInfo.shop_label)} 每日合計</td>${totalTds}<td class="right">${fmtNum(mat.grandTotal)}</td></tr></tfoot>
@@ -916,30 +1024,50 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
   <meta charset="utf-8" />
   <title>${escHtml(planTitle)}</title>
   <style>
-    @page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: 8mm; }
+    @page { size: A4 portrait; margin: 7mm; }
+    @page portrait-a4 { size: A4 portrait; margin: 7mm; }
+    @page landscape-a4 { size: A4 landscape; margin: 7mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     body { margin: 0; font-family: "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", sans-serif; color: #1c1917; font-size: 10.5px; background: #fff; }
     .toolbar { position: sticky; top: 0; background: #292524; color: #fff; padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; z-index: 10; }
     .toolbar button { background: #b45309; color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; font-weight: 700; cursor: pointer; font-size: 12px; }
-    .page { padding: 12px 16px; break-after: page; page-break-after: always; }
+    .page { padding: 10px 14px; break-after: page; page-break-after: always; }
+    .page.p-page { page: portrait-a4; }
+    .page.l-page { page: landscape-a4; }
     .page:last-child { break-after: auto; page-break-after: auto; }
-    .banner { background: #292524; color: #fff; font-weight: 700; font-size: 13px; padding: 6px 10px; border-radius: 4px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .banner { background: #292524; color: #fff; font-weight: 700; font-size: 12.5px; padding: 6px 10px; border-radius: 4px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
     .banner .pg { font-size: 10px; font-weight: 600; opacity: 0.9; white-space: nowrap; }
-    .meta { margin: 4px 0 6px; color: #57534e; font-size: 9.5px; }
-    .note { background: #fef3c7; border: 1px solid #f59e0b; color: #78350f; padding: 4px 8px; border-radius: 4px; margin-bottom: 6px; font-weight: 600; font-size: 9.5px; }
-    table { width: 100%; border-collapse: collapse; margin-bottom: 6px; }
-    th, td { border: 1px solid #d6d3d1; padding: 3px 5px; text-align: center; line-height: 1.2; }
-    th { background: #f5f0e8; font-weight: 700; font-size: 9.5px; }
+    .meta { margin: 4px 0 5px; color: #57534e; font-size: 9.2px; }
+    .note { background: #fef3c7; border: 1px solid #f59e0b; color: #78350f; padding: 4px 8px; border-radius: 4px; margin-bottom: 5px; font-weight: 600; font-size: 9.2px; }
+    .day-block { margin-bottom: 8px; break-inside: avoid; }
+    .day-block:last-of-type { margin-bottom: 4px; }
+    .day-bar { background: #92400e; color: #fff; font-weight: 700; font-size: 10.2px; padding: 3.5px 8px; display: flex; justify-content: space-between; align-items: center; border-radius: 3px 3px 0 0; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 4px; }
+    th, td { border: 1px solid #c7c1b8; padding: 3px 5px; text-align: center; line-height: 1.2; }
+    th { background: #eee8de; font-weight: 700; font-size: 9.4px; }
+    th.day-hdr { background: #92400e; color: #fff; font-size: 9.8px; }
+    table.zebra tbody tr:nth-child(even) td { background: #f8f6f2; }
+    td.tot-col { background: #f5f0e8 !important; font-weight: 700; }
     td.left, th.left { text-align: left; }
     td.right, th.right { text-align: right; }
-    td.mono { font-family: ui-monospace, monospace; color: #57534e; font-size: 9px; width: 52px; }
+    td.mono { font-family: ui-monospace, monospace; color: #57534e; font-size: 8.8px; width: 52px; }
     td.bold { font-weight: 700; }
-    td.muted { color: #57534e; font-size: 9px; }
-    td.chg { background: #fef3c7; color: #78350f; font-weight: 800; }
-    tr.grp td { background: #efece6; color: #78350f; font-weight: 800; font-size: 9.5px; padding: 3px 6px; }
-    tfoot td { background: #f5f0e8; font-weight: 800; border-top: 2px solid #a8a29e; }
-    .hol { font-size: 8.5px; color: #be123c; font-weight: 700; }
-    .foot { font-size: 9px; color: #78716c; margin-top: 2px; }
+    td.muted { color: #a8a29e; font-size: 9px; }
+    td.chg { background: #fde68a !important; color: #78350f !important; font-weight: 800; }
+    th.day-sep, td.day-sep { border-left: 2px solid #57534e !important; }
+    tr.grp td { background: #ebe2d4 !important; color: #78350f; font-weight: 800; font-size: 9.3px; padding: 2.5px 6px; }
+    tfoot td { background: #eee8de !important; font-weight: 800; border-top: 2px solid #8a837a; }
+    .hol { font-size: 8.2px; color: #be123c; font-weight: 700; }
+    .foot { font-size: 8.8px; color: #78716c; margin-top: 2px; }
+    /* Stacked 2-3 day 3/F 熟包 layout so 3 days fit cleanly onto 1 A4 Portrait page */
+    .baked-stack-2 th, .baked-stack-2 td { padding: 2.2px 4px; font-size: 9.4px; line-height: 1.16; }
+    .baked-stack-3 .day-block { margin-bottom: 5px; }
+    .baked-stack-3 .day-bar { font-size: 9.2px; padding: 2px 7px; }
+    .baked-stack-3 th, .baked-stack-3 td { padding: 1.3px 4px; font-size: 8.5px; line-height: 1.1; }
+    /* Side-by-side 2-3 day 3/F 麵團 Landscape layout */
+    .dough-side-2 th, .dough-side-2 td { padding: 2px 3.5px; font-size: 8.8px; line-height: 1.14; }
+    .dough-side-3 th, .dough-side-3 td { padding: 1.5px 2.5px; font-size: 8px; line-height: 1.1; }
+    .dough-side-3 tr.grp td { font-size: 8.2px; padding: 1.5px 5px; }
     /* Auto-compact densities so 40-65 product shops always fit cleanly on 1 single A4 page */
     .dense-md th, .dense-md td { padding: 2px 4px; font-size: 9.5px; }
     .dense-lg th, .dense-lg td { padding: 1.5px 4px; font-size: 8.5px; line-height: 1.12; }
@@ -951,7 +1079,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 </head>
 <body>
   <div class="toolbar">
-    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 頁獨立單張：3/F 麵團表 + 每間分店各 1 頁，直接列印即可派發）</span>
+    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 頁獨立單張：3/F 熟包 + 3/F 麵團 + 每間分店各 1 頁，直接列印即可派發）</span>
     <button onclick="window.print()">立即列印 / 另存 PDF</button>
   </div>
   ${pagesHtml.join('\n')}
