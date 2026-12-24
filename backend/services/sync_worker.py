@@ -55,7 +55,11 @@ async def run_sync() -> dict[str, int]:
         with get_conn() as conn:
             log_sync(conn, "shopify_reconcile", "skipped", 0, "Shopify Admin token not configured")
     else:
-        raw_orders = await client.fetch_recent_orders(minutes_back=60, limit=100)
+        # Dynamic lookback: at least 6 hours, and automatically expands up to 48 hours
+        # if the worker was offline longer, so no downtime gap can ever miss an order.
+        last_rec_age = _minutes_since_last_job("shopify_reconcile")
+        lookback_min = max(360, min(2880, int((last_rec_age or 360.0) + 60.0)))
+        raw_orders = await client.fetch_recent_orders(minutes_back=lookback_min, limit=100)
         with get_conn() as conn:
             sku_map = get_sku_map(conn)
             for raw in raw_orders:
@@ -95,12 +99,20 @@ async def run_sync() -> dict[str, int]:
                             str(after["birthday_plate"] or ""),
                             str(after["customer_note"] or ""),
                         )
-                        needs_mirror = (not str(after["sheet_synced_at"] or "").strip()) or (
-                            prev_sig is not None and after_sig != prev_sig
+                        needs_mirror = (
+                            prev_sig is None
+                            or (not str(after["sheet_synced_at"] or "").strip())
+                            or (after_sig != prev_sig)
                         )
                         if needs_mirror and oid not in unsynced_ids:
                             unsynced_ids.append(oid)
-            log_sync(conn, "shopify_reconcile", "ok", count, "Reconciled last 60m via Shopify Admin API")
+            log_sync(
+                conn,
+                "shopify_reconcile",
+                "ok",
+                count,
+                f"Reconciled last {lookback_min}m via Shopify Admin API",
+            )
 
     # Resolve creating staff name for any Draft / POS orders missing created_by_staff
     creators_enriched = 0

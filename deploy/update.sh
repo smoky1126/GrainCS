@@ -66,6 +66,7 @@ cp -f "$APP_DIR/deploy/graincs-sync.service" "$UNIT_DIR/graincs-sync.service"
 cp -f "$APP_DIR/deploy/graincs-sync.timer" "$UNIT_DIR/graincs-sync.timer"
 
 systemctl --user daemon-reload
+loginctl enable-linger "${USER:-$(whoami)}" 2>/dev/null || sudo -n loginctl enable-linger "${USER:-$(whoami)}" 2>/dev/null || true
 systemctl --user enable --now graincs.service graincs-sync.timer
 
 echo "==> Health check (waiting up to 10s)..."
