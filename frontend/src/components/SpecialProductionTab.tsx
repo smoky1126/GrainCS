@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { Fragment, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Calendar,
@@ -80,6 +80,22 @@ const TEMPLATE_OPTIONS = [
 const DOW_LABELS = ['日', '一', '二', '三', '四', '五', '六']
 const DOW_TO_KEY = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
 
+// Exact 6-group, 22-item 3/F 麵團數量表 matching live 分店熟包落貨表_v3
+const DOUGH_GROUPS: [string, string[]][] = [
+  ['酥類', ['牛角', '朱酥', '楓糖吐司', '鳳梨丹麥']],
+  ['甜麵', ['甜1200g', '紫色70g', '甜50g', '琥珀100g']],
+  ['咸麵', ['咸110g', '咸80g', '咸70g', '咸50g', '松露 50g', '紫菜50g', '蝦籽50g']],
+  ['吐司麵', ['吐100g', '抹茶150g']],
+  ['布里歐', ['布70g', '布60g', '朱古力布里歐']],
+  ['其他', ['藜麥米枕', '芝士霸王']],
+]
+const CANONICAL_DOUGH_SET = new Set(DOUGH_GROUPS.flatMap(([, items]) => items))
+const CHOC_BRIOCHE_WEIGHTS_G: Record<string, number> = {
+  可可曲奇: 150,
+  咖啡布里歐: 70,
+  金莎榛子: 70,
+}
+
 function getHkIsoOffset(offsetDays: number): string {
   const hkStr = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Hong_Kong',
@@ -131,6 +147,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({})
   const [dayTemplates, setDayTemplates] = useState<Record<string, string>>({})
   const [activeScope, setActiveScope] = useState<string>(sheet.shop_order[0] || 'WC')
+  const [kfDayTab, setKfDayTab] = useState<'ALL' | number>(0) // 0..n-1 per-day shop breakdown | 'ALL' multi-day summary
   const [searchTerm, setSearchTerm] = useState<string>('')
   const [changedOnly, setChangedOnly] = useState<boolean>(false)
   const [exporting, setExporting] = useState<string | null>(null)
@@ -237,28 +254,33 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 
   const days = dateRangeInfo.days
 
-  // Compute full per-shop + 3/F live matrix
+  // Compute full per-shop + exact 3/F 麵團數量表 live matrix
   const computed = useMemo(() => {
     const shopChangedCounts: Record<string, number> = {}
     let totalChanges = 0
 
-    const kfProducts = new Map<
-      string,
-      {
-        key: string
-        sku: string
-        name: string
-        dough: string
-        qtys: number[]
-        changedDays: boolean[]
-        total: number
+    const rawDoughFinal: Record<string, Record<string, number[]>> = {}
+    const rawDoughBase: Record<string, Record<string, number[]>> = {}
+    const chocFinal: Record<string, number[]> = {}
+    const chocBase: Record<string, number[]> = {}
+    for (const sc of sheet.shop_order) {
+      chocFinal[sc] = days.map(() => 0)
+      chocBase[sc] = days.map(() => 0)
+    }
+    const extraDoughs: string[] = []
+    const ensureDough = (dname: string) => {
+      if (!rawDoughFinal[dname]) {
+        rawDoughFinal[dname] = {}
+        rawDoughBase[dname] = {}
+        for (const sc of sheet.shop_order) {
+          rawDoughFinal[dname][sc] = days.map(() => 0)
+          rawDoughBase[dname][sc] = days.map(() => 0)
+        }
+        if (!CANONICAL_DOUGH_SET.has(dname) && !extraDoughs.includes(dname)) {
+          extraDoughs.push(dname)
+        }
       }
-    >()
-    const kfDoughs = new Map<
-      string,
-      { dough: string; qtys: number[]; baseQtys: number[]; total: number }
-    >()
-    const kfDayTotals = days.map(() => 0)
+    }
 
     const shopMatrices: Record<
       string,
@@ -284,33 +306,9 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       let shopChg = 0
       const rows = sdata.products.map((prod) => {
         const itemKey = prod.sku || prod.name
-        const dough = prod.dough_name || '其他'
+        const dough = (prod.dough_name || '').trim()
         let rowTot = 0
         let rowChanged = false
-
-        let kfp = kfProducts.get(itemKey)
-        if (!kfp) {
-          kfp = {
-            key: itemKey,
-            sku: prod.sku,
-            name: prod.name,
-            dough,
-            qtys: days.map(() => 0),
-            changedDays: days.map(() => false),
-            total: 0,
-          }
-          kfProducts.set(itemKey, kfp)
-        }
-        let kfd = kfDoughs.get(dough)
-        if (!kfd) {
-          kfd = {
-            dough,
-            qtys: days.map(() => 0),
-            baseQtys: days.map(() => 0),
-            total: 0,
-          }
-          kfDoughs.set(dough, kfd)
-        }
 
         const cells = days.map((d, idx) => {
           let baseVal = prod.cells[d.tplKey]?.value ?? null
@@ -329,16 +327,21 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
             shopChg += 1
             totalChanges += 1
             rowChanged = true
-            kfp!.changedDays[idx] = true
           }
           rowTot += qty
           shopDayTotals[idx] += qty
-          kfDayTotals[idx] += qty
-          kfp!.qtys[idx] += qty
-          kfp!.total += qty
-          kfd!.qtys[idx] += qty
-          kfd!.baseQtys[idx] += baseQty
-          kfd!.total += qty
+
+          if (dough) {
+            ensureDough(dough)
+            rawDoughFinal[dough][sc][idx] += qty
+            rawDoughBase[dough][sc][idx] += baseQty
+          }
+          const cbW = CHOC_BRIOCHE_WEIGHTS_G[prod.name.trim()]
+          if (cbW) {
+            chocFinal[sc][idx] += (qty * cbW) / 1000
+            chocBase[sc][idx] += (baseQty * cbW) / 1000
+          }
+
           return { iso: d.iso, baseQty, qty, changed, diff: Math.round((qty - baseQty) * 10) / 10 }
         })
 
@@ -361,30 +364,111 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       }
     }
 
-    const q = searchTerm.trim().toLowerCase()
-    const filterFn = (r: { sku: string; name: string; dough: string }) =>
-      !q ||
-      r.sku.toLowerCase().includes(q) ||
-      r.name.toLowerCase().includes(q) ||
-      r.dough.toLowerCase().includes(q)
+    const hasChocBrioche = sheet.shop_order.some((sc) =>
+      days.some((_, i) => chocFinal[sc][i] > 0 || chocBase[sc][i] > 0),
+    )
 
-    const allKfProductRows = Array.from(kfProducts.values()).filter(
-      (r) => r.total > 0 || r.changedDays.some(Boolean),
+    type KfDoughRow = {
+      group: string
+      dough: string
+      unit: string
+      qtys: number[]
+      baseQtys: number[]
+      changedDays: boolean[]
+      byShop: Record<string, number[]>
+      byShopBase: Record<string, number[]>
+      byShopChanged: Record<string, boolean[]>
+      total: number
+    }
+
+    const buildDoughRow = (group: string, dname: string): KfDoughRow | null => {
+      const byShop: Record<string, number[]> = {}
+      const byShopBase: Record<string, number[]> = {}
+      const byShopChanged: Record<string, boolean[]> = {}
+      const qtys = days.map(() => 0)
+      const baseQtys = days.map(() => 0)
+      const isChoc = dname === '朱古力布里歐' && hasChocBrioche
+      const unit = isChoc ? 'kg' : ''
+
+      for (const sc of sheet.shop_order) {
+        const sVals: number[] = []
+        const sBases: number[] = []
+        const sChgs: boolean[] = []
+        for (let idx = 0; idx < days.length; idx++) {
+          let fv = 0
+          let bv = 0
+          if (isChoc) {
+            fv = Math.round(chocFinal[sc][idx] * 10) / 10
+            bv = Math.round(chocBase[sc][idx] * 10) / 10
+          } else {
+            const rf = rawDoughFinal[dname]?.[sc]?.[idx] ?? 0
+            const rb = rawDoughBase[dname]?.[sc]?.[idx] ?? 0
+            if (dname === '甜1200g') {
+              fv = Math.round((rf / 12) * 100) / 100
+              bv = Math.round((rb / 12) * 100) / 100
+            } else {
+              fv = Math.round(rf * 100) / 100
+              bv = Math.round(rb * 100) / 100
+            }
+          }
+          sVals.push(fv)
+          sBases.push(bv)
+          sChgs.push(Math.abs(fv - bv) > 1e-6)
+          qtys[idx] += fv
+          baseQtys[idx] += bv
+        }
+        byShop[sc] = sVals
+        byShopBase[sc] = sBases
+        byShopChanged[sc] = sChgs
+      }
+
+      const cleanQtys = qtys.map((x) => Math.round(x * 100) / 100)
+      const cleanBases = baseQtys.map((x) => Math.round(x * 100) / 100)
+      const changedDays = cleanQtys.map((x, i) => Math.abs(x - cleanBases[i]) > 1e-6)
+      const total = Math.round(cleanQtys.reduce((a, b) => a + b, 0) * 100) / 100
+      if (total <= 0 && !changedDays.some(Boolean)) return null
+      return {
+        group,
+        dough: dname,
+        unit,
+        qtys: cleanQtys,
+        baseQtys: cleanBases,
+        changedDays,
+        byShop,
+        byShopBase,
+        byShopChanged,
+        total,
+      }
+    }
+
+    const allKfDoughRows: KfDoughRow[] = []
+    for (const [grp, dlist] of DOUGH_GROUPS) {
+      for (const dname of dlist) {
+        const r = buildDoughRow(grp, dname)
+        if (r) allKfDoughRows.push(r)
+      }
+    }
+    for (const dname of extraDoughs) {
+      const r = buildDoughRow('其他', dname)
+      if (r) allKfDoughRows.push(r)
+    }
+
+    const q = searchTerm.trim().toLowerCase()
+    const filterFn = (r: { sku: string; name: string }) =>
+      !q || r.sku.toLowerCase().includes(q) || r.name.toLowerCase().includes(q)
+
+    const kfDoughRows = allKfDoughRows.filter(
+      (r) =>
+        (!q || r.dough.toLowerCase().includes(q) || r.group.toLowerCase().includes(q)) &&
+        (!changedOnly || r.changedDays.some(Boolean)),
     )
-    const kfProductRows = allKfProductRows.filter(
-      (r) => filterFn(r) && (!changedOnly || r.changedDays.some(Boolean)),
-    )
-    const kfDoughRows = Array.from(kfDoughs.values()).filter((d) => d.total > 0)
 
     return {
       shopMatrices,
       shopChangedCounts,
       totalChanges,
-      allKfProductRows,
-      kfProductRows,
+      allKfDoughRows,
       kfDoughRows,
-      kfDayTotals,
-      kfGrandTotal: kfDayTotals.reduce((a, b) => a + b, 0),
       filterFn,
     }
   }, [sheet, days, overrides, searchTerm, changedOnly])
@@ -518,7 +602,9 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
         ? sheet.shop_order
         : sheet.shop_order.filter((s) => s.toUpperCase() === scopeUp)
     const include3f = scopeUp === 'ALL' || scopeUp === '3F'
-    const totalPages = (include3f ? 1 : 0) + targetShops.length
+    const kfPerDayMode = days.length <= 4
+    const kfPages = include3f ? (kfPerDayMode ? days.length : 1) : 0
+    const totalPages = kfPages + targetShops.length
     let pageNo = 0
 
     const densityClass = (rowCount: number): string => {
@@ -537,36 +623,82 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
       )
       .join('')
 
-    // Page 1: 3/F Central Kitchen (1-page All-Shop Products summary)
+    // 3/F Central Kitchen — Dough Production Sheets ONLY (exact 6-group 22-item 麵團數量表)
     if (include3f) {
-      const prodRowsHtml = computed.allKfProductRows
-        .map((pr) => {
-          const tds = pr.qtys
-            .map((q, idx) => {
-              const chg = pr.changedDays[idx]
-              return `<td class="${chg ? 'chg' : ''}">${q > 0 || chg ? `${fmtNum(q)}${chg ? '*' : ''}` : '-'}</td>`
+      const shopColsHtml = sheet.shop_order.map((sc) => `<th>${escHtml(sc)}</th>`).join('')
+      if (kfPerDayMode) {
+        days.forEach((d, dIdx) => {
+          let curGrp = ''
+          const rowsHtml = computed.allKfDoughRows
+            .map((dr) => {
+              let grpRow = ''
+              if (dr.group !== curGrp) {
+                curGrp = dr.group
+                grpRow = `<tr class="grp"><td colspan="${sheet.shop_order.length + 2}" class="left">${escHtml(curGrp)}</td></tr>`
+              }
+              const lbl = dr.unit ? `${dr.dough} (${dr.unit})` : dr.dough
+              const shopTds = sheet.shop_order
+                .map((sc) => {
+                  const v = dr.byShop[sc]?.[dIdx] ?? 0
+                  const chg = dr.byShopChanged[sc]?.[dIdx] ?? false
+                  return `<td class="${chg ? 'chg' : ''}">${v > 0 || chg ? `${fmtNum(v)}${chg ? '*' : ''}` : '-'}</td>`
+                })
+                .join('')
+              const tot = dr.qtys[dIdx] ?? 0
+              const totChg = dr.changedDays[dIdx] ?? false
+              return `${grpRow}<tr><td class="left bold">${escHtml(lbl)}</td>${shopTds}<td class="right bold ${totChg ? 'chg' : ''}">${tot > 0 || totChg ? `${fmtNum(tot)}${totChg ? '*' : ''}` : '-'}</td></tr>`
             })
             .join('')
-          return `<tr><td class="mono">${escHtml(pr.sku)}</td><td class="left bold">${escHtml(pr.name)}</td>${tds}<td class="right bold">${fmtNum(pr.total)}</td></tr>`
+
+          pageNo += 1
+          const holTag = d.holiday ? `（紅日：${d.holiday}）` : ''
+          pagesHtml.push(`
+            <section class="page">
+              <div class="banner"><span>3/F 麵團數量表 — ${escHtml(d.shortDate)} (${escHtml(d.dowLabel)})${escHtml(holTag)} ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+              <div class="meta">日期：${escHtml(d.iso)} ｜ 各分店明細及 3/F 總計 ｜ 列印：${escHtml(printedAt)}</div>
+              ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+              <table>
+                <thead><tr><th class="left">麵團項目</th>${shopColsHtml}<th class="right">3/F 總計</th></tr></thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+              <div class="foot">備註：甜1200g 已按原表 ÷12 換算；朱古力布里歐單位為 kg。黃底及 * 號代表此特別日臨時調整數量。</div>
+            </section>
+          `)
         })
-        .join('')
+      } else {
+        let curGrp = ''
+        const rowsHtml = computed.allKfDoughRows
+          .map((dr) => {
+            let grpRow = ''
+            if (dr.group !== curGrp) {
+              curGrp = dr.group
+              grpRow = `<tr class="grp"><td colspan="${days.length + 2}" class="left">${escHtml(curGrp)}</td></tr>`
+            }
+            const lbl = dr.unit ? `${dr.dough} (${dr.unit})` : dr.dough
+            const tds = dr.qtys
+              .map((q, idx) => {
+                const chg = dr.changedDays[idx]
+                return `<td class="${chg ? 'chg' : ''}">${q > 0 || chg ? `${fmtNum(q)}${chg ? '*' : ''}` : '-'}</td>`
+              })
+              .join('')
+            return `${grpRow}<tr><td class="left bold">${escHtml(lbl)}</td>${tds}<td class="right bold">${fmtNum(dr.total)}</td></tr>`
+          })
+          .join('')
 
-      const totalTds = computed.kfDayTotals.map((t) => `<td>${fmtNum(t)}</td>`).join('')
-
-      pageNo += 1
-      pagesHtml.push(`
-        <section class="page ${densityClass(computed.allKfProductRows.length)}">
-          <div class="banner"><span>3/F 廚房 — 全線熟包生產總數表 ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
-          <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 全線 ${sheet.shop_order.length} 店合計：${fmtNum(computed.kfGrandTotal)} 件 ｜ 列印：${escHtml(printedAt)}</div>
-          ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
-          <table>
-            <thead><tr><th>SKU</th><th class="left">項目</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
-            <tbody>${prodRowsHtml}</tbody>
-            <tfoot><tr><td colspan="2" class="left">全線每日總件數</td>${totalTds}<td class="right">${fmtNum(computed.kfGrandTotal)}</td></tr></tfoot>
-          </table>
-          <div class="foot">備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。</div>
-        </section>
-      `)
+        pageNo += 1
+        pagesHtml.push(`
+          <section class="page">
+            <div class="banner"><span>3/F 麵團數量總表（全線 5 店合計） ｜ ${escHtml(planTitle)}</span><span class="pg">第 ${pageNo}/${totalPages} 頁</span></div>
+            <div class="meta">日期：${escHtml(dateRangeStr)}（共 ${days.length} 日）｜ 列印：${escHtml(printedAt)}</div>
+            ${note.trim() ? `<div class="note">特別指示：${escHtml(note.trim())}</div>` : ''}
+            <table>
+              <thead><tr><th class="left">麵團項目</th>${dayHeadersHtml}<th class="right">合計</th></tr></thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+            <div class="foot">備註：甜1200g 已按原表 ÷12 換算；朱古力布里歐單位為 kg。黃底及 * 號代表此特別日臨時調整數量。</div>
+          </section>
+        `)
+      }
     }
 
     // Dedicated Single-Page Handout per Retail Shop (exact 1 page per shop!)
@@ -633,6 +765,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
     td.bold { font-weight: 700; }
     td.muted { color: #57534e; font-size: 9px; }
     td.chg { background: #fef3c7; color: #78350f; font-weight: 800; }
+    tr.grp td { background: #efece6; color: #78350f; font-weight: 800; font-size: 9.5px; padding: 3px 6px; }
     tfoot td { background: #f5f0e8; font-weight: 800; border-top: 2px solid #a8a29e; }
     .hol { font-size: 8.5px; color: #be123c; font-weight: 700; }
     .foot { font-size: 9px; color: #78716c; margin-top: 2px; }
@@ -647,7 +780,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
 </head>
 <body>
   <div class="toolbar">
-    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 頁獨立單張：3/F 總表 1 頁 + 每間分店各 1 頁，直接列印即可派發）</span>
+    <span>列印預覽：${escHtml(planTitle)}（共 ${pagesHtml.length} 頁獨立單張：3/F 麵團表 + 每間分店各 1 頁，直接列印即可派發）</span>
     <button onclick="window.print()">立即列印 / 另存 PDF</button>
   </div>
   ${pagesHtml.join('\n')}
@@ -977,7 +1110,7 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
                   }`}
                 >
                   <Layers className="h-3.5 w-3.5" />
-                  查看 3/F 廚房總表 ({fmtNum(computed.kfGrandTotal)} 件)
+                  3/F 麵團數量表
                 </button>
               </div>
 
@@ -1051,69 +1184,195 @@ export function SpecialProductionTab({ sheet }: SpecialProductionTabProps) {
             </div>
           </div>
 
-          {/* SCOPE A: 3/F CENTRAL KITCHEN SUMMARY */}
+          {/* SCOPE A: 3/F DOUGH PRODUCTION TABLE (exact 6-group 22-item 麵團數量表) */}
           {activeScope === '3F' ? (
-            <div className="p-5">
-              {/* 3/F All-Shop Product Totals */}
+            <div className="p-5 space-y-3">
+              {/* Day / All-Days switcher for 3/F */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {days.map((d, idx) => (
+                    <button
+                      key={d.iso}
+                      type="button"
+                      onClick={() => setKfDayTab(idx)}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        kfDayTab === idx || (typeof kfDayTab === 'number' && kfDayTab >= days.length && idx === 0)
+                          ? 'bg-amber-700 text-white shadow-2xs'
+                          : 'bg-[#FAF8F5] border border-[#E7E1D8] text-stone-700 hover:bg-[#F2EADF]'
+                      }`}
+                    >
+                      {d.shortDate} ({d.dowLabel}){d.holiday ? ` · ${d.holiday}` : ''}
+                    </button>
+                  ))}
+                  {days.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setKfDayTab('ALL')}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        kfDayTab === 'ALL'
+                          ? 'bg-stone-900 text-white shadow-2xs'
+                          : 'bg-[#FAF8F5] border border-[#E7E1D8] text-stone-700 hover:bg-[#F2EADF]'
+                      }`}
+                    >
+                      全期日期總覽
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11px] text-stone-500">
+                  與 Google Sheet 原表一致：甜1200g ÷12 · 朱古力布里歐 (kg) · 黃底為特別日改動
+                </span>
+              </div>
+
               <div className="rounded-2xl border border-[#E7E1D8] overflow-hidden">
                 <div className="px-4 py-2.5 bg-[#FAF8F5] border-b border-[#E7E1D8] flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-xs font-bold text-stone-900">
                     <Calendar className="h-4 w-4 text-amber-700" />
-                    3/F 全線熟包總數表（5 店合計：{fmtNum(computed.kfGrandTotal)} 件）
+                    {kfDayTab === 'ALL'
+                      ? '3/F 麵團數量總表（全期 5 店合計）'
+                      : (() => {
+                          const dIdx = typeof kfDayTab === 'number' && kfDayTab < days.length ? kfDayTab : 0
+                          const d = days[dIdx]
+                          return `3/F 麵團數量表 — ${d?.shortDate} (${d?.dowLabel}) 各分店明細及總計`
+                        })()}
                   </span>
-                  <span className="text-[11px] text-stone-500">黃底代表有特別日改動</span>
                 </div>
-                <div className="max-h-[58vh] overflow-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead className="sticky top-0 z-10">
-                      <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
-                        <th className="py-2.5 px-4 w-20">SKU</th>
-                        <th className="py-2.5 px-3">項目</th>
-                        {days.map((d) => (
-                          <th key={d.iso} className="py-2 px-2.5 text-center tabular-nums">
-                            {d.shortDate} ({d.dowLabel})
-                          </th>
-                        ))}
-                        <th className="py-2.5 px-4 text-right font-bold">合計</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#E7E1D8]/60">
-                      {computed.kfProductRows.map((pr) => (
-                        <tr key={pr.key} className="hover:bg-[#FAF8F5]/60">
-                          <td className="py-2 px-4 font-mono text-stone-500">{pr.sku}</td>
-                          <td className="py-2 px-3 font-semibold text-stone-900">{pr.name}</td>
-                          {pr.qtys.map((q, idx) => (
-                            <td
-                              key={days[idx].iso}
-                              className={`py-2 px-2.5 text-center tabular-nums font-semibold ${
-                                pr.changedDays[idx] ? 'bg-amber-50 text-amber-950 font-bold' : 'text-stone-700'
-                              }`}
-                            >
-                              {q > 0 ? fmtNum(q) : <span className="text-stone-300">—</span>}
-                            </td>
+                <div className="max-h-[60vh] overflow-auto">
+                  {kfDayTab === 'ALL' ? (
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="sticky top-0 z-10">
+                        <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
+                          <th className="py-2.5 px-4 font-semibold">麵團項目</th>
+                          {days.map((d) => (
+                            <th key={d.iso} className="py-2 px-2.5 text-center tabular-nums">
+                              {d.shortDate} ({d.dowLabel})
+                            </th>
                           ))}
-                          <td className="py-2 px-4 text-right font-bold text-amber-900 tabular-nums">
-                            {fmtNum(pr.total)}
-                          </td>
+                          <th className="py-2.5 px-4 text-right font-bold">合計</th>
                         </tr>
-                      ))}
-                    </tbody>
-                    <tfoot>
-                      <tr className="bg-[#FAF8F5] border-t-2 border-[#E7E1D8] font-bold text-stone-900">
-                        <td colSpan={2} className="py-2.5 px-4">
-                          全線每日總件數
-                        </td>
-                        {computed.kfDayTotals.map((t, idx) => (
-                          <td key={days[idx].iso} className="py-2.5 px-2.5 text-center tabular-nums">
-                            {fmtNum(t)}
-                          </td>
-                        ))}
-                        <td className="py-2.5 px-4 text-right text-amber-800 tabular-nums">
-                          {fmtNum(computed.kfGrandTotal)}
-                        </td>
-                      </tr>
-                    </tfoot>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-[#E7E1D8]/60">
+                        {computed.kfDoughRows.map((dr, i) => {
+                          const showGrp = i === 0 || computed.kfDoughRows[i - 1].group !== dr.group
+                          return (
+                            <Fragment key={`all-${dr.group}-${dr.dough}`}>
+                              {showGrp && (
+                                <tr className="bg-[#F5F0E8]/80">
+                                  <td colSpan={days.length + 2} className="py-1.5 px-4 text-[11px] font-bold text-amber-900">
+                                    {dr.group}
+                                  </td>
+                                </tr>
+                              )}
+                              <tr className="hover:bg-[#FAF8F5]/60">
+                                <td className="py-2 px-4 font-semibold text-stone-900">
+                                  {dr.dough}
+                                  {dr.unit && <span className="ml-1 text-[10px] text-stone-400">({dr.unit})</span>}
+                                </td>
+                                {dr.qtys.map((q, idx) => {
+                                  const diff = Math.round((q - dr.baseQtys[idx]) * 100) / 100
+                                  const chg = dr.changedDays[idx]
+                                  return (
+                                    <td
+                                      key={days[idx].iso}
+                                      className={`py-2 px-2.5 text-center tabular-nums font-semibold ${
+                                        chg ? 'bg-amber-50 text-amber-950 font-bold' : 'text-stone-700'
+                                      }`}
+                                    >
+                                      {q > 0 || chg ? fmtNum(q) : <span className="text-stone-300">—</span>}
+                                      {chg && (
+                                        <span className={`ml-1 text-[10px] ${diff > 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                          ({diff > 0 ? `+${fmtNum(diff)}` : fmtNum(diff)})
+                                        </span>
+                                      )}
+                                    </td>
+                                  )
+                                })}
+                                <td className="py-2 px-4 text-right font-bold text-amber-900 tabular-nums">
+                                  {fmtNum(dr.total)}
+                                </td>
+                              </tr>
+                            </Fragment>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  ) : (
+                    (() => {
+                      const dIdx = typeof kfDayTab === 'number' && kfDayTab < days.length ? kfDayTab : 0
+                      return (
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead className="sticky top-0 z-10">
+                            <tr className="bg-[#FAF8F5] border-b border-[#E7E1D8] text-stone-600">
+                              <th className="py-2.5 px-4 font-semibold">麵團項目</th>
+                              {sheet.shop_order.map((sc) => (
+                                <th key={sc} className="py-2 px-2.5 text-center font-semibold">
+                                  {sc}
+                                </th>
+                              ))}
+                              <th className="py-2.5 px-4 text-right font-bold text-amber-900">3/F 總計</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#E7E1D8]/60">
+                            {computed.kfDoughRows.map((dr, i) => {
+                              const showGrp = i === 0 || computed.kfDoughRows[i - 1].group !== dr.group
+                              const tot = dr.qtys[dIdx] ?? 0
+                              const totDiff = Math.round((tot - (dr.baseQtys[dIdx] ?? 0)) * 100) / 100
+                              const totChg = dr.changedDays[dIdx] ?? false
+                              return (
+                                <Fragment key={`day-${dr.group}-${dr.dough}`}>
+                                  {showGrp && (
+                                    <tr className="bg-[#F5F0E8]/80">
+                                      <td colSpan={sheet.shop_order.length + 2} className="py-1.5 px-4 text-[11px] font-bold text-amber-900">
+                                        {dr.group}
+                                      </td>
+                                    </tr>
+                                  )}
+                                  <tr className="hover:bg-[#FAF8F5]/60">
+                                    <td className="py-2 px-4 font-semibold text-stone-900">
+                                      {dr.dough}
+                                      {dr.unit && <span className="ml-1 text-[10px] text-stone-400">({dr.unit})</span>}
+                                    </td>
+                                    {sheet.shop_order.map((sc) => {
+                                      const v = dr.byShop[sc]?.[dIdx] ?? 0
+                                      const b = dr.byShopBase[sc]?.[dIdx] ?? 0
+                                      const chg = dr.byShopChanged[sc]?.[dIdx] ?? false
+                                      const diff = Math.round((v - b) * 100) / 100
+                                      return (
+                                        <td
+                                          key={sc}
+                                          className={`py-2 px-2.5 text-center tabular-nums font-semibold ${
+                                            chg ? 'bg-amber-50 text-amber-950 font-bold' : 'text-stone-700'
+                                          }`}
+                                        >
+                                          {v > 0 || chg ? fmtNum(v) : <span className="text-stone-300">—</span>}
+                                          {chg && (
+                                            <span className={`ml-1 text-[10px] ${diff > 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                              ({diff > 0 ? `+${fmtNum(diff)}` : fmtNum(diff)})
+                                            </span>
+                                          )}
+                                        </td>
+                                      )
+                                    })}
+                                    <td
+                                      className={`py-2 px-4 text-right font-bold tabular-nums ${
+                                        totChg ? 'bg-amber-100/70 text-amber-950' : 'text-amber-900'
+                                      }`}
+                                    >
+                                      {tot > 0 || totChg ? fmtNum(tot) : '—'}
+                                      {totChg && (
+                                        <span className={`ml-1 text-[10px] ${totDiff > 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                          ({totDiff > 0 ? `+${fmtNum(totDiff)}` : fmtNum(totDiff)})
+                                        </span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                </Fragment>
+                              )
+                            })}
+                          </tbody>
+                        </table>
+                      )
+                    })()
+                  )}
                 </div>
               </div>
             </div>

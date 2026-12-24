@@ -441,13 +441,15 @@ def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_pa
     kf_croissant = next(d for d in matrix["kitchen_3f"]["dough_rows"] if d["dough"] == "牛角")
     assert kf_croissant["changed_days"][0] is True
     assert kf_croissant["qtys"][0] == kf_croissant["base_qtys"][0] + 20
+    assert kf_croissant["by_shop"]["WC"][0] == 40
+    assert kf_croissant["by_shop_changed"]["WC"][0] is True
 
-    # 4. Export full PDF packet (exact 1 page per handout: 1 for 3/F + 1 per shop)
+    # 4. Export full PDF packet (for 2 days: 2 pages for 3/F dough per date + 1 page per shop)
     r_pdf = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "all"})
     assert r_pdf.status_code == 200
     assert r_pdf.headers["content-type"].startswith("application/pdf")
     assert r_pdf.content.startswith(b"%PDF-")
-    expected_pages = 1 + len(wb["shop_order"])
+    expected_pages = 2 + len(wb["shop_order"])
     assert f"/Count {expected_pages}".encode() in r_pdf.content
 
     r_pdf_wc = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "WC"})
@@ -459,9 +461,9 @@ def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_pa
     r_pdf_3f = client.post("/api/production-qty/special-plans/export-pdf", json={**payload, "scope": "3f"})
     assert r_pdf_3f.status_code == 200
     assert r_pdf_3f.content.startswith(b"%PDF-")
-    assert b"/Count 1" in r_pdf_3f.content
+    assert b"/Count 2" in r_pdf_3f.content
 
-    # 4b. Verify 14-day landscape PDF renders cleanly with emoji in note stripped safely
+    # 4b. Verify 14-day landscape PDF renders cleanly (1 summary page for 3/F + 1 per shop) with emoji stripped
     long_payload = {
         **payload,
         "start_date": "2026-12-20",
@@ -471,12 +473,13 @@ def test_special_production_plan_crud_3f_totals_pdf_and_xlsx(isolated_db, tmp_pa
     r_pdf_14 = client.post("/api/production-qty/special-plans/export-pdf", json={**long_payload, "scope": "all"})
     assert r_pdf_14.status_code == 200
     assert r_pdf_14.content.startswith(b"%PDF-")
+    assert f"/Count {1 + len(wb['shop_order'])}".encode() in r_pdf_14.content
 
-    # 5. Export multi-tab Excel (.xlsx) and verify 3F_總表 + all shop sheets exist
+    # 5. Export multi-tab Excel (.xlsx) and verify 3F_麵團數量表 + all shop sheets exist
     r_xlsx = client.post("/api/production-qty/special-plans/export-xlsx", json=payload)
     assert r_xlsx.status_code == 200
     wb_out = openpyxl.load_workbook(io.BytesIO(r_xlsx.content))
-    assert wb_out.sheetnames[0] == "3F_總表"
+    assert wb_out.sheetnames[0] == "3F_麵團數量表"
     assert "WC" in wb_out.sheetnames
     assert "TKS" in wb_out.sheetnames
     wb_out.close()

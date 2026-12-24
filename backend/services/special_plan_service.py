@@ -80,6 +80,24 @@ TEMPLATE_LABELS: dict[str, str] = {
 _DOW_ZH = ["一", "二", "三", "四", "五", "六", "日"]
 _DOW_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
+# Exact 6-group, 22-item 3/F 麵團數量表 structure matching live 分店熟包落貨表_v3
+DOUGH_GROUPS: list[tuple[str, list[str]]] = [
+    ("酥類", ["牛角", "朱酥", "楓糖吐司", "鳳梨丹麥"]),
+    ("甜麵", ["甜1200g", "紫色70g", "甜50g", "琥珀100g"]),
+    ("咸麵", ["咸110g", "咸80g", "咸70g", "咸50g", "松露 50g", "紫菜50g", "蝦籽50g"]),
+    ("吐司麵", ["吐100g", "抹茶150g"]),
+    ("布里歐", ["布70g", "布60g", "朱古力布里歐"]),
+    ("其他", ["藜麥米枕", "芝士霸王"]),
+]
+_CANONICAL_DOUGH_GROUP: dict[str, str] = {
+    d: grp for grp, items in DOUGH_GROUPS for d in items
+}
+_CHOC_BRIOCHE_WEIGHTS_G: dict[str, float] = {
+    "可可曲奇": 150.0,
+    "咖啡布里歐": 70.0,
+    "金莎榛子": 70.0,
+}
+
 _CJK_FONT_CANDIDATES = [
     # Linux (Noto CJK / WenQuanYi / Arphic / Droid)
     Path("/usr/share/fonts/opentype/noto/NotoSansTC-Regular.otf"),
@@ -383,12 +401,23 @@ def compute_special_plan_matrix(
     shop_order: list[str] = list(wb.get("shop_order") or [])
     shops_out: dict[str, dict[str, Any]] = {}
 
-    # 3/F Central Kitchen accumulators
+    # 3/F Central Kitchen accumulators (exact 麵團數量表 formulas per shop & date)
     kf_products: dict[str, dict[str, Any]] = {}
     kf_product_order: list[str] = []
-    kf_doughs: dict[str, dict[str, Any]] = {}
-    kf_dough_order: list[str] = []
+    # raw_dough_by_shop[dough_name][shop_code][day_idx] = (final, base)
+    raw_dough_final: dict[str, dict[str, list[float]]] = {}
+    raw_dough_base: dict[str, dict[str, list[float]]] = {}
+    choc_brioche_final: dict[str, list[float]] = {s: [0.0 for _ in days] for s in shop_order}
+    choc_brioche_base: dict[str, list[float]] = {s: [0.0 for _ in days] for s in shop_order}
+    extra_dough_names: list[str] = []
     kf_day_totals = [0.0 for _ in days]
+
+    def _ensure_dough_bucket(dname: str) -> None:
+        if dname not in raw_dough_final:
+            raw_dough_final[dname] = {s: [0.0 for _ in days] for s in shop_order}
+            raw_dough_base[dname] = {s: [0.0 for _ in days] for s in shop_order}
+            if dname not in _CANONICAL_DOUGH_GROUP and dname not in extra_dough_names:
+                extra_dough_names.append(dname)
 
     for sc in shop_order:
         sdata = (wb.get("shops") or {}).get(sc)
@@ -397,14 +426,12 @@ def compute_special_plan_matrix(
         shop_ov = ov_map.get(sc) if isinstance(ov_map.get(sc), dict) else {}
         shop_rows: list[dict[str, Any]] = []
         shop_day_totals = [0.0 for _ in days]
-        shop_doughs: dict[str, list[float]] = {}
-        shop_dough_order: list[str] = []
         changed_count = 0
 
         for prod in sdata.get("products") or []:
             sku = str(prod.get("sku") or "").strip()
             name = str(prod.get("name") or "").strip()
-            dough = str(prod.get("dough_name") or "").strip() or "其他"
+            dough = str(prod.get("dough_name") or "").strip()
             item_key = sku or name
             cells = prod.get("cells") or {}
 
@@ -443,22 +470,17 @@ def compute_special_plan_matrix(
                 shop_day_totals[idx] += final_num
                 kf_day_totals[idx] += final_num
 
-                if dough not in shop_doughs:
-                    shop_dough_order.append(dough)
-                    shop_doughs[dough] = [0.0 for _ in days]
-                shop_doughs[dough][idx] += final_num
+                if dough:
+                    _ensure_dough_bucket(dough)
+                    raw_dough_final[dough][sc][idx] += final_num
+                    raw_dough_base[dough][sc][idx] += base_num
 
-                if dough not in kf_doughs:
-                    kf_dough_order.append(dough)
-                    kf_doughs[dough] = {
-                        "dough": dough,
-                        "qtys": [0.0 for _ in days],
-                        "base_qtys": [0.0 for _ in days],
-                        "by_shop": {s: [0.0 for _ in days] for s in shop_order},
-                    }
-                kf_doughs[dough]["qtys"][idx] += final_num
-                kf_doughs[dough]["base_qtys"][idx] += base_num
-                kf_doughs[dough]["by_shop"][sc][idx] += final_num
+                # Exact Google Sheet R30 formula for 朱古力布里歐 (kg):
+                # (可可曲奇*150 + 咖啡布里歐*70 + 金莎榛子*70) / 1000
+                cb_w = _CHOC_BRIOCHE_WEIGHTS_G.get(name)
+                if cb_w:
+                    choc_brioche_final[sc][idx] += (final_num * cb_w) / 1000.0
+                    choc_brioche_base[sc][idx] += (base_num * cb_w) / 1000.0
 
                 if item_key not in kf_products:
                     kf_product_order.append(item_key)
@@ -495,15 +517,6 @@ def compute_special_plan_matrix(
             "day_totals": [round(x, 2) for x in shop_day_totals],
             "grand_total": round(sum(shop_day_totals), 2),
             "changed_count": changed_count,
-            "dough_rows": [
-                {
-                    "dough": dname,
-                    "qtys": [round(x, 2) for x in shop_doughs[dname]],
-                    "total": round(sum(shop_doughs[dname]), 2),
-                }
-                for dname in shop_dough_order
-                if sum(shop_doughs[dname]) > 0
-            ],
         }
 
     kf_product_rows = []
@@ -521,23 +534,74 @@ def compute_special_plan_matrix(
             }
         )
 
-    kf_dough_rows = []
-    for dname in kf_dough_order:
-        drow = kf_doughs[dname]
-        tot = sum(drow["qtys"])
-        if tot <= 0:
-            continue
-        kf_dough_rows.append(
-            {
-                "dough": dname,
-                "qtys": [round(x, 2) for x in drow["qtys"]],
-                "base_qtys": [round(x, 2) for x in drow["base_qtys"]],
-                "changed_days": [
-                    abs(drow["qtys"][i] - drow["base_qtys"][i]) > 1e-6 for i in range(len(days))
-                ],
-                "total": round(tot, 2),
-            }
-        )
+    # Build exact 6-group 3/F dough table matching live Google Sheet 麵團數量表
+    def _build_dough_entry(group_name: str, dname: str) -> dict[str, Any] | None:
+        by_shop: dict[str, list[float]] = {}
+        by_shop_base: dict[str, list[float]] = {}
+        by_shop_changed: dict[str, list[bool]] = {}
+        qtys = [0.0 for _ in days]
+        base_qtys = [0.0 for _ in days]
+        unit = ""
+
+        for sc in shop_order:
+            s_vals: list[float] = []
+            s_bases: list[float] = []
+            s_chgs: list[bool] = []
+            for idx in range(len(days)):
+                if dname == "朱古力布里歐" and any(
+                    choc_brioche_final[s][i] > 0 or choc_brioche_base[s][i] > 0
+                    for s in shop_order
+                    for i in range(len(days))
+                ):
+                    fv = round(choc_brioche_final[sc][idx], 1)
+                    bv = round(choc_brioche_base[sc][idx], 1)
+                    unit = "kg"
+                else:
+                    raw_f = (raw_dough_final.get(dname) or {}).get(sc, [0.0] * len(days))[idx]
+                    raw_b = (raw_dough_base.get(dname) or {}).get(sc, [0.0] * len(days))[idx]
+                    if dname == "甜1200g":
+                        fv = round(raw_f / 12.0, 2)
+                        bv = round(raw_b / 12.0, 2)
+                    else:
+                        fv = round(raw_f, 2)
+                        bv = round(raw_b, 2)
+                s_vals.append(fv)
+                s_bases.append(bv)
+                s_chgs.append(abs(fv - bv) > 1e-6)
+                qtys[idx] += fv
+                base_qtys[idx] += bv
+            by_shop[sc] = s_vals
+            by_shop_base[sc] = s_bases
+            by_shop_changed[sc] = s_chgs
+
+        qtys = [round(x, 2) for x in qtys]
+        base_qtys = [round(x, 2) for x in base_qtys]
+        tot = round(sum(qtys), 2)
+        if tot <= 0 and not any(abs(qtys[i] - base_qtys[i]) > 1e-6 for i in range(len(days))):
+            return None
+        return {
+            "group": group_name,
+            "dough": dname,
+            "unit": unit,
+            "qtys": qtys,
+            "base_qtys": base_qtys,
+            "changed_days": [abs(qtys[i] - base_qtys[i]) > 1e-6 for i in range(len(days))],
+            "by_shop": by_shop,
+            "by_shop_base": by_shop_base,
+            "by_shop_changed": by_shop_changed,
+            "total": tot,
+        }
+
+    kf_dough_rows: list[dict[str, Any]] = []
+    for grp, dlist in DOUGH_GROUPS:
+        for dname in dlist:
+            entry = _build_dough_entry(grp, dname)
+            if entry is not None:
+                kf_dough_rows.append(entry)
+    for dname in extra_dough_names:
+        entry = _build_dough_entry("其他", dname)
+        if entry is not None:
+            kf_dough_rows.append(entry)
 
     return {
         "start_date": d1.isoformat(),
@@ -596,7 +660,9 @@ def build_special_plan_pdf(
         else [s for s in matrix["shop_order"] if s.upper() == scope_clean]
     )
     include_3f = scope_clean in {"ALL", "3F"}
-    total_handouts = (1 if include_3f else 0) + sum(
+    kf_per_day_mode = n_days <= 4
+    kf_page_count = (n_days if kf_per_day_mode else 1) if include_3f else 0
+    total_handouts = kf_page_count + sum(
         1 for sc in target_shops if matrix["shops"].get(sc)
     )
     handout_idx = 0
@@ -654,52 +720,116 @@ def build_special_plan_pdf(
         font_sz = min(max_font, max(5.6, row_h * 1.55))
         return header_h, row_h, font_sz
 
-    # 1. 3/F Central Kitchen — Page 1: 全線熟包生產總數表 (standalone 1-page handout)
+    # 1. 3/F Central Kitchen — Dough Production Sheets ONLY (exact 6-group 22-item 麵團數量表)
     if include_3f:
         kf = matrix["kitchen_3f"]
-        _draw_page_header(
-            "3/F 廚房 — 全線熟包生產總數表",
-            f"全線 {len(matrix['shop_order'])} 店合計：{_fmt_qty(kf['grand_total'])} 件（* = 特別日臨時調整）",
-        )
-        prod_rows = kf["product_rows"]
-        hdr_h, row_h, fsz = _fit_row_metrics(len(prod_rows), has_footer_note=True)
-        sku_w = 15.0
-        day_w_prod = min(26.0, max(12.0, (page_w - sku_w - total_w - 50.0) / max(n_days, 1)))
-        name_w = max(36.0, page_w - sku_w - total_w - (day_w_prod * n_days))
+        dough_rows = kf["dough_rows"]
+        shops_list = list(matrix["shop_order"])
 
-        pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(8.2, fsz + 0.3))
-        pdf.cell(sku_w, hdr_h, "SKU", border=1, fill=True)
-        pdf.cell(name_w, hdr_h, "項目", border=1, fill=True)
-        for d in days:
-            lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
-            pdf.cell(day_w_prod, hdr_h, lbl, border=1, align="C", fill=True)
-        pdf.cell(total_w, hdr_h, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+        # Count grouped lines (data rows + distinct group headers)
+        group_names_seen: list[str] = []
+        for dr in dough_rows:
+            if dr["group"] not in group_names_seen:
+                group_names_seen.append(dr["group"])
+        total_visual_rows = len(dough_rows) + len(group_names_seen)
 
-        for pr in prod_rows:
-            pdf.set_font(font_family, "", fsz)
-            pdf.cell(sku_w, row_h, _pdf_safe_text(pr["sku"], 8), border=1)
-            pdf.cell(name_w, row_h, _pdf_safe_text(pr["name"], 30), border=1)
-            for idx, q in enumerate(pr["qtys"]):
-                if pr["changed_days"][idx]:
-                    pdf.set_fill_color(254, 243, 199)
-                    pdf.cell(day_w_prod, row_h, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
-                else:
-                    pdf.cell(day_w_prod, row_h, _fmt_qty(q) if q > 0 else "-", border=1, align="C")
-            pdf.cell(total_w, row_h, _fmt_qty(pr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+        if kf_per_day_mode:
+            # 1 clean A4 page per date showing WC | HKU | JD | TW | TKS | 3/F 總計
+            for d_idx, d in enumerate(days):
+                hol_tag = f"（紅日：{d['holiday']}）" if d["holiday"] else ""
+                _draw_page_header(
+                    f"3/F 麵團數量表 — {d['short_date']} ({d['dow_label']}){hol_tag}",
+                    f"各分店明細及 3/F 總計（* = 特別日臨時調整）",
+                )
+                hdr_h, row_h, fsz = _fit_row_metrics(total_visual_rows, has_footer_note=True)
+                name_w = min(54.0, max(36.0, page_w * 0.28))
+                tot_w = 22.0
+                shop_w = (page_w - name_w - tot_w) / max(len(shops_list), 1)
 
-        pdf.set_fill_color(245, 240, 232)
-        pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
-        pdf.cell(sku_w + name_w, hdr_h, "全線每日總件數", border=1, fill=True)
-        for dtot in kf["day_totals"]:
-            pdf.cell(day_w_prod, hdr_h, _fmt_qty(dtot), border=1, align="C", fill=True)
-        pdf.cell(total_w, hdr_h, _fmt_qty(kf["grand_total"]), border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+                pdf.set_fill_color(245, 240, 232)
+                pdf.set_font(font_family, "", min(8.8, fsz + 0.4))
+                pdf.cell(name_w, hdr_h, "麵團項目", border=1, fill=True)
+                for sc in shops_list:
+                    pdf.cell(shop_w, hdr_h, sc, border=1, align="C", fill=True)
+                pdf.cell(tot_w, hdr_h, "3/F 總計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
 
-        pdf.ln(1.2)
-        pdf.set_font(font_family, "", 7.0)
-        pdf.set_text_color(110, 100, 90)
-        pdf.cell(page_w, 4.2, "備註：黃底及 * 號代表此特別日臨時調整數量（不影響常規每週落貨表）。", new_x="LMARGIN", new_y="NEXT")
-        pdf.set_text_color(20, 20, 20)
+                cur_grp = None
+                for dr in dough_rows:
+                    if dr["group"] != cur_grp:
+                        cur_grp = dr["group"]
+                        pdf.set_fill_color(240, 236, 229)
+                        pdf.set_font(font_family, "", min(8.5, fsz + 0.2))
+                        pdf.set_text_color(120, 53, 15)
+                        pdf.cell(page_w, row_h, f"  {cur_grp}", border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+                        pdf.set_text_color(20, 20, 20)
+
+                    pdf.set_font(font_family, "", fsz)
+                    lbl = f"{dr['dough']} ({dr['unit']})" if dr.get("unit") else dr["dough"]
+                    pdf.cell(name_w, row_h, _pdf_safe_text(lbl, 22), border=1)
+                    for sc in shops_list:
+                        v = (dr["by_shop"].get(sc) or [0.0] * n_days)[d_idx]
+                        chg = (dr["by_shop_changed"].get(sc) or [False] * n_days)[d_idx]
+                        if chg:
+                            pdf.set_fill_color(254, 243, 199)
+                            pdf.cell(shop_w, row_h, f"{_fmt_qty(v)}*", border=1, align="C", fill=True)
+                        else:
+                            pdf.cell(shop_w, row_h, _fmt_qty(v) if v > 0 else "-", border=1, align="C")
+                    day_tot = dr["qtys"][d_idx]
+                    if dr["changed_days"][d_idx]:
+                        pdf.set_fill_color(254, 243, 199)
+                        pdf.cell(tot_w, row_h, f"{_fmt_qty(day_tot)}*", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+                    else:
+                        pdf.cell(tot_w, row_h, _fmt_qty(day_tot) if day_tot > 0 else "-", border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+
+                pdf.ln(1.5)
+                pdf.set_font(font_family, "", 7.2)
+                pdf.set_text_color(110, 100, 90)
+                pdf.cell(page_w, 4.5, "備註：甜1200g 已按原表 ÷12 換算；朱古力布里歐單位為 kg。黃底及 * 號為特別日臨時調整。", new_x="LMARGIN", new_y="NEXT")
+                pdf.set_text_color(20, 20, 20)
+        else:
+            # 5..14 days -> single compact A4 summary across all dates
+            _draw_page_header(
+                "3/F 麵團數量總表（全線 5 店合計）",
+                f"共 {n_days} 日（* = 特別日臨時調整）",
+            )
+            hdr_h, row_h, fsz = _fit_row_metrics(total_visual_rows, has_footer_note=True)
+            name_w = min(46.0, max(30.0, page_w * 0.22))
+            day_w = (page_w - name_w - total_w) / max(n_days, 1)
+
+            pdf.set_fill_color(245, 240, 232)
+            pdf.set_font(font_family, "", min(8.2, fsz + 0.2))
+            pdf.cell(name_w, hdr_h, "麵團項目", border=1, fill=True)
+            for d in days:
+                lbl = f"{d['short_date']}({d['dow_label']})" if n_days <= 9 else d["short_date"]
+                pdf.cell(day_w, hdr_h, lbl, border=1, align="C", fill=True)
+            pdf.cell(total_w, hdr_h, "合計", border=1, align="R", fill=True, new_x="LMARGIN", new_y="NEXT")
+
+            cur_grp = None
+            for dr in dough_rows:
+                if dr["group"] != cur_grp:
+                    cur_grp = dr["group"]
+                    pdf.set_fill_color(240, 236, 229)
+                    pdf.set_font(font_family, "", min(8.0, fsz + 0.1))
+                    pdf.set_text_color(120, 53, 15)
+                    pdf.cell(page_w, row_h, f"  {cur_grp}", border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+                    pdf.set_text_color(20, 20, 20)
+
+                pdf.set_font(font_family, "", fsz)
+                lbl = f"{dr['dough']}({dr['unit']})" if dr.get("unit") else dr["dough"]
+                pdf.cell(name_w, row_h, _pdf_safe_text(lbl, 20), border=1)
+                for idx, q in enumerate(dr["qtys"]):
+                    if dr["changed_days"][idx]:
+                        pdf.set_fill_color(254, 243, 199)
+                        pdf.cell(day_w, row_h, f"{_fmt_qty(q)}*", border=1, align="C", fill=True)
+                    else:
+                        pdf.cell(day_w, row_h, _fmt_qty(q) if q > 0 else "-", border=1, align="C")
+                pdf.cell(total_w, row_h, _fmt_qty(dr["total"]), border=1, align="R", new_x="LMARGIN", new_y="NEXT")
+
+            pdf.ln(1.2)
+            pdf.set_font(font_family, "", 7.0)
+            pdf.set_text_color(110, 100, 90)
+            pdf.cell(page_w, 4.2, "備註：甜1200g 已按原表 ÷12 換算；朱古力布里歐單位為 kg。黃底及 * 號為特別日臨時調整。", new_x="LMARGIN", new_y="NEXT")
+            pdf.set_text_color(20, 20, 20)
 
     # 2. Dedicated Single-Page Handout per Retail Shop (SKU | 項目 | Dates | 合計 — no 麵團 column)
     for sc in target_shops:
@@ -794,67 +924,82 @@ def build_special_plan_xlsx(
         ws.page_setup.fitToWidth = 1
         ws.page_setup.fitToHeight = 1
 
-    # Tab 1: 3F_總表
+    # Tab 1: 3F_麵團數量表 (exact per-date shop breakdown + 3/F total with SUM formulas)
     ws3 = wb.active
-    ws3.title = "3F_總表"
+    ws3.title = "3F_麵團數量表"
     _style_sheet_print(ws3)
-    total_cols_3f = 2 + n_days + 1
+    shops_list = list(matrix["shop_order"])
+    total_cols_3f = 1 + len(shops_list) + 1
     ws3.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols_3f)
-    c1 = ws3.cell(1, 1, f"3/F 廚房總表 — {clean_title} ({company_name})")
+    c1 = ws3.cell(1, 1, f"3/F 麵團數量表 — {clean_title} ({company_name})")
     c1.fill = hdr_fill
     c1.font = hdr_font
     ws3.row_dimensions[1].height = 24
 
-    ws3.cell(2, 1, f"日期：{date_range_str}" + (f"   |   特別指示：{note.strip()}" if note.strip() else ""))
+    ws3.cell(
+        2,
+        1,
+        f"日期：{date_range_str}（甜1200g 已 ÷12；朱古力布里歐為 kg）"
+        + (f"   |   特別指示：{note.strip()}" if note.strip() else ""),
+    )
     ws3.cell(2, 1).font = Font(italic=True, color="78350F", size=10)
 
+    grp_fill = PatternFill("solid", fgColor="EFECE6")
     r = 4
-    headers_p = ["SKU", "項目", *[f"{d['short_date']} ({d['dow_label']})" for d in days], "合計"]
-    for c_idx, h in enumerate(headers_p, start=1):
-        hc = ws3.cell(r, c_idx, h)
-        hc.font = th_font
-        hc.fill = sub_fill
-        hc.border = border
-        if c_idx >= 3:
-            hc.alignment = Alignment(horizontal="center")
-    r += 1
-    start_prod_r = r
-    for pr in matrix["kitchen_3f"]["product_rows"]:
-        ws3.cell(r, 1, pr["sku"]).border = border
-        ws3.cell(r, 2, pr["name"]).border = border
-        for idx, q in enumerate(pr["qtys"]):
-            c = ws3.cell(r, 3 + idx, q)
-            c.alignment = Alignment(horizontal="center")
-            c.border = border
-            if pr["changed_days"][idx]:
-                c.fill = chg_fill
-                c.font = bold_font
-        scol = get_column_letter(3)
-        ecol = get_column_letter(2 + n_days)
-        tc = ws3.cell(r, 3 + n_days, f"=SUM({scol}{r}:{ecol}{r})")
-        tc.font = bold_font
-        tc.alignment = Alignment(horizontal="right")
-        tc.border = border
+    for d_idx, d in enumerate(days):
+        hol_str = f" · 紅日({d['holiday']})" if d["holiday"] else ""
+        ws3.merge_cells(start_row=r, start_column=1, end_row=r, end_column=total_cols_3f)
+        dc = ws3.cell(r, 1, f"{d['iso']} ({d['dow_label']}){hol_str} — 3/F 麵團數量表")
+        dc.font = Font(bold=True, color="92400E", size=10.5)
         r += 1
 
-    if r > start_prod_r:
-        ws3.cell(r, 1, "每日合計").font = bold_font
-        for c_idx in range(1, 3):
-            ws3.cell(r, c_idx).fill = sub_fill
-            ws3.cell(r, c_idx).border = border
-        for idx in range(n_days + 1):
-            col = 3 + idx
-            col_l = get_column_letter(col)
-            tc = ws3.cell(r, col, f"=SUM({col_l}{start_prod_r}:{col_l}{r - 1})")
-            tc.font = bold_font
-            tc.fill = sub_fill
-            tc.alignment = Alignment(horizontal="center")
-            tc.border = border
+        headers_d = ["麵團項目", *shops_list, "3/F 總計"]
+        for c_idx, h in enumerate(headers_d, start=1):
+            hc = ws3.cell(r, c_idx, h)
+            hc.font = th_font
+            hc.fill = sub_fill
+            hc.border = border
+            if c_idx >= 2:
+                hc.alignment = Alignment(horizontal="center")
+        r += 1
 
-    ws3.column_dimensions["A"].width = 12
-    ws3.column_dimensions["B"].width = 28
-    for idx in range(n_days + 1):
-        ws3.column_dimensions[get_column_letter(3 + idx)].width = 12
+        cur_grp = None
+        for dr in matrix["kitchen_3f"]["dough_rows"]:
+            if dr["group"] != cur_grp:
+                cur_grp = dr["group"]
+                ws3.merge_cells(start_row=r, start_column=1, end_row=r, end_column=total_cols_3f)
+                gc = ws3.cell(r, 1, cur_grp)
+                gc.font = Font(bold=True, color="78350F", size=9.5)
+                gc.fill = grp_fill
+                for ci in range(1, total_cols_3f + 1):
+                    ws3.cell(r, ci).border = border
+                r += 1
+
+            lbl = f"{dr['dough']} ({dr['unit']})" if dr.get("unit") else dr["dough"]
+            ws3.cell(r, 1, lbl).border = border
+            for s_idx, sc in enumerate(shops_list):
+                v = (dr["by_shop"].get(sc) or [0.0] * n_days)[d_idx]
+                chg = (dr["by_shop_changed"].get(sc) or [False] * n_days)[d_idx]
+                c = ws3.cell(r, 2 + s_idx, v)
+                c.alignment = Alignment(horizontal="center")
+                c.border = border
+                if chg:
+                    c.fill = chg_fill
+                    c.font = bold_font
+            scol = get_column_letter(2)
+            ecol = get_column_letter(1 + len(shops_list))
+            tc = ws3.cell(r, total_cols_3f, f"=SUM({scol}{r}:{ecol}{r})")
+            tc.font = bold_font
+            tc.alignment = Alignment(horizontal="right")
+            tc.border = border
+            if dr["changed_days"][d_idx]:
+                tc.fill = chg_fill
+            r += 1
+        r += 1
+
+    ws3.column_dimensions["A"].width = 22
+    for idx in range(len(shops_list) + 1):
+        ws3.column_dimensions[get_column_letter(2 + idx)].width = 12
 
     # Tabs 2..6: One tab per shop
     for sc in matrix["shop_order"]:
