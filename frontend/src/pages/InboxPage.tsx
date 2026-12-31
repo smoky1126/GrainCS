@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BookOpen,
@@ -34,16 +35,33 @@ type MobilePane = 'list' | 'chat' | 'orders'
 export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
   const qc = useQueryClient()
   const toast = useToast()
+  const [searchParams, setSearchParams] = useSearchParams()
   const isAdmin = userRole === 'admin'
+
+  const initialThreadParam = Number(searchParams.get('thread') || '') || null
 
   // Filters & active selection
   const [channelFilter, setChannelFilter] = useState('all')
-  const [statusFilter, setStatusFilter] = useState('open')
+  const [statusFilter, setStatusFilter] = useState(initialThreadParam ? 'all' : 'open')
   const [proofOnly, setProofOnly] = useState(false)
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
   const [searchQ, setSearchQ] = useState('')
-  const [selectedId, setSelectedId] = useState<number | null>(null)
-  const [mobilePane, setMobilePane] = useState<MobilePane>('list')
+  const [selectedId, setSelectedId] = useState<number | null>(initialThreadParam)
+  const [mobilePane, setMobilePane] = useState<MobilePane>(initialThreadParam ? 'chat' : 'list')
+
+  useEffect(() => {
+    const raw = searchParams.get('thread')
+    if (!raw) return
+    const parsed = Number(raw)
+    if (parsed > 0) {
+      setSelectedId(parsed)
+      setStatusFilter('all')
+      setMobilePane('chat')
+      const next = new URLSearchParams(searchParams)
+      next.delete('thread')
+      setSearchParams(next, { replace: true })
+    }
+  }, [searchParams, setSearchParams])
 
   // Per-thread draft preservation & composer state
   const [draftsByThread, setDraftsByThread] = useState<Record<number, string>>({})
@@ -339,10 +357,14 @@ export function InboxPage({ onSelectOrder, userRole }: InboxPageProps) {
   }
 
   const handleAnalyzeAttachment = async (att: InboxAttachment, attKey: string) => {
-    if (!att.message_id || !att.attachment_id) return
+    const hasGmail = Boolean(att.message_id && att.attachment_id)
+    const hasCached = Boolean(att.cached_file)
+    if (!hasGmail && !hasCached) return
     setAnalyzingAttKey(attKey)
     try {
-      const res = await api.analyzePaymentProofAttachment(att.message_id, att.attachment_id, att.mime_type)
+      const res = hasGmail
+        ? await api.analyzePaymentProofAttachment(att.message_id!, att.attachment_id!, att.mime_type)
+        : await api.analyzeCachedMediaAttachment(att.cached_file!, att.mime_type)
       if (res.analyzed && res.result) {
         setProofAnalysis(res.result)
         toast.success('已完成入數截圖金額識別')

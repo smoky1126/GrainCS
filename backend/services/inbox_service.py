@@ -569,6 +569,18 @@ def upsert_inbound_message(
         limit=3,
     )
     matched_order_id = matched[0]["shopify_order_id"] if matched else ""
+    # If a customer with a PENDING (unpaid) order sends a photo or PDF (even without typing "入數"),
+    # automatically flag it as a potential payment proof and link it to that pending order.
+    if not is_proof and matched and any(
+        str(m.get("payment_status") or "").upper() == "PENDING" for m in matched
+    ):
+        has_visual = any(
+            str(a.get("mime_type") or "").startswith("image/")
+            or str(a.get("mime_type") or "") == "application/pdf"
+            for a in atts
+        )
+        if has_visual:
+            is_proof = True
     shopify_fallback_name = ""
     if _is_phone_like_name(final_name) and matched and matched[0].get("customer_name"):
         cand_name = str(matched[0]["customer_name"]).strip()
@@ -739,12 +751,14 @@ def record_outbound_message(
     actor_email: str,
     actor_name: str,
     external_message_id: str = "",
+    attachments: list[dict[str, Any]] | None = None,
     ai_draft_used: bool = False,
     resolve_thread: bool = False,
     created_at: str | None = None,
     log_audit_entry: bool = True,
 ) -> dict[str, Any]:
     now = created_at or utc_now_iso()
+    atts = attachments or []
     preview = re.sub(r"\s+", " ", body_text.strip())[:140]
     with get_conn() as conn:
         if external_message_id:
@@ -759,7 +773,7 @@ def record_outbound_message(
             INSERT INTO inbox_messages (
                 thread_id, external_message_id, direction, sender_name, sender_address,
                 body_text, attachments_json, ai_draft_used, sent_by, created_at
-            ) VALUES (?, ?, 'out', ?, ?, ?, '[]', ?, ?, ?)
+            ) VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 thread_id,
@@ -767,6 +781,7 @@ def record_outbound_message(
                 actor_name,
                 actor_email,
                 body_text.strip(),
+                json.dumps(atts, ensure_ascii=False),
                 1 if ai_draft_used else 0,
                 actor_email,
                 now,

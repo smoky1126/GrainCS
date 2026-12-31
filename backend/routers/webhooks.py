@@ -13,6 +13,7 @@ from backend.db import get_conn, get_sku_map, log_sync, upsert_order, utc_now_is
 from backend.services.ai_copilot import prepare_thread_ai_draft
 from backend.services.gemini_client import gemini_is_configured
 from backend.services.google_sync import upsert_order_to_appsheet_google_sheet, upsert_order_to_gcal
+from backend.services.media_cache import cache_message_attachments
 from backend.services.meta_service import (
     enrich_meta_thread_names,
     ingest_meta_webhook_payload,
@@ -144,12 +145,19 @@ async def meta_webhook_ingest(
     res = await asyncio.to_thread(ingest_meta_webhook_payload, payload)
     live_tids = res.pop("live_thread_ids", []) or []
     sender_lookups = res.pop("sender_lookups", []) or []
+    media_mids = res.pop("media_message_ids", []) or []
 
-    if (live_tids or sender_lookups) and (settings.meta_page_access_token or gemini_is_configured(settings)):
+    if live_tids or sender_lookups or media_mids:
         async def _post_meta_bg(
             tids: list[int],
             lookups: list[tuple[int, str, str]],
+            mids: list[int],
         ) -> None:
+            for mid in mids[:10]:
+                try:
+                    await cache_message_attachments(mid, settings)
+                except Exception:
+                    pass
             if lookups and settings.meta_page_access_token:
                 try:
                     await enrich_meta_thread_names(settings, lookups)
@@ -162,7 +170,7 @@ async def meta_webhook_ingest(
                     except Exception:
                         pass
 
-        asyncio.create_task(_post_meta_bg(live_tids, sender_lookups))
+        asyncio.create_task(_post_meta_bg(live_tids, sender_lookups, media_mids))
 
     with get_conn() as conn:
         log_sync(
@@ -195,18 +203,28 @@ async def ycloud_whatsapp_webhook(
         raise HTTPException(status_code=400, detail="Malformed JSON payload") from exc
 
     res = await asyncio.to_thread(ingest_ycloud_webhook_payload, payload, settings)
-    # Pre-generate an AI reply draft in the background for live inbound WhatsApp messages
-    # (human-check before send — NEVER auto-sends, and never runs on historical smb.history backfill!)
+    # Cache incoming/echoed WhatsApp media locally immediately so signed YCloud URLs never expire,
+    # and pre-generate an AI reply draft in the background for live inbound messages.
     live_tids = res.pop("live_thread_ids", []) or []
-    if live_tids and res["event_type"] == "whatsapp.inbound_message.received" and gemini_is_configured(settings):
-        async def _pre_draft_bg(tids: list[int]) -> None:
-            for tid in tids[:3]:
+    media_mids = res.pop("media_message_ids", []) or []
+    should_draft = bool(
+        live_tids and res["event_type"] == "whatsapp.inbound_message.received" and gemini_is_configured(settings)
+    )
+    if media_mids or should_draft:
+        async def _post_ycloud_bg(mids: list[int], tids: list[int], run_draft: bool) -> None:
+            for mid in mids[:15]:
                 try:
-                    await prepare_thread_ai_draft(settings, tid, tone="standard")
+                    await cache_message_attachments(mid, settings)
                 except Exception:
                     pass
+            if run_draft:
+                for tid in tids[:3]:
+                    try:
+                        await prepare_thread_ai_draft(settings, tid, tone="standard")
+                    except Exception:
+                        pass
 
-        asyncio.create_task(_pre_draft_bg(live_tids))
+        asyncio.create_task(_post_ycloud_bg(media_mids, live_tids, should_draft))
 
     # Avoid flooding sync_log with hundreds of individual smb.history backfill events
     if res["event_type"] != "whatsapp.smb.history" or res["history_learned"] > 0:

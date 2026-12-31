@@ -19,6 +19,7 @@ from backend.services.google_sync import (
     sync_working_file_overrides_from_sheet,
     upsert_order_to_appsheet_google_sheet,
 )
+from backend.services.media_cache import backfill_recent_remote_media, prune_old_media
 from backend.services.ops_watchdog import run_ops_watchdog
 from backend.services.shopify_client import ShopifyClient, enrich_missing_order_creators
 from backend.services.zapiet_parser import parse_shopify_webhook_order
@@ -174,12 +175,22 @@ async def run_sync() -> dict[str, int]:
                 with get_conn() as conn:
                     log_sync(conn, "ops_watchdog", "error", 0, f"scheduled: {str(exc)[:180]}")
 
+    # Safety net: cache any uncached recent WhatsApp/Meta media links before they expire
+    media_cached = 0
+    try:
+        mc_res = await backfill_recent_remote_media(settings, limit=25)
+        media_cached = int(mc_res.get("cached") or 0)
+        prune_old_media(settings)
+    except Exception:
+        media_cached = 0
+
     return {
         "reconciled": count,
         "creators_enriched": creators_enriched,
         "mirrored": mirrored,
         "working_file_overrides": wf_synced,
         "gmail_synced": gmail_synced,
+        "media_cached": media_cached,
         "watchdog_ran": watchdog_ran,
     }
 

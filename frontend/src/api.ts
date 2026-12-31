@@ -5,6 +5,7 @@ import type {
   ForecastMetaResponse,
   ForecastRule,
   ForecastRunResponse,
+  GrainErpSyncResponse,
   InboxMetaResponse,
   InboxThreadDetailResponse,
   InboxThreadsResponse,
@@ -246,6 +247,12 @@ export const api = {
     apiFetch<{ status: string }>('/api/m18/status', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  syncM18ToGrainErp: (targetDate: string, includeDriveLive = true) =>
+    apiFetch<GrainErpSyncResponse>('/api/m18/sync-erp', {
+      method: 'POST',
+      body: JSON.stringify({ target_date: targetDate, include_drive_live: includeDriveLive }),
     }),
 
   // ---------- Phase 2: Module 4 (Forecast Studio) ----------
@@ -513,6 +520,12 @@ export const api = {
       `/api/inbox/attachments/${encodeURIComponent(messageId)}/${encodeURIComponent(
         attachmentId,
       )}/analyze?mime_type=${encodeURIComponent(mimeType)}`,
+      { method: 'POST' },
+    ),
+
+  analyzeCachedMediaAttachment: (filename: string, mimeType: string) =>
+    apiFetch<{ analyzed: boolean; detail?: string; result?: Record<string, unknown> }>(
+      `/api/inbox/media/${encodeURIComponent(filename)}/analyze?mime_type=${encodeURIComponent(mimeType)}`,
       { method: 'POST' },
     ),
 

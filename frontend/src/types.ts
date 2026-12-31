@@ -124,6 +124,7 @@ export interface LinkedInboxMessage {
   direction: 'in' | 'out' | string
   sender_name: string
   body_text: string
+  attachments?: InboxAttachment[]
   created_at: string
 }
 
@@ -134,6 +135,7 @@ export interface LinkedInboxThread {
   customer_name: string
   last_message_at: string
   last_message_preview: string
+  media_count?: number
   messages: LinkedInboxMessage[]
 }
 
@@ -254,6 +256,7 @@ export interface M18MatrixResponse {
   drive_ready: boolean
   drive_error: string
   m18_portal_url: string
+  grainerp_ready?: boolean
   shops: { code: string; label: string }[]
   categories: { code: string; label: string }[]
   summary: {
@@ -267,6 +270,26 @@ export interface M18MatrixResponse {
     total_sales: number
   }
   cells: M18MatrixCell[]
+}
+
+export interface GrainErpSyncResponse {
+  ok: boolean
+  close_date: string
+  data_origin: string
+  lines_sent: number
+  summary: {
+    shops: string[]
+    line_count: number
+    total_sold: number
+    total_wastage: number
+    total_sales_hkd: number
+  }
+  erp_response: {
+    id: number
+    close_date: string
+    total_net_sales_hkd: number
+    variance_hkd: number
+  }
 }
 
 // ---------- Phase 2: Module 4 (Production Forecast Studio) ----------
@@ -539,6 +562,9 @@ export interface InboxAttachment {
   attachment_id?: string
   media_id?: string
   url?: string
+  source_url?: string
+  cached_file?: string
+  expired?: boolean
   filename: string
   mime_type: string
   size?: number

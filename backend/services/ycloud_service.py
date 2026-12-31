@@ -123,7 +123,14 @@ def _extract_ycloud_msg_body_and_attachments(msg: dict[str, Any]) -> tuple[str, 
         media = msg.get(mtype) or {}
         caption = str(media.get("caption") or "").strip()
         link = str(media.get("link") or "").strip()
-        mime = str(media.get("mime_type") or media.get("mimeType") or f"{mtype}/jpeg")
+        default_mime = {
+            "image": "image/jpeg",
+            "sticker": "image/webp",
+            "audio": "audio/ogg",
+            "video": "video/mp4",
+            "document": "application/pdf",
+        }.get(mtype, "application/octet-stream")
+        mime = str(media.get("mime_type") or media.get("mimeType") or default_mime)
         fname = str(media.get("filename") or f"whatsapp_{mtype}")
         if link or media.get("id"):
             atts.append(
@@ -135,7 +142,7 @@ def _extract_ycloud_msg_body_and_attachments(msg: dict[str, Any]) -> tuple[str, 
                 }
             )
         if mtype == "audio":
-            return "[語音訊息 — 請於 WhatsApp 手機 App 收聽]", atts
+            return ("[語音訊息]" if atts else "[語音訊息 — 請於 WhatsApp 手機 App 收聽]"), atts
         label = {"image": "[圖片]", "document": f"[檔案: {fname}]", "video": "[影片]", "sticker": "[貼圖]"}.get(
             mtype, f"[{mtype}]"
         )
@@ -216,28 +223,32 @@ def _record_phone_echo(
     customer_name: str,
     external_message_id: str,
     body_text: str,
+    attachments: list[dict[str, Any]] | None = None,
     created_at: str | None = None,
     learn_style: bool = False,
     resolve_if_old: bool = False,
 ) -> dict[str, Any]:
     """Ensure thread exists for customer_wa_id and append a phone-sent outbound echo idempotently."""
     clean_digits = re.sub(r"\D", "", customer_wa_id or "")
-    if not clean_digits or not body_text.strip():
+    if not clean_digits or (not body_text.strip() and not attachments):
         return {"recorded": False}
     ext_thread = f"wa_{clean_digits}"
     phone_disp = normalize_hk_phone(clean_digits)
     now = created_at or utc_now_iso()
     is_old = resolve_if_old and _is_older_than_days(now, days=7)
     saved_contact = lookup_saved_contact(clean_digits)
+    matched = find_matching_orders(customer_phone=phone_disp, text=body_text, limit=1)
+    matched_oid = matched[0]["shopify_order_id"] if matched else ""
     resolved_cust_name = (
         (saved_contact["display_name"] if saved_contact else "")
         or customer_name
+        or (str(matched[0].get("customer_name") or "").strip() if matched else "")
         or phone_disp
     )
 
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT id FROM inbox_threads WHERE channel = 'whatsapp' AND external_thread_id = ?",
+            "SELECT id, matched_order_id FROM inbox_threads WHERE channel = 'whatsapp' AND external_thread_id = ?",
             (ext_thread,),
         ).fetchone()
         if not row:
@@ -248,7 +259,7 @@ def _record_phone_echo(
                     customer_name, customer_email, customer_phone, customer_handle,
                     status, is_payment_proof, matched_order_id, unread_count,
                     last_message_preview, last_message_at, last_inbound_at, created_at, updated_at
-                ) VALUES ('whatsapp', ?, 'WhatsApp', '', ?, '', ?, ?, ?, 0, '', 0, ?, ?, '', ?, ?)
+                ) VALUES ('whatsapp', ?, 'WhatsApp', '', ?, '', ?, ?, ?, 0, ?, 0, ?, ?, '', ?, ?)
                 """,
                 (
                     ext_thread,
@@ -256,6 +267,7 @@ def _record_phone_echo(
                     phone_disp,
                     _normalize_e164(clean_digits),
                     "resolved" if is_old else "pending",
+                    matched_oid,
                     f"手機回覆：{body_text[:120]}",
                     now,
                     now,
@@ -265,6 +277,11 @@ def _record_phone_echo(
             thread_id = int(cur.lastrowid)
         else:
             thread_id = int(row["id"])
+            if matched_oid and not str(row["matched_order_id"] or "").strip():
+                conn.execute(
+                    "UPDATE inbox_threads SET matched_order_id = ? WHERE id = ?",
+                    (matched_oid, thread_id),
+                )
             if external_message_id:
                 dup = conn.execute(
                     "SELECT id FROM inbox_messages WHERE thread_id = ? AND external_message_id = ?",
@@ -273,12 +290,13 @@ def _record_phone_echo(
                 if dup:
                     return {"recorded": False, "duplicate": True, "thread_id": thread_id}
 
-    record_outbound_message(
+    saved_msg = record_outbound_message(
         thread_id=thread_id,
         body_text=body_text,
         actor_email="whatsapp-app@coexistence",
         actor_name="WhatsApp 手機 App",
         external_message_id=external_message_id,
+        attachments=attachments,
         ai_draft_used=False,
         resolve_thread=is_old,
         created_at=now,
@@ -294,7 +312,7 @@ def _record_phone_echo(
             language="zh" if has_cjk else "en",
         )
 
-    return {"recorded": True, "thread_id": thread_id}
+    return {"recorded": True, "thread_id": thread_id, "message_id": int(saved_msg["id"])}
 
 
 def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings) -> dict[str, Any]:
@@ -304,6 +322,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
     echoes = 0
     history_learned = 0
     live_thread_ids: list[int] = []
+    media_message_ids: list[int] = []
 
     if ev_type == "whatsapp.inbound_message.received":
         msg = payload.get("whatsappInboundMessage") or {}
@@ -331,6 +350,8 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                 ingested += 1
                 if res.get("thread_id"):
                     live_thread_ids.append(int(res["thread_id"]))
+                if atts and res.get("message_id"):
+                    media_message_ids.append(int(res["message_id"]))
 
     elif ev_type in {"whatsapp.smb.message.echoes", "smb_message_echoes", "whatsapp.smb.message.created"}:
         # Handle either single whatsappMessage or list of message_echoes
@@ -344,17 +365,20 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
 
         for msg in items:
             to_num = str(msg.get("to") or "").strip()
-            body, _ = _extract_ycloud_msg_body_and_attachments(msg)
+            body, atts = _extract_ycloud_msg_body_and_attachments(msg)
             r = _record_phone_echo(
                 customer_wa_id=to_num,
                 customer_name="",
                 external_message_id=str(msg.get("wamid") or msg.get("id") or ""),
                 body_text=body,
+                attachments=atts,
                 created_at=_normalize_iso_ts(msg.get("sendTime") or msg.get("createTime") or payload.get("createTime")),
                 learn_style=False,
             )
             if r.get("recorded"):
                 echoes += 1
+                if atts and r.get("message_id"):
+                    media_message_ids.append(int(r["message_id"]))
 
     elif ev_type == "whatsapp.smb.history":
         own_digits = re.sub(r"\D", "", settings.ycloud_whatsapp_from or "")
@@ -395,20 +419,23 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
             out_msg = payload["whatsappMessage"]
             mtype = str(out_msg.get("type") or "text").lower()
             to_digits = re.sub(r"\D", "", str(out_msg.get("to") or ""))
-            body, _ = _extract_ycloud_msg_body_and_attachments(out_msg)
+            body, out_atts = _extract_ycloud_msg_body_and_attachments(out_msg)
             msg_ts = _normalize_iso_ts(out_msg.get("sendTime") or out_msg.get("createTime"))
-            if to_digits and to_digits != own_digits and body and mtype != "unsupported":
+            if to_digits and to_digits != own_digits and (body or out_atts) and mtype != "unsupported":
                 r = _record_phone_echo(
                     customer_wa_id=to_digits,
                     customer_name="",
                     external_message_id=str(out_msg.get("wamid") or out_msg.get("id") or ""),
                     body_text=body,
+                    attachments=out_atts,
                     created_at=msg_ts,
                     learn_style=False,
                     resolve_if_old=True,
                 )
                 if r.get("recorded"):
                     echoes += 1
+                    if out_atts and not _is_older_than_days(msg_ts, days=7) and r.get("message_id"):
+                        media_message_ids.append(int(r["message_id"]))
 
         # Variant B: Grouped threads payload (whatsappSmbHistory.threads)
         hist = payload.get("whatsappSmbHistory") or payload.get("history") or {}
@@ -435,6 +462,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
                             customer_name="",
                             external_message_id=str(msg.get("id") or msg.get("wamid") or ""),
                             body_text=body,
+                            attachments=atts,
                             created_at=msg_ts,
                             learn_style=can_learn,
                             resolve_if_old=True,
@@ -500,6 +528,7 @@ def ingest_ycloud_webhook_payload(payload: dict[str, Any], settings: AppSettings
         "echoes": echoes,
         "history_learned": history_learned,
         "live_thread_ids": live_thread_ids,
+        "media_message_ids": media_message_ids,
     }
 
 

@@ -16,6 +16,8 @@ import {
   Mail,
   MapPin,
   MessageCircle,
+  Mic,
+  Paperclip,
   PencilLine,
   Phone,
   RotateCcw,
@@ -117,6 +119,8 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
   const [contactSubject, setContactSubject] = useState('')
   const [contactBody, setContactBody] = useState('')
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [zoomMediaUrl, setZoomMediaUrl] = useState<string | null>(null)
+  const [failedOrderMedia, setFailedOrderMedia] = useState<Record<string, boolean>>({})
 
   const canEditCs = userRole === 'admin' || userRole === 'cs'
 
@@ -509,16 +513,16 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                 </div>
               )}
 
-              {/* Linked WhatsApp / Gmail Customer Conversations (so CS spots extra requests!) */}
+              {/* Linked WhatsApp / Gmail Customer Conversations (with inline photos & voice notes!) */}
               {data?.linked_inbox_threads && data.linked_inbox_threads.length > 0 && (
                 <div className="rounded-2xl border border-emerald-200/90 bg-emerald-50/45 p-4 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-950">
                       <MessageCircle className="h-4 w-4 text-emerald-700 shrink-0" />
-                      客人曾於收件箱聯絡我們（請留意是否有額外要求）
+                      客人曾於收件箱聯絡我們（請留意是否有額外要求／圖片／語音）
                     </div>
                     <Link
-                      to="/inbox"
+                      to={`/inbox?thread=${data.linked_inbox_threads[0].id}`}
                       onClick={onClose}
                       className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 hover:underline"
                     >
@@ -546,27 +550,159 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
                                 {chLabel}
                               </span>
                               <span>{th.customer_name}</span>
+                              {(th.media_count ?? 0) > 0 && (
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                  <Paperclip className="h-2.5 w-2.5" />
+                                  含 {th.media_count} 個附件
+                                </span>
+                              )}
                             </span>
-                            <span className="text-stone-400 tabular-nums">
-                              {th.last_message_at.replace('T', ' ').slice(5, 16)}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-stone-400 tabular-nums">
+                                {th.last_message_at.replace('T', ' ').slice(5, 16)}
+                              </span>
+                              <Link
+                                to={`/inbox?thread=${th.id}`}
+                                onClick={onClose}
+                                className="text-[10.5px] font-semibold text-emerald-700 hover:underline"
+                              >
+                                開啟對話
+                              </Link>
+                            </div>
                           </div>
-                          <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                          <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
                             {th.messages.map((m) => (
                               <div
                                 key={m.id}
-                                className={`rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed ${
+                                className={`rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed space-y-1.5 ${
                                   m.direction === 'out'
                                     ? 'bg-amber-50/80 text-stone-700 ml-4'
                                     : 'bg-[#FAF8F5] text-stone-900 mr-4 font-medium'
                                 }`}
                               >
-                                <span className="font-bold text-[10px] text-stone-500 mr-1.5">
-                                  {m.direction === 'out' ? 'CS:' : '客人:'}
-                                </span>
-                                <span className="whitespace-pre-wrap break-words">
-                                  {m.body_text.slice(0, 220)}
-                                </span>
+                                <div>
+                                  <span className="font-bold text-[10px] text-stone-500 mr-1.5">
+                                    {m.direction === 'out' ? 'CS:' : '客人:'}
+                                  </span>
+                                  <span className="whitespace-pre-wrap break-words">
+                                    {m.body_text.slice(0, 220)}
+                                  </span>
+                                </div>
+                                {m.attachments && m.attachments.length > 0 && (
+                                  <div className="space-y-1.5 pt-1">
+                                    {m.attachments.map((att, idx) => {
+                                      const mimeLower = (att.mime_type || '').toLowerCase()
+                                      const fnameLower = (att.filename || '').toLowerCase()
+                                      const isImg =
+                                        mimeLower.startsWith('image/') ||
+                                        /\.(jpg|jpeg|png|webp|gif|heic)$/.test(fnameLower)
+                                      const isAudio =
+                                        mimeLower.startsWith('audio/') ||
+                                        /\.(ogg|opus|mp3|m4a|aac|wav|webm)$/.test(fnameLower) ||
+                                        fnameLower.includes('audio')
+                                      const isVideo =
+                                        mimeLower.startsWith('video/') ||
+                                        /\.(mp4|mov|3gp)$/.test(fnameLower)
+                                      const mKey = `${m.id}-${idx}`
+                                      const isExpired =
+                                        Boolean(att.expired) || Boolean(failedOrderMedia[mKey])
+                                      const mediaUrl = isExpired
+                                        ? ''
+                                        : att.message_id && att.attachment_id
+                                          ? `/api/inbox/attachments/${encodeURIComponent(
+                                              att.message_id,
+                                            )}/${encodeURIComponent(
+                                              att.attachment_id,
+                                            )}?mime_type=${encodeURIComponent(att.mime_type)}`
+                                          : att.cached_file
+                                            ? `/api/inbox/media/${encodeURIComponent(att.cached_file)}`
+                                            : att.url?.startsWith('/api/')
+                                              ? att.url
+                                              : att.url?.startsWith('http')
+                                                ? `/api/inbox/messages/${m.id}/attachments/${idx}`
+                                                : ''
+                                      if (isExpired || !mediaUrl) {
+                                        return (
+                                          <div
+                                            key={idx}
+                                            className="rounded border border-stone-200 bg-stone-100 px-2 py-1 text-[10px] text-stone-500"
+                                          >
+                                            舊媒體已過期，請於 WhatsApp 手機查看
+                                          </div>
+                                        )
+                                      }
+                                      if (isImg) {
+                                        return (
+                                          <img
+                                            key={idx}
+                                            src={mediaUrl}
+                                            alt={att.filename}
+                                            loading="lazy"
+                                            onClick={() => setZoomMediaUrl(mediaUrl)}
+                                            onError={() =>
+                                              setFailedOrderMedia((prev) => ({
+                                                ...prev,
+                                                [mKey]: true,
+                                              }))
+                                            }
+                                            className="max-h-36 rounded-lg border border-[#E7E1D8] cursor-zoom-in object-contain bg-white"
+                                          />
+                                        )
+                                      }
+                                      if (isAudio) {
+                                        return (
+                                          <div key={idx} className="space-y-0.5">
+                                            <div className="inline-flex items-center gap-1 text-[10px] text-emerald-800 font-semibold">
+                                              <Mic className="h-3 w-3" /> 語音訊息
+                                            </div>
+                                            <audio
+                                              controls
+                                              preload="metadata"
+                                              src={mediaUrl}
+                                              onError={() =>
+                                                setFailedOrderMedia((prev) => ({
+                                                  ...prev,
+                                                  [mKey]: true,
+                                                }))
+                                              }
+                                              className="w-full h-8"
+                                            />
+                                          </div>
+                                        )
+                                      }
+                                      if (isVideo) {
+                                        return (
+                                          <video
+                                            key={idx}
+                                            controls
+                                            preload="metadata"
+                                            src={mediaUrl}
+                                            onError={() =>
+                                              setFailedOrderMedia((prev) => ({
+                                                ...prev,
+                                                [mKey]: true,
+                                              }))
+                                            }
+                                            className="max-h-40 w-full rounded-lg border border-[#E7E1D8] bg-black"
+                                          />
+                                        )
+                                      }
+                                      return (
+                                        <a
+                                          key={idx}
+                                          href={mediaUrl}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-amber-800 hover:underline"
+                                        >
+                                          <Paperclip className="h-3 w-3" />
+                                          {att.filename}
+                                          <ExternalLink className="h-2.5 w-2.5" />
+                                        </a>
+                                      )
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             ))}
                           </div>
@@ -1188,6 +1324,27 @@ export function OrderDrawer({ orderId, shops, userRole, onClose }: OrderDrawerPr
           </div>
         )}
       </aside>
+      {zoomMediaUrl && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4"
+          onClick={() => setZoomMediaUrl(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setZoomMediaUrl(null)}
+            className="absolute top-4 right-4 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
+            aria-label="關閉預覽"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={zoomMediaUrl}
+            alt="附件預覽"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] max-w-[92vw] rounded-xl object-contain shadow-2xl bg-white"
+          />
+        </div>
+      )}
     </div>
   )
 }

@@ -152,14 +152,34 @@ def _get_linked_inbox_threads_for_order(conn: Any, row: Any) -> list[dict[str, A
         t = threads_by_id[tid]
         msgs = conn.execute(
             """
-            SELECT id, direction, sender_name, body_text, created_at
+            SELECT id, direction, sender_name, body_text, attachments_json, created_at
             FROM inbox_messages
             WHERE thread_id = ?
             ORDER BY id DESC
-            LIMIT 5
+            LIMIT 8
             """,
             (tid,),
         ).fetchall()
+        parsed_msgs: list[dict[str, Any]] = []
+        media_count = 0
+        for m in reversed(msgs):
+            try:
+                atts = json.loads(m["attachments_json"] or "[]")
+                if not isinstance(atts, list):
+                    atts = []
+            except Exception:
+                atts = []
+            media_count += len(atts)
+            parsed_msgs.append(
+                {
+                    "id": int(m["id"]),
+                    "direction": m["direction"],
+                    "sender_name": m["sender_name"],
+                    "body_text": m["body_text"],
+                    "attachments": atts,
+                    "created_at": m["created_at"],
+                }
+            )
         out.append(
             {
                 "id": tid,
@@ -168,7 +188,8 @@ def _get_linked_inbox_threads_for_order(conn: Any, row: Any) -> list[dict[str, A
                 "customer_name": t["customer_name"],
                 "last_message_at": t["last_message_at"],
                 "last_message_preview": t["last_message_preview"],
-                "messages": [dict(m) for m in reversed(msgs)],
+                "media_count": media_count,
+                "messages": parsed_msgs,
             }
         )
     return out

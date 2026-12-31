@@ -1,10 +1,13 @@
+import { useState } from 'react'
 import {
   ArrowLeft,
   Ban,
   Copy,
   CreditCard,
   ExternalLink,
+  Film,
   Loader2,
+  Mic,
   Paperclip,
   Send,
   Sparkles,
@@ -83,6 +86,8 @@ export function InboxConversation({
   onOpenScratchpad,
   onOpenKb,
 }: InboxConversationProps) {
+  const [failedMediaKeys, setFailedMediaKeys] = useState<Record<string, boolean>>({})
+
   if (!thread) {
     return (
       <section className="rounded-2xl border border-[#E7E1D8] bg-white flex flex-col items-center justify-center p-8 text-center h-full min-h-[420px] shadow-[0_1px_2px_rgba(28,25,23,0.03)] space-y-3">
@@ -215,19 +220,42 @@ export function InboxConversation({
                 </div>
                 <div className="break-words">{m.body_text}</div>
 
-                {/* Inline Attachments */}
+                {/* Inline Attachments (Photos, Voice Notes, Videos & Documents) */}
                 {m.attachments.length > 0 && (
                   <div className="mt-2.5 space-y-2 border-t border-[#E7E1D8]/70 pt-2">
                     {m.attachments.map((att, idx) => {
-                      const isImg = att.mime_type.startsWith('image/')
+                      const mimeLower = (att.mime_type || '').toLowerCase()
+                      const fnameLower = (att.filename || '').toLowerCase()
+                      const isImg =
+                        mimeLower.startsWith('image/') ||
+                        /\.(jpg|jpeg|png|webp|gif|heic)$/.test(fnameLower)
+                      const isAudio =
+                        mimeLower.startsWith('audio/') ||
+                        /\.(ogg|opus|mp3|m4a|aac|wav|webm)$/.test(fnameLower) ||
+                        fnameLower.includes('audio')
+                      const isVideo =
+                        mimeLower.startsWith('video/') || /\.(mp4|mov|3gp)$/.test(fnameLower)
                       const attKey = `${m.id}-${idx}`
                       const isAnalyzing = analyzingAttKey === attKey
-                      const proxyUrl =
-                        att.message_id && att.attachment_id
+                      const isExpired = Boolean(att.expired) || Boolean(failedMediaKeys[attKey])
+                      const proxyUrl = isExpired
+                        ? ''
+                        : att.message_id && att.attachment_id
                           ? `/api/inbox/attachments/${encodeURIComponent(att.message_id)}/${encodeURIComponent(
                               att.attachment_id,
                             )}?mime_type=${encodeURIComponent(att.mime_type)}`
-                          : att.url || ''
+                          : att.cached_file
+                            ? `/api/inbox/media/${encodeURIComponent(att.cached_file)}`
+                            : att.url?.startsWith('/api/')
+                              ? att.url
+                              : att.url?.startsWith('http')
+                                ? `/api/inbox/messages/${m.id}/attachments/${idx}`
+                                : ''
+                      const canAnalyze =
+                        isImg &&
+                        !isExpired &&
+                        geminiReady &&
+                        Boolean(att.cached_file || (att.message_id && att.attachment_id))
                       return (
                         <div
                           key={idx}
@@ -235,11 +263,19 @@ export function InboxConversation({
                         >
                           <div className="flex items-center justify-between gap-2 text-[11px]">
                             <span className="inline-flex items-center gap-1 font-semibold text-stone-700 truncate">
-                              <Paperclip className="h-3 w-3 text-amber-700 shrink-0" />
-                              <span className="truncate">{att.filename}</span>
+                              {isAudio ? (
+                                <Mic className="h-3 w-3 text-emerald-700 shrink-0" />
+                              ) : isVideo ? (
+                                <Film className="h-3 w-3 text-amber-700 shrink-0" />
+                              ) : (
+                                <Paperclip className="h-3 w-3 text-amber-700 shrink-0" />
+                              )}
+                              <span className="truncate">
+                                {isAudio ? '語音訊息' : att.filename}
+                              </span>
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
-                              {isImg && att.message_id && att.attachment_id && geminiReady && (
+                              {canAnalyze && (
                                 <button
                                   type="button"
                                   disabled={Boolean(analyzingAttKey)}
@@ -266,14 +302,42 @@ export function InboxConversation({
                               )}
                             </div>
                           </div>
-                          {isImg && proxyUrl && (
+                          {isExpired ? (
+                            <div className="rounded-lg bg-stone-100 border border-stone-200 px-2.5 py-1.5 text-[10.5px] text-stone-500">
+                              此舊媒體連結已過期，請於 WhatsApp 手機 App 查看（新收到的圖片與語音已自動永久保存）
+                            </div>
+                          ) : isImg && proxyUrl ? (
                             <img
                               src={proxyUrl}
                               alt={att.filename}
+                              loading="lazy"
                               onClick={() => onZoomImage(proxyUrl)}
-                              className="max-h-48 rounded-lg border border-[#E7E1D8] cursor-zoom-in object-contain bg-white"
+                              onError={() =>
+                                setFailedMediaKeys((prev) => ({ ...prev, [attKey]: true }))
+                              }
+                              className="max-h-56 rounded-lg border border-[#E7E1D8] cursor-zoom-in object-contain bg-white"
                             />
-                          )}
+                          ) : isAudio && proxyUrl ? (
+                            <audio
+                              controls
+                              preload="metadata"
+                              src={proxyUrl}
+                              onError={() =>
+                                setFailedMediaKeys((prev) => ({ ...prev, [attKey]: true }))
+                              }
+                              className="w-full min-w-[220px] h-9"
+                            />
+                          ) : isVideo && proxyUrl ? (
+                            <video
+                              controls
+                              preload="metadata"
+                              src={proxyUrl}
+                              onError={() =>
+                                setFailedMediaKeys((prev) => ({ ...prev, [attKey]: true }))
+                              }
+                              className="max-h-56 w-full rounded-lg border border-[#E7E1D8] bg-black"
+                            />
+                          ) : null}
                         </div>
                       )
                     })}

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
 from backend.auth import AuthenticatedUser, get_current_user, require_roles
@@ -31,6 +31,11 @@ from backend.services.gmail_service import (
     sync_gmail_inbox,
 )
 from backend.services.google_sync import upsert_order_to_appsheet_google_sheet
+from backend.services.media_cache import (
+    cache_message_attachments,
+    guess_mime_from_filename,
+    resolve_cached_media_path,
+)
 from backend.services.inbox_service import (
     dismiss_or_block_thread,
     find_matching_orders,
@@ -451,6 +456,77 @@ async def analyze_gmail_payment_proof(
     settings = get_settings()
     data = await fetch_gmail_attachment_bytes(settings, external_message_id, attachment_id)
     return await analyze_payment_proof_image(settings, data, mime_type=mime_type)
+
+
+@router.get("/media/{filename}")
+def serve_cached_inbox_media(
+    filename: str,
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> FileResponse:
+    """Serve locally cached WhatsApp / Meta media with native HTTP Range support for audio/video."""
+    settings = get_settings()
+    path = resolve_cached_media_path(settings, filename)
+    if not path:
+        raise HTTPException(status_code=404, detail="媒體檔案不存在或已過期")
+    mime = guess_mime_from_filename(path.name)
+    return FileResponse(
+        path=path,
+        media_type=mime,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+@router.post("/media/{filename}/analyze")
+async def analyze_cached_media_payment_proof(
+    filename: str,
+    mime_type: str = Query(default=""),
+    _user: AuthenticatedUser = Depends(require_roles("admin", "cs")),
+) -> dict[str, Any]:
+    """Run Gemini Vision OCR on a cached WhatsApp / IG / FB payment-proof image."""
+    settings = get_settings()
+    path = resolve_cached_media_path(settings, filename)
+    if not path:
+        raise HTTPException(status_code=404, detail="媒體檔案不存在或已過期")
+    data = path.read_bytes()
+    resolved_mime = (mime_type or "").strip() or guess_mime_from_filename(path.name, "image/jpeg")
+    return await analyze_payment_proof_image(settings, data, mime_type=resolved_mime)
+
+
+@router.get("/messages/{message_id}/attachments/{att_idx}")
+async def serve_or_cache_message_attachment(
+    message_id: int,
+    att_idx: int,
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> FileResponse:
+    """On-demand lazy cache-and-serve fallback for a remote attachment on `inbox_messages`."""
+    import json as _json
+
+    settings = get_settings()
+    await cache_message_attachments(message_id, settings)
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT attachments_json FROM inbox_messages WHERE id = ?",
+            (message_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="找不到訊息")
+    try:
+        atts = _json.loads(row["attachments_json"] or "[]")
+    except Exception:
+        atts = []
+    if att_idx < 0 or att_idx >= len(atts) or not isinstance(atts[att_idx], dict):
+        raise HTTPException(status_code=404, detail="找不到附件")
+    att = atts[att_idx]
+    cf = str(att.get("cached_file") or "").strip()
+    path = resolve_cached_media_path(settings, cf) if cf else None
+    if not path:
+        raise HTTPException(status_code=410, detail="媒體連結已過期，請於手機 App 查看")
+    mime = (str(att.get("mime_type") or "").split(";", 1)[0].strip()) or guess_mime_from_filename(path.name)
+    return FileResponse(
+        path=path,
+        media_type=mime,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 # ---------- Gmail OAuth & Sync ----------

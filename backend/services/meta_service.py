@@ -134,6 +134,7 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
     echoes = 0
     live_thread_ids: list[int] = []
     sender_lookups: list[tuple[int, str, str]] = []
+    media_message_ids: list[int] = []
 
     if obj == "whatsapp_business_account":
         for entry in payload.get("entry") or []:
@@ -215,8 +216,8 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     customer_id = recipient_id
                     if not customer_id:
                         continue
-                    body, _atts = _extract_meta_message_body_and_atts(msg, channel)
-                    if not body:
+                    body, echo_atts = _extract_meta_message_body_and_atts(msg, channel)
+                    if not body and not echo_atts:
                         continue
                     ext_tid = f"{channel}_{customer_id}"
                     with get_conn() as conn:
@@ -250,16 +251,19 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
                             tid = int(cur.lastrowid)
                             sender_lookups.append((tid, customer_id, channel))
 
-                    record_outbound_message(
+                    saved_echo = record_outbound_message(
                         thread_id=tid,
                         body_text=body,
                         actor_email="meta@app",
                         actor_name="IG / Meta App" if channel == "instagram" else "FB / Meta Suite",
                         external_message_id=str(msg.get("mid") or ""),
+                        attachments=echo_atts,
                         resolve_thread=False,
                         created_at=ts_iso,
                         log_audit_entry=False,
                     )
+                    if echo_atts and saved_echo.get("id"):
+                        media_message_ids.append(int(saved_echo["id"]))
                     echoes += 1
                     continue
 
@@ -297,6 +301,8 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         live_thread_ids.append(tid)
                     if not cached_name:
                         sender_lookups.append((tid, sender_id, channel))
+                    if atts and res.get("message_id"):
+                        media_message_ids.append(int(res["message_id"]))
 
     return {
         "object": obj,
@@ -304,6 +310,7 @@ def ingest_meta_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "echoes": echoes,
         "live_thread_ids": live_thread_ids,
         "sender_lookups": sender_lookups,
+        "media_message_ids": media_message_ids,
     }
 
 
